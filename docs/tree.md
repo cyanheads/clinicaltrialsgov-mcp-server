@@ -193,7 +193,8 @@ clinicaltrialsgov-mcp-server/
 │   └── index.ts
 ├── tests/
 │   ├── config/
-│   │   └── server-config.test.ts
+│   │   ├── server-config.test.ts
+│   │   └── unit-age-bounds.boot.test.ts
 │   ├── fixtures/
 │   │   ├── nct03722472.json
 │   │   ├── nct06323538.json

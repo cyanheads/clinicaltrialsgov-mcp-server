@@ -25,6 +25,7 @@
         "CT_API_BASE_URL": "${user_config.CT_API_BASE_URL}",
         "CT_REQUEST_TIMEOUT_MS": "${user_config.CT_REQUEST_TIMEOUT_MS}",
         "CT_MAX_PAGE_SIZE": "${user_config.CT_MAX_PAGE_SIZE}",
+        "CT_UNIT_AGE_BOUNDS": "${user_config.CT_UNIT_AGE_BOUNDS}",
         "MCP_LOG_LEVEL": "${user_config.MCP_LOG_LEVEL}"
       }
     }
@@ -57,6 +58,13 @@
       "type": "string",
       "required": false,
       "default": "200"
+    },
+    "CT_UNIT_AGE_BOUNDS": {
+      "title": "Per-unit age bounds",
+      "description": "Per-unit age bounds on clinicaltrials_find_eligible: true accepts age up to 120 years in its ageUnit (1440 months, 6171 weeks, 43200 days); false bounds it at 120 in every unit.",
+      "type": "string",
+      "required": false,
+      "default": "true"
     },
     "MCP_LOG_LEVEL": {
       "title": "Log level",

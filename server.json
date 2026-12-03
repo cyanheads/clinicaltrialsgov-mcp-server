@@ -43,6 +43,13 @@
           "default": "200"
         },
         {
+          "name": "CT_UNIT_AGE_BOUNDS",
+          "description": "Per-unit age bounds on clinicaltrials_find_eligible: true accepts age up to 120 years in its ageUnit (1440 months, 6171 weeks, 43200 days); false bounds it at 120 in every unit.",
+          "format": "string",
+          "isRequired": false,
+          "default": "true"
+        },
+        {
           "name": "MCP_LOG_LEVEL",
           "description": "Sets the minimum log level for output (e.g., 'debug', 'info', 'warn').",
           "format": "string",
@@ -87,6 +94,13 @@
           "format": "string",
           "isRequired": false,
           "default": "200"
+        },
+        {
+          "name": "CT_UNIT_AGE_BOUNDS",
+          "description": "Per-unit age bounds on clinicaltrials_find_eligible: true accepts age up to 120 years in its ageUnit (1440 months, 6171 weeks, 43200 days); false bounds it at 120 in every unit.",
+          "format": "string",
+          "isRequired": false,
+          "default": "true"
         },
         {
           "name": "MCP_HTTP_HOST",

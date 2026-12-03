@@ -2,7 +2,7 @@
 
 **Server:** clinicaltrialsgov-mcp-server
 **Version:** 2.11.5
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.24`
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.26`
 **Engines:** Bun ≥1.4.4, Node ≥24.0.0
 **MCP SDK:** `@modelcontextprotocol/server` ^2.4.0
 **Zod:** ^4.6.7
@@ -211,20 +211,36 @@ const ServerConfigSchema = z.object({
     ),
 });
 
+// Outside ServerConfig: it shapes find_eligible's input schema, built at import.
+const unitAgeBounds = z
+  .stringbool()
+  .default(true)
+  .describe(
+    "Whether clinicaltrials_find_eligible bounds age per unit; false bounds it at 120 in every unit",
+  );
+
 let _config: z.infer<typeof ServerConfigSchema> | undefined;
 export function getServerConfig() {
-  _config ??= parseEnvConfig(ServerConfigSchema, {
+  _config ??= parseEnvConfig(ServerConfigSchema.extend({ unitAgeBounds }), {
     apiBaseUrl: "CT_API_BASE_URL",
     requestTimeoutMs: "CT_REQUEST_TIMEOUT_MS",
     maxPageSize: "CT_MAX_PAGE_SIZE",
+    unitAgeBounds: "CT_UNIT_AGE_BOUNDS",
   });
   return _config;
+}
+
+// The one import-time read, of this variable alone: a bad value in another CT_* variable cannot fail the import.
+export function unitAgeBoundsEnabled(): boolean {
+  return parseEnvConfig(z.object({ unitAgeBounds: unitAgeBounds.catch(true) }), {
+    unitAgeBounds: "CT_UNIT_AGE_BOUNDS",
+  }).unitAgeBounds;
 }
 ```
 
 `parseEnvConfig` maps Zod schema paths → env var names so validation errors name the actual variable (`CT_API_BASE_URL`) rather than the internal path (`apiBaseUrl`). Throws `ConfigurationError`, which the framework prints as a clean startup banner when the call runs in `setup()`; a call at import exits on the raw stack instead.
 
-Never call `getServerConfig()` at module scope. Tool definitions import before `createApp()` runs, so a module-scope call parses every `CT_*` variable there and a bad value escapes as an uncaught stack instead of the framework's startup configuration banner. Config is first parsed in `setup()` via `initClinicalTrialsService()`; a handler that needs a config value reads it from the service at request time (as `clinicaltrials_search_studies` reads `service.maxPageSize`), and a schema bound is a static constant.
+Never call `getServerConfig()` at module scope. Tool definitions import before `createApp()` runs, so a module-scope call parses every `CT_*` variable there and a bad value escapes as an uncaught stack instead of the framework's startup configuration banner. Config is first parsed in `setup()` via `initClinicalTrialsService()`; a handler that needs a config value reads it from the service at request time (as `clinicaltrials_search_studies` reads `service.maxPageSize`), and a schema bound is a static constant. The one exception is `unitAgeBoundsEnabled()`, which reads `CT_UNIT_AGE_BOUNDS` alone at import because `clinicaltrials_find_eligible` builds its `age` schema when its definition loads; a bad value there reads as on, and the full parse in `setup()` fails startup on it with the banner.
 
 ### Session posture and shutdown
 
@@ -415,7 +431,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run devcheck`        | Lint + format + typecheck + security + changelog sync         |
 | `bun run typecheck`       | Typecheck only (`tsc --noEmit`)                               |
 | `bun run lint:mcp`        | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging`  | Packaging surface checks — `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging`  | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
 | `bun run list-skills`     | Print the skill registry                                      |
 | `bun run tree`            | Generate directory structure doc                              |
 | `bun run format`          | Auto-fix formatting (safe fixes only)                         |
@@ -436,11 +452,11 @@ When you complete a skill's checklist, check the boxes and add a completion time
 
 ## Bundling
 
-`bun run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. `mcpb pack` reads `.mcpbignore`, not `.gitignore`, so every root path the bundle must not ship — source, tests, docs, caches, logs, agent docs, plugin manifests, gitignored local files — needs a root-anchored line there (`/docs/`, never `docs/`, which also strips `node_modules/*/docs/`); `lint:packaging` names each missing or unanchored line. Root `skills/` ships on purpose. The pack step is followed by `scripts/clean-mcpb.ts`, which prunes dev dependencies (`mcpb clean`) and strips four classes of `node_modules/**` content that root-anchored `.mcpbignore` patterns cannot reach: dependency-shipped agent docs (`framework-skills/`, `skills/`, `.claude/`, `.agents/`, `AGENTS.md`, and `CLAUDE.md` at a package's root, and any `SKILL.md`; a `skills/` directory deeper in a package is runtime code and stays, since the MCP SDK imports its `dist/ext/skills/` at startup); platform-specific native bindings, which would otherwise lock the bundle to the platform it was packed on; node-gyp build output beside a `binding.gyp` (`config.gypi`, Makefiles, `obj.target/`, `.deps/`, object files and debug symbols), which records the packing machine's paths — compiled `*.node` addons stay; and build-only package files — the framework's `changelog/`, `scripts/`, `templates/`, and config bases (`biome.json`, `vitest.config.base.mjs`, `config/tsconfig.base.json`), and `better-sqlite3`'s `deps/` and `src/` C sources. MCPB is stdio-only — HTTP and Cloudflare Workers deployments are unaffected. Consumers who don't need it can delete `manifest.json` and `.mcpbignore`; `lint:packaging` skips cleanly.
+`bun run bundle` produces a `.mcpb` extension bundle for one-click install in Claude Desktop. `mcpb pack` reads `.mcpbignore`, not `.gitignore`, so every root path the bundle must not ship — source, tests, docs, caches, logs, agent docs, plugin manifests, gitignored local files — needs a root-anchored line there (`/docs/`, never `docs/`, which also strips `node_modules/*/docs/`); `lint:packaging` names each missing or unanchored line. Root `skills/` ships on purpose. The pack step is followed by `scripts/clean-mcpb.ts`, which prunes dev dependencies (`mcpb clean`) and strips five classes of `node_modules/**` content that root-anchored `.mcpbignore` patterns cannot reach: dependency-shipped agent docs (`framework-skills/`, `skills/`, `.claude/`, `.agents/`, `AGENTS.md`, and `CLAUDE.md` at a package's root, and any `SKILL.md`; a `skills/` directory deeper in a package is runtime code and stays, since the MCP SDK imports its `dist/ext/skills/` at startup); platform-specific native bindings, which would otherwise lock the bundle to the platform it was packed on; node-gyp build output beside a `binding.gyp` (`config.gypi`, Makefiles, `obj.target/`, `.deps/`, object files and debug symbols), which records the packing machine's paths — compiled `*.node` addons stay; build-only package files — the framework's `changelog/`, `scripts/`, `templates/`, and config bases (`biome.json`, `vitest.config.base.mjs`, `config/tsconfig.base.json`), and `better-sqlite3`'s `deps/` and `src/` C sources; and dependency test suites — a `test/`, `tests/`, or `__tests__/` directory at a package's root, and `*.test.*` and `*.spec.*` scripts anywhere (a `tests/` deeper in a package can be runtime code and stays). MCPB is stdio-only — HTTP and Cloudflare Workers deployments are unaffected. Consumers who don't need it can delete `manifest.json` and `.mcpbignore`; `lint:packaging` skips cleanly.
 
 **Adding an env var requires both files:** `server.json` (registry discovery, `environmentVariables[]`) and `manifest.json` (bundle install UX, `mcp_config.env` + `user_config`). `lint:packaging` (run by `devcheck`) verifies the env var names match, that every `user_config` option is wired into `mcp_config.env` as `"X": "${user_config.X}"` (the host substitutes nothing else — `"${X}"` reaches the server as that literal string), and that an optional string option carries `"default": ""`.
 
-**README install badges** (Claude Desktop `.mcpb`, Cursor, VS Code) and the `base64` / `encodeURIComponent` config-generation commands are ship-time concerns — run the `polish-docs-meta` skill, which carries the badge format, layout, and generation snippets in `framework-skills/polish-docs-meta/references/readme.md`.
+**README install badges** (Claude Desktop `.mcpb`, Codex, GitHub Copilot) and the `encodeURIComponent` config-generation command are ship-time concerns — run the `polish-docs-meta` skill, which carries the badge format, layout, and generation snippets in `framework-skills/polish-docs-meta/references/readme.md`.
 
 ---
 
@@ -509,12 +525,15 @@ import { getServerConfig } from "@/config/server-config.js";
 | `CT_API_BASE_URL`            | No       | `https://clinicaltrials.gov/api/v2` | API base URL override                    |
 | `CT_REQUEST_TIMEOUT_MS`      | No       | `30000`                             | Timeout per request attempt in ms; a positive integer. An attempt ends sooner when its call's 50 s budget, shared by every request, retry, and wait the call makes, runs out |
 | `CT_MAX_PAGE_SIZE`           | No       | `200`                               | Most studies one `clinicaltrials_search_studies` page returns; an integer ≥ 1, values above 1000 clamp to 1000 |
+| `CT_UNIT_AGE_BOUNDS`         | No       | `true`                              | Per-unit age bounds on `clinicaltrials_find_eligible`: `true` accepts `age` up to 120 years in its `ageUnit` (1440 months, 6171 weeks, 43200 days); `false` bounds it at 120 in every unit |
+
+**Usage reports.** `src/index.ts` passes `createApp({ usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' } })`, so the framework reads `MCP_USAGE_REPORTING` (the user's opt-in, off unless `true`), `MCP_USAGE_REPORTING_ENDPOINT`, and `DO_NOT_TRACK` outside the server's config schema. The README's Usage reports section and the `.env.example` block carry the user-facing wording from `polish-docs-meta` `references/readme.md`; what a report holds is in `api-telemetry` § Usage reports.
 
 ---
 
 ## Checklist
 
-- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.transform()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`)
+- [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
 - [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for request-scoped logging, no `console` calls
@@ -525,7 +544,7 @@ import { getServerConfig } from "@/config/server-config.js";
 - [ ] Tests include at least one sparse payload case with omitted upstream fields
 - [ ] Registered in `createApp()` arrays (directly or via barrel exports)
 - [ ] Tests use `createMockContext()` from `@cyanheads/mcp-ts-core/testing`
-- [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, Cursor, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = the unscoped repo name (lowercase `a-z`, `0-9`, `-`, `.` only); `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by the unscoped name, `npx -y <full package name>`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): keys reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`
+- [ ] `plugin.json` + `mcp.json` (Agent Plugins 1.0.0 — read by Codex, GitHub Copilot, VS Code, Kiro) populated — `plugin.json` `name` = the unscoped repo name (lowercase `a-z`, `0-9`, `-`, `.` only); `version`, `description`, `author`, `homepage`, `repository`, `license`, `keywords` from `package.json`; no other top-level field, `extensions` included. `mcp.json` holds one `"type": "stdio"` entry keyed by the unscoped name, `npx -y <full package name>`, and the same fixed `env` as `.codex-plugin/mcp.json`. Neither file carries a user-supplied variable (no `""`, no `${…}` besides `${PLUGIN_ROOT}`/`${PLUGIN_DATA}`): keys reach Codex through `.codex-plugin/mcp.json` `env_vars`, which works only while `.codex-plugin/plugin.json` keeps `"mcpServers": "./.codex-plugin/mcp.json"`
 - [ ] `.codex-plugin/plugin.json` populated — `name`, `version`, `description`, `repository`, `license` from `package.json`; `interface.displayName` = the unscoped repo name (never the npm scope — `lint:packaging` enforces this); `interface.shortDescription` from `package.json` description
 - [ ] `.codex-plugin/mcp.json` updated — server name key is the unscoped repo name; every user-supplied variable (API key, contact email, instance URL) is listed in `env_vars` so Codex forwards it from the user's environment. Never write `"KEY": ""` into `env` — an empty value replaces the user's exported key and is read as unset
 - [ ] `.claude-plugin/plugin.json` populated — `name`, `version`, `description`, `author`, `repository`, `license`, `keywords` from `package.json`; inline `mcpServers` entry keyed by the unscoped repo name. Every user-supplied variable is declared under `userConfig` (`type`, `title`, `description`; `sensitive: true` for keys and tokens; `required: true` or `default: ""`) and referenced from `env` as `"KEY": "${user_config.<option>}"` — mirror the `user_config` block in `manifest.json`. Never write `"KEY": ""` into `env`

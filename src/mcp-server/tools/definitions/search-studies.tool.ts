@@ -17,6 +17,7 @@ import {
   formatRemainingStudyFields,
   formatSearchCriteria,
   oneLine,
+  UNCAPPED_FIELDS,
 } from '../utils/format-helpers.js';
 import {
   capGeoFilterRadius,
@@ -109,6 +110,14 @@ function pageCapNotice(requested: number, cap: number, shown: number, basis: Pag
 }
 
 /**
+ * The notice sentence for a geoFilter page whose `fields` reach the sites
+ * without LocationGeoPoint, when the request had no room for the service to add
+ * it: the sites are not re-ranked (#217).
+ */
+const SITES_ORDER_NOTICE =
+  'Sites keep registration order without distanceMi: sorting them by distance needs LocationGeoPoint, which fields does not name, and adding it would run the request past the length ClinicalTrials.gov accepts. Name fewer fields, or shorten the query or filter text, to make room.';
+
+/**
  * Dot-notation prefixes already rendered by the search formatter, named at the
  * leaf the dedicated renderers actually emit.
  *
@@ -146,12 +155,15 @@ const SEARCH_RENDERED = new Set([
  * Sites with a geoPoint are sorted nearest-first and annotated with distanceMi,
  * rounded to the one decimal content[] renders so both surfaces carry the same
  * number; the exact distance decides the order. Sites without coordinates are
- * preserved at the end (re-rank only, never filter). Mutates each study's
- * locations array in place.
+ * preserved at the end (re-rank only, never filter). `dropGeoPoint` takes the
+ * coordinates off each site once measured, when the server added them to the
+ * caller's `fields` for this sort. Mutates each study's locations array in
+ * place.
  */
 function reRankLocationsByProximity(
   studies: RawStudyShape[],
   center: { lat: number; lon: number },
+  dropGeoPoint: boolean,
 ): void {
   for (const study of studies) {
     const locationsModule = study.protocolSection?.contactsLocationsModule;
@@ -163,7 +175,12 @@ function reRankLocationsByProximity(
       )
       .map((site) => ({ site, exactMi: haversineMi(center, site.geoPoint) }))
       .sort((a, b) => a.exactMi - b.exactMi)
-      .map(({ site, exactMi }) => ({ ...site, distanceMi: roundMi(exactMi) }));
+      .map(({ site, exactMi }) => {
+        const distanceMi = roundMi(exactMi);
+        if (!dropGeoPoint) return { ...site, distanceMi };
+        const { geoPoint: _measured, ...unplaced } = site;
+        return { ...unplaced, distanceMi };
+      });
     const withoutGeo = locations.filter((l) => l.geoPoint == null);
     locationsModule.locations = [...withGeo, ...withoutGeo];
   }
@@ -379,12 +396,7 @@ function renderRequestedFieldsStudy(study: Record<string, unknown>): string[] {
   // default. Lift both caps: maxLines so no leaf is omitted, maxValueLen so a long
   // primitive (e.g. a 543-char BriefSummary) reaches content[] intact, matching
   // structuredContent (#89).
-  lines.push(
-    ...formatRemainingStudyFields(study, SEARCH_RENDERED, {
-      maxLines: Number.POSITIVE_INFINITY,
-      maxValueLen: Number.POSITIVE_INFINITY,
-    }),
-  );
+  lines.push(...formatRemainingStudyFields(study, SEARCH_RENDERED, UNCAPPED_FIELDS));
   return lines;
 }
 
@@ -605,7 +617,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
         .string()
         .optional()
         .describe(
-          `Geographic proximity filter. Format: distance(lat,lon,radius), where radius carries a \`mi\` or \`km\` suffix — e.g. "distance(47.6062,-122.3321,50mi)" for studies within 50 miles of Seattle. The suffix is required: a radius with no unit is rejected, as are a non-positive radius, a latitude outside [-90, 90], and a longitude outside [-180, 180]. No two points on Earth lie more than 12,451 mi (20,039 km) apart, so a larger radius is sent as 12451mi (20039km), which reaches the same sites; searchCriteria.geoFilter shows the value sent and the notice says so. When set, each study's locations are re-sorted by proximity to the center so the nearest matched site leads, annotated with its distance in miles; the full location list is preserved.`,
+          `Geographic proximity filter. Format: distance(lat,lon,radius), where radius carries a \`mi\` or \`km\` suffix — e.g. "distance(47.6062,-122.3321,50mi)" for studies within 50 miles of Seattle. The suffix is required: a radius with no unit is rejected, as are a non-positive radius, a latitude outside [-90, 90], and a longitude outside [-180, 180]. No two points on Earth lie more than 12,451 mi (20,039 km) apart, so a larger radius is sent as 12451mi (20039km), which reaches the same sites; searchCriteria.geoFilter shows the value sent and the notice says so. When set, each study's locations are re-sorted by proximity to the center so the nearest matched site leads, annotated with its distance in miles; the full location list is preserved. With fields that name site fields but not LocationGeoPoint, the sites are sorted too: when the field metadata can be read, the server requests LocationGeoPoint beside them for the sort and leaves it out of the result; when the request has no room for it, sites keep registration order and the notice says so.`,
         ),
       nctIds: z
         .union([
@@ -731,7 +743,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
       .string()
       .optional()
       .describe(
-        'Recovery guidance when no studies matched — echoes the constraint and suggests how to broaden, and names nctIds as part of the unmatched criteria when an ID list was supplied. On a page cut to a per-page cap, states the requested and served page sizes and which cap applied, and points at nextPageToken. When the geoFilter radius was past 12,451 mi (20,039 km), a closing sentence says it was sent at that cap, on every page. Otherwise absent on other pages with results, and on an exhausted continuation page, where the cohort already matched and there is nothing to broaden.',
+        'Recovery guidance when no studies matched — echoes the constraint and suggests how to broaden, and names nctIds as part of the unmatched criteria when an ID list was supplied. On a page cut to a per-page cap, states the requested and served page sizes and which cap applied, and points at nextPageToken. On a geoFilter page of studies whose fields reach the sites without LocationGeoPoint, when the request had no room to add it, a sentence says the sites keep registration order without distanceMi. When the geoFilter radius was past 12,451 mi (20,039 km), a closing sentence says it was sent at that cap, on every page. Otherwise absent on other pages with results, and on an exhausted continuation page, where the cohort already matched and there is nothing to broaden.',
       ),
     truncated: z
       .boolean()
@@ -878,9 +890,17 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     const capBasis: PageCapBasis =
       projection === 'other' || service.maxPageSize <= projectionCap ? 'server' : projection;
     const pageCap = Math.min(service.maxPageSize, projectionCap);
+    // The proximity re-rank below reads each site's coordinates, so under a
+    // geoFilter the service adds LocationGeoPoint to a fields list that reaches
+    // the sites without it, when the request has room, and says whether it did.
+    const geoCenter = parseGeoFilterCenter(geoFilter);
     // The service sends the leading IDs that fit one request and names the rest;
     // the same criteria fit the same IDs on every page of a walk.
-    const { deferredIds = [], ...result } = await service.searchStudies(
+    const {
+      deferredIds = [],
+      siteGeoPoint,
+      ...result
+    } = await service.searchStudies(
       {
         queryTerm: essie.query,
         queryCond: essie.conditionQuery,
@@ -899,6 +919,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
         pageSize: Math.min(input.pageSize, pageCap),
         pageToken: input.pageToken,
         includeUnknownEnrollment,
+        addSiteGeoPoint: geoCenter !== undefined,
       },
       ctx,
     );
@@ -912,9 +933,16 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     // With an active geoFilter, lead each study with its matched (nearest) site:
     // upstream returns locations in registration order, so the first entry is
     // often a far-away site and the filter reads as broken. Re-rank only — the
-    // full locations[] set is preserved.
-    const geoCenter = parseGeoFilterCenter(geoFilter);
-    if (geoCenter) reRankLocationsByProximity(result.studies as RawStudyShape[], geoCenter);
+    // full locations[] set is preserved. Coordinates the service added leave
+    // every site once measured, before either surface renders, so the caller
+    // gets the fields it named plus distanceMi.
+    if (geoCenter) {
+      reRankLocationsByProximity(
+        result.studies as RawStudyShape[],
+        geoCenter,
+        siteGeoPoint === 'added',
+      );
+    }
 
     // Echo the applied search criteria on every response (not only empty ones)
     // so agents can confirm which filters were actually in effect when a result
@@ -948,6 +976,15 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     // supplied a cursor is the only available signal, and no look-ahead request
     // or cross-call state is needed to read it.
     const pageExhausted = input.pageToken !== undefined && result.studies.length === 0;
+
+    // The sentences that close whichever notice this page carries, the radius
+    // cap last (#153's rule): on a page of studies whose sites the request had
+    // no room to fetch coordinates for, that they keep registration order; then
+    // the radius cap.
+    const closing = [
+      siteGeoPoint === 'no_room' && result.studies.length > 0 ? SITES_ORDER_NOTICE : undefined,
+      radiusCap,
+    ].filter((sentence) => sentence !== undefined);
 
     // Recovery guidance only when nothing matched. Withheld on an exhausted
     // continuation: that cohort already matched on earlier pages, so telling
@@ -995,8 +1032,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
         );
       }
 
-      // The radius cap closes whichever notice the response carries (#153's rule).
-      if (radiusCap) noticeParts.push(radiusCap);
+      noticeParts.push(...closing);
       if (noticeParts.length > 0) ctx.enrich.notice(noticeParts.join(' '));
     }
 
@@ -1034,14 +1070,10 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     if (input.pageSize > pageCap && servedToken !== undefined) {
       const shown = result.studies.length;
       const pageCapped = pageCapNotice(input.pageSize, pageCap, shown, capBasis);
-      ctx.enrich.truncated({
-        shown,
-        cap: pageCap,
-        guidance: radiusCap ? `${pageCapped} ${radiusCap}` : pageCapped,
-      });
-    } else if (radiusCap && !noMatch) {
-      // No other notice applies to this page, so the cap sentence stands alone.
-      ctx.enrich.notice(radiusCap);
+      ctx.enrich.truncated({ shown, cap: pageCap, guidance: [pageCapped, ...closing].join(' ') });
+    } else if (closing.length > 0 && !noMatch) {
+      // No other notice applies to this page, so the closing sentences stand alone.
+      ctx.enrich.notice(closing.join(' '));
     }
 
     return {

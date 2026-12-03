@@ -188,6 +188,7 @@ export interface RawStudyShape {
         timePerspective?: string;
       };
       enrollmentInfo?: { count?: number; type?: string };
+      expandedAccessTypes?: { individual?: boolean; intermediate?: boolean; treatment?: boolean };
       nPtrsToThisExpAccNctId?: number;
       patientRegistry?: boolean;
       phases?: string[];
@@ -230,6 +231,7 @@ export interface RawStudyShape {
       secondaryOutcomes?: ProtocolOutcome[];
     };
     oversightModule?: {
+      fdaaa801Violation?: boolean;
       isFdaRegulatedDevice?: boolean;
       isFdaRegulatedDrug?: boolean;
       isPpsd?: boolean;
@@ -261,6 +263,7 @@ export interface RawStudyShape {
     };
     statusModule?: {
       completionDateStruct?: DateStruct;
+      delayedPosting?: boolean;
       dispFirstPostDateStruct?: DateStruct;
       dispFirstSubmitDate?: string;
       dispFirstSubmitQcDate?: string;
@@ -277,6 +280,7 @@ export interface RawStudyShape {
       resultsFirstPostDateStruct?: DateStruct;
       resultsFirstSubmitDate?: string;
       resultsFirstSubmitQcDate?: string;
+      resultsWaived?: boolean;
       startDateStruct?: DateStruct;
       statusVerifiedDate?: string;
       studyFirstPostDateStruct?: DateStruct;

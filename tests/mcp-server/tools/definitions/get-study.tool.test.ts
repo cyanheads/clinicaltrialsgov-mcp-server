@@ -16,7 +16,16 @@ vi.mock('@/services/clinical-trials/clinical-trials-service.js', () => ({
 }));
 
 import { getStudy } from '@/mcp-server/tools/definitions/get-study.tool.js';
-import { loadStudyFixture, missingLeaves } from '../../../helpers/format-parity.js';
+import {
+  loadStudyFixture,
+  missingBooleanLeaves,
+  missingLeaves,
+} from '../../../helpers/format-parity.js';
+
+type StudyOutput = Parameters<NonNullable<typeof getStudy.format>>[0];
+
+/** The rendered `content[]` text of a record payload. */
+const renderStudy = (output: StudyOutput) => (getStudy.format!(output)[0] as { text: string }).text;
 
 describe('getStudy', () => {
   const mockService = { getStudy: vi.fn() };
@@ -2144,6 +2153,7 @@ describe('getStudy', () => {
     it('renders every leaf of an interventional record (NCT03722472)', async () => {
       const { result, text } = await renderFixture('nct03722472', 'NCT03722472');
       expect(missingLeaves(result, text)).toEqual([]);
+      expect(missingBooleanLeaves(result, renderStudy)).toEqual([]);
       // Leaves the formatter previously dropped, spot-checked by value.
       expect(text).toContain(
         'The number of subjects experiencing solicited local injection site reactions within 7 days',
@@ -2161,6 +2171,7 @@ describe('getStudy', () => {
     it('renders every leaf of an observational record (NCT06323538)', async () => {
       const { result, text } = await renderFixture('nct06323538', 'NCT06323538');
       expect(missingLeaves(result, text)).toEqual([]);
+      expect(missingBooleanLeaves(result, renderStudy)).toEqual([]);
       // Observational studies exercise a design/eligibility subtree that
       // interventional records never populate.
       expect(text).toContain('Observational Model: COHORT');
@@ -2182,6 +2193,191 @@ describe('getStudy', () => {
       // Limits shape both channels at the handler, so parity still holds.
       expect(missingLeaves(result, text)).toEqual([]);
       expect(text).toContain('outcomeLimit=2');
+    });
+  });
+
+  describe('top-level keys no section reads (format-parity)', () => {
+    const render = async (study: Record<string, unknown>, nctId: string) => {
+      mockService.getStudy.mockResolvedValue(study);
+      const ctx = createMockContext({ errors: getStudy.errors });
+      const result = await getStudy.handler(getStudy.input!.parse({ nctId }), ctx);
+      return { result, text: (getStudy.format!(result)[0] as { text: string }).text };
+    };
+
+    // A verbatim record holds only the top-level keys the sections read, so its
+    // rendering gains no line from the remainder pass.
+    it.each([
+      ['nct03722472', 'NCT03722472', 143],
+      ['nct06323538', 'NCT06323538', 233],
+      ['nct07062965', 'NCT07062965', 241],
+    ])(
+      'renders %s line for line as before, with no Other Fields section',
+      async (fixture, nctId, lineCount) => {
+        const { result, text } = await render(loadStudyFixture(fixture), nctId);
+        expect(text).not.toContain('## Other Fields');
+        expect(text.split('\n')).toHaveLength(lineCount);
+        expect(missingBooleanLeaves(result, renderStudy)).toEqual([]);
+      },
+    );
+
+    it('renders a top-level key no section reads on both channels', async () => {
+      const futureSection = { futureModule: { reviewNote: 'Registry review pending XQ7' } };
+      const { result, text } = await render(
+        { ...loadStudyFixture('nct06323538'), futureSection, futureFlag: 'FUTURE-FLAG-XQ7' },
+        'NCT06323538',
+      );
+
+      expect(result.study.futureSection).toStrictEqual(futureSection);
+      expect(result.study.futureFlag).toBe('FUTURE-FLAG-XQ7');
+      expect(text).toContain('## Other Fields');
+      expect(text).toContain('Future > Review Note: Registry review pending XQ7');
+      expect(text).toContain('Future Flag: FUTURE-FLAG-XQ7');
+      expect(missingLeaves(result, text)).toEqual([]);
+    });
+
+    it('renders no Other Fields section for a top-level key holding nothing', async () => {
+      const { result, text } = await render(
+        { ...loadStudyFixture('nct06323538'), futureSection: null, futureNote: '' },
+        'NCT06323538',
+      );
+
+      expect(result.study).toHaveProperty('futureNote', '');
+      expect(text).not.toContain('## Other Fields');
+    });
+  });
+
+  describe('posting, FDAAA 801, and expanded-access-type booleans (#216)', () => {
+    const record = (protocolSection: Record<string, unknown>, hasResults?: boolean) => ({
+      filtersApplied: {},
+      study: {
+        ...(hasResults == null ? {} : { hasResults }),
+        protocolSection: {
+          identificationModule: { nctId: 'NCT12345678', briefTitle: 'X' },
+          ...protocolSection,
+        },
+      },
+    });
+    const lines = (protocolSection: Record<string, unknown>, hasResults?: boolean) =>
+      renderStudy(record(protocolSection, hasResults)).split('\n');
+
+    it('renders every boolean leaf, each on its own line and in its place', () => {
+      const output = record(
+        {
+          statusModule: {
+            delayedPosting: true,
+            resultsWaived: true,
+            expandedAccessInfo: { hasExpandedAccess: true },
+          },
+          designModule: {
+            nPtrsToThisExpAccNctId: 2,
+            patientRegistry: false,
+            expandedAccessTypes: { individual: true, intermediate: true, treatment: true },
+          },
+          oversightModule: { oversightHasDmc: true, isPpsd: false, fdaaa801Violation: true },
+          eligibilityModule: { healthyVolunteers: true, genderBased: false },
+        },
+        false,
+      );
+      const text = renderStudy(output);
+
+      expect(text).toContain(
+        '\n**Has Results:** no\n**Posting:** Delayed Posting: Yes | Results Waived: Yes\n**Expanded Access:** Available: Yes\n',
+      );
+      expect(text).toContain(
+        '\n**Studies Referencing This Expanded Access:** 2\n**Expanded Access Types:** Individual: Yes | Intermediate: Yes | Treatment: Yes\n',
+      );
+      expect(text.split('\n')).toContain(
+        '**Oversight:** DMC: Yes | Pediatric Postmarket Surveillance: No | FDAAA 801 Violation: Yes',
+      );
+      expect(missingBooleanLeaves(output, renderStudy)).toEqual([]);
+    });
+
+    it('leaves the payload it flips unmodified', () => {
+      const output = record({ statusModule: { delayedPosting: true } });
+      const before = structuredClone(output);
+      missingBooleanLeaves(output, renderStudy);
+      expect(output).toStrictEqual(before);
+    });
+
+    it.each([
+      [{ statusModule: { delayedPosting: true } }, '**Posting:** Delayed Posting: Yes'],
+      [{ statusModule: { resultsWaived: true } }, '**Posting:** Results Waived: Yes'],
+      [{ statusModule: { resultsWaived: false } }, '**Posting:** Results Waived: No'],
+      [
+        { statusModule: { delayedPosting: false, resultsWaived: true } },
+        '**Posting:** Delayed Posting: No | Results Waived: Yes',
+      ],
+      [
+        { designModule: { expandedAccessTypes: { treatment: true } } },
+        '**Expanded Access Types:** Treatment: Yes',
+      ],
+      [
+        { designModule: { expandedAccessTypes: { individual: false, intermediate: true } } },
+        '**Expanded Access Types:** Individual: No | Intermediate: Yes',
+      ],
+      [{ oversightModule: { fdaaa801Violation: true } }, '**Oversight:** FDAAA 801 Violation: Yes'],
+      [{ oversightModule: { fdaaa801Violation: false } }, '**Oversight:** FDAAA 801 Violation: No'],
+    ])(
+      'renders %j as its own line, with no sibling line or field it would follow',
+      (protocolSection, line) => {
+        expect(lines(protocolSection)).toContain(line);
+      },
+    );
+
+    it.each([
+      ['**Posting:**', { statusModule: { overallStatus: 'RECRUITING' } }],
+      ['**Expanded Access Types:**', { designModule: { expandedAccessTypes: {} } }],
+      ['**Oversight:**', { oversightModule: {} }],
+    ])('prints no %s line when no leaf of it is present', (label, protocolSection) => {
+      expect(lines(protocolSection, false).filter((l) => l.startsWith(label))).toEqual([]);
+    });
+
+    it('renders a withheld record with its posting line and no empty Eligibility heading', () => {
+      // NCT05395884 as ClinicalTrials.gov publishes it: a delayed-posting device
+      // study whose details, eligibility included, are withheld.
+      const text = renderStudy({
+        filtersApplied: {},
+        study: {
+          hasResults: false,
+          protocolSection: {
+            identificationModule: { nctId: 'NCT05395884', briefTitle: '[Redacted]' },
+            statusModule: {
+              overallStatus: 'WITHHELD',
+              delayedPosting: true,
+              expandedAccessInfo: { hasExpandedAccess: false },
+            },
+            sponsorCollaboratorsModule: { leadSponsor: { name: '[Redacted]' } },
+          },
+          derivedSection: { miscInfoModule: { versionHolder: '2026-12-02' } },
+        },
+      });
+
+      expect(text).toBe(
+        [
+          '# Study NCT05395884: [Redacted]',
+          '**Status:** WITHHELD',
+          '**Has Results:** no',
+          '**Posting:** Delayed Posting: Yes',
+          '**Expanded Access:** Available: No',
+          '**Sponsor:** [Redacted]',
+          '',
+          '*Data version: 2026-12-02*',
+        ].join('\n'),
+      );
+    });
+
+    it('prints no Eligibility heading over an eligibilityModule holding nothing', () => {
+      const text = renderStudy(record({ eligibilityModule: {} }));
+      expect(text).not.toContain('## Eligibility');
+    });
+
+    it.each([
+      [{ sex: 'ALL' }, '\n\n## Eligibility\n**Sex:** ALL'],
+      [{ healthyVolunteers: false }, '\n\n## Eligibility\n**Healthy Volunteers:** No'],
+      [{ studyPopulation: 'Adults.' }, '\n\n## Eligibility\n\n**Study Population:**\nAdults.'],
+      [{ eligibilityCriteria: 'Inclusion: adults.' }, '\n\n## Eligibility\n\nInclusion: adults.'],
+    ])('keeps the Eligibility heading directly above %j', (eligibilityModule, block) => {
+      expect(renderStudy(record({ eligibilityModule }))).toContain(block);
     });
   });
 });

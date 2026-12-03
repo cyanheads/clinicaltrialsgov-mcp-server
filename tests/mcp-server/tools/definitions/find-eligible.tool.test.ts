@@ -5,15 +5,31 @@
 
 import { z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode, rateLimited, validationError } from '@cyanheads/mcp-ts-core/errors';
-import { createMockContext, getEnrichment, runToolContract } from '@cyanheads/mcp-ts-core/testing';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  createMockContext,
+  getEnrichment,
+  type MockContextLogger,
+  runToolContract,
+} from '@cyanheads/mcp-ts-core/testing';
+import { afterEach, beforeEach, describe, expect, it, type Mock, vi } from 'vitest';
 
-const { mockGetService } = vi.hoisted(() => ({
+const { counters, mockGetService } = vi.hoisted(() => ({
+  /** Every counter the tool module creates, by name, as each import creates it. */
+  counters: new Map<string, { add: Mock; description: string; unit: string | undefined }>(),
   mockGetService: vi.fn(),
 }));
 
 vi.mock('@/services/clinical-trials/clinical-trials-service.js', () => ({
   getClinicalTrialsService: mockGetService,
+}));
+
+vi.mock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@cyanheads/mcp-ts-core/utils')>()),
+  createCounter: (name: string, description: string, unit?: string) => {
+    const counter = { add: vi.fn(), description, unit };
+    counters.set(name, counter);
+    return { add: counter.add };
+  },
 }));
 
 import {
@@ -24,6 +40,31 @@ import {
 import { readMarkdown } from '../../../helpers/commonmark.js';
 import { expectLinearGrowth, LINE_BREAK_SHAPES } from '../../../helpers/cpu-timing.js';
 import { loadStudyFixture, missingLeaves } from '../../../helpers/format-parity.js';
+
+/** The counter the statically imported tool records to (#213). */
+const ageAbove120Counter = counters.get('clinicaltrials.find_eligible.age_above_120');
+
+/** A rejected call's structuredContent. */
+interface Rejection {
+  error: {
+    code: number;
+    data?: { issues?: unknown[]; reason?: string };
+    message: string;
+  };
+}
+
+/** How 2.11.5 refuses 121 years, from the age field's own bound (#213). */
+const REFUSED_121_YEARS = {
+  message:
+    'Input validation error: Invalid arguments for tool clinicaltrials_find_eligible: age: Too big: expected number to be <=120',
+  issues:
+    '[{"origin":"number","code":"too_big","maximum":120,"inclusive":true,"path":["age"],"message":"Too big: expected number to be <=120"}]',
+  text: 'Error: Input validation error: Invalid arguments for tool clinicaltrials_find_eligible: age: Too big: expected number to be <=120\n\n(reason invalid_arguments)',
+};
+
+/** The age property 2.11.5 advertises, byte for byte (#213). */
+const AGE_SCHEMA_2_11_5 =
+  '{"type":"integer","minimum":0,"maximum":120,"description":"Patient age as a whole number in ageUnit (years unless ageUnit says otherwise)."}';
 
 /** The once-per-response caveat on the results path (#147), pinned verbatim. */
 const CANDIDATE_NOTICE =
@@ -683,13 +724,198 @@ describe('findEligible', () => {
       expect(readMarkdown(textOf(result))).toContain(`| age=30 ${ageUnit} | sex=ALL`);
     });
 
-    it.each(['years', 'months', 'weeks', 'days'])('keeps age an integer 0-120 in %s', (ageUnit) => {
-      for (const age of [0, 120]) {
-        expect(() => findEligible.input!.parse({ ...baseInput, age, ageUnit })).not.toThrow();
-      }
-      for (const age of [-1, 121, 0.5, 6.5]) {
-        expect(() => findEligible.input!.parse({ ...baseInput, age, ageUnit })).toThrow();
-      }
+    // ClinicalTrials.gov reads a 7-day week, a 30-day month, and a 360-day
+    // year, so each unit's maximum is 120 of its years and one past it reads
+    // past 120 years upstream (#213).
+    it.each([
+      ['years', 120],
+      ['months', 1440],
+      ['weeks', 6171],
+      ['days', 43_200],
+    ] as const)(
+      'keeps age an integer from 0 to 120 years in %s, at most %i',
+      async (ageUnit, maximum) => {
+        for (const age of [0, maximum]) {
+          expect(() => findEligible.input!.parse({ ...baseInput, age, ageUnit })).not.toThrow();
+        }
+        for (const age of [-1, 0.5, 6.5]) {
+          expect(() => findEligible.input!.parse({ ...baseInput, age, ageUnit })).toThrow();
+        }
+
+        const result = await runToolContract(findEligible, {
+          ...baseInput,
+          age: maximum + 1,
+          ageUnit,
+        });
+        const { error } = result.structuredContent as Rejection;
+        expect(result.isError).toBe(true);
+        expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+        expect(error.data?.reason).toBe('invalid_arguments');
+        expect(error.message).toBe(
+          `Input validation error: Invalid arguments for tool clinicaltrials_find_eligible: age: Too big: expected number to be <=${maximum}`,
+        );
+        expect(mockService.searchStudies).not.toHaveBeenCalled();
+      },
+    );
+
+    it('accepts 180 days, sends it unconverted, and returns candidates (#213)', async () => {
+      mockService.searchStudies.mockResolvedValue({
+        studies: [
+          {
+            protocolSection: {
+              identificationModule: { nctId: 'NCT00000001', briefTitle: 'Infant leukemia study' },
+              statusModule: { overallStatus: 'RECRUITING' },
+            },
+          },
+        ],
+        totalCount: 1,
+      });
+      const daysFilter =
+        '(AREA[MinimumAge]RANGE[MIN, 180 days] OR AREA[MinimumAge]MISSING) AND (AREA[MaximumAge]RANGE[180 days, MAX] OR AREA[MaximumAge]MISSING)';
+
+      const result = await runToolContract(findEligible, {
+        age: 180,
+        ageUnit: 'days',
+        sex: 'ALL',
+        conditions: ['leukemia'],
+        location: { country: 'United States' },
+      });
+
+      expect(result.isError).toBeFalsy();
+      expect(mockService.searchStudies.mock.calls[0]![0].filterAdvanced).toBe(daysFilter);
+      const structured = result.structuredContent as {
+        searchCriteria: Record<string, unknown>;
+        studies: unknown[];
+      };
+      expect(structured.studies).toHaveLength(1);
+      expect(structured.searchCriteria).toMatchObject({
+        age: 180,
+        ageUnit: 'days',
+        advancedFilter: daysFilter,
+      });
+      expect(readMarkdown(textOf(result))).toContain('| age=180 days | sex=ALL');
+    });
+
+    it('refuses 121 years with the code, reason, message, and issue it always has (#213)', async () => {
+      const result = await runToolContract(findEligible, { ...baseInput, age: 121 });
+      const { error } = result.structuredContent as Rejection;
+
+      expect(result.isError).toBe(true);
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data?.reason).toBe('invalid_arguments');
+      expect(error.message).toBe(REFUSED_121_YEARS.message);
+      expect(JSON.stringify(error.data?.issues)).toBe(REFUSED_121_YEARS.issues);
+      expect(textOf(result)).toBe(REFUSED_121_YEARS.text);
+    });
+
+    // The per-unit bound sits on the root, which Zod skips after another
+    // field's error unless told otherwise; the age field's own bound never was.
+    it.each([
+      { age: 121, ageUnit: undefined, maximum: 120 },
+      { age: 43_201, ageUnit: 'days', maximum: 43_200 },
+    ])(
+      'reports $age $ageUnit past its maximum beside an error in another field (#213)',
+      ({ age, ageUnit, maximum }) => {
+        const parsed = findEligible.input!.safeParse({ ...baseInput, age, ageUnit, sex: 'X' });
+
+        expect(
+          parsed.error?.issues.map(({ code, path, message }) => ({ code, path, message })),
+        ).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({ code: 'invalid_value', path: ['sex'] }),
+            {
+              code: 'too_big',
+              path: ['age'],
+              message: `Too big: expected number to be <=${maximum}`,
+            },
+          ]),
+        );
+        expect(parsed.error?.issues).toHaveLength(2);
+      },
+    );
+
+    it('reports only the age field error when age is not a whole number (#213)', () => {
+      const parsed = findEligible.input!.safeParse({
+        ...baseInput,
+        age: 43_200.5,
+        ageUnit: 'days',
+      });
+
+      expect(parsed.error?.issues.map(({ code, path }) => ({ code, path }))).toEqual([
+        { code: 'invalid_type', path: ['age'] },
+      ]);
+    });
+
+    it.each([null, undefined, [], 'age 30'])(
+      'rejects arguments %j that are not an object before the age bound reads them (#213)',
+      (args) => {
+        const parsed = findEligible.input!.safeParse(args);
+
+        expect(parsed.error?.issues.map(({ code, path }) => ({ code, path }))).toEqual([
+          { code: 'invalid_type', path: [] },
+        ]);
+      },
+    );
+
+    it('advertises age without the 120 bound, naming each unit maximum (#213)', () => {
+      const { age, ageUnit } = (
+        z.toJSONSchema(findEligible.input!) as unknown as {
+          properties: Record<string, Record<string, unknown>>;
+        }
+      ).properties;
+
+      expect(JSON.stringify(age)).toBe(
+        JSON.stringify({
+          type: 'integer',
+          minimum: 0,
+          maximum: Number.MAX_SAFE_INTEGER,
+          description:
+            'Patient age as a whole number in ageUnit (years unless ageUnit says otherwise), at most 120 years: 120 years, 1440 months, 6171 weeks, or 43200 days.',
+        }),
+      );
+      expect(ageUnit?.description).toMatch(
+        / ClinicalTrials\.gov compares ages across units on a 7-day week, a 30-day month, and a 360-day year, so a day or week count taken from a birth date reads about 5 days older per year of age than the calendar age; give an older child or adult in months or years\.$/,
+      );
+    });
+
+    describe('an age above 120 (#213)', () => {
+      const AGE_ABOVE_120_LOG = 'Age above 120 accepted under per-unit bounds';
+
+      const loggedFor = async (age: number, ageUnit: string | undefined) => {
+        const ctx = createMockContext({ errors: findEligible.errors });
+        await findEligible.handler(findEligible.input!.parse({ ...baseInput, age, ageUnit }), ctx);
+        return (ctx.log as MockContextLogger).calls.filter(({ msg }) => msg === AGE_ABOVE_120_LOG);
+      };
+
+      it('is counted in {calls} on clinicaltrials.find_eligible.age_above_120', () => {
+        expect(ageAbove120Counter).toMatchObject({
+          unit: '{calls}',
+          description: expect.stringContaining('age above 120'),
+        });
+      });
+
+      it.each([
+        [121, 'months'],
+        [6171, 'weeks'],
+        [43_200, 'days'],
+      ] as const)('logs %i %s once at info and counts it once', async (age, ageUnit) => {
+        const logged = await loggedFor(age, ageUnit);
+
+        expect(logged).toEqual([{ level: 'info', msg: AGE_ABOVE_120_LOG, data: { age, ageUnit } }]);
+        expect(ageAbove120Counter?.add.mock.calls).toEqual([
+          [1, { 'clinicaltrials.age_unit': ageUnit }],
+        ]);
+      });
+
+      it.each([
+        [120, 'months'],
+        [120, 'days'],
+        [120, undefined],
+        [0, 'weeks'],
+      ] as const)('neither logs nor counts %i %s', async (age, ageUnit) => {
+        expect(await loggedFor(age, ageUnit)).toEqual([]);
+        expect(ageAbove120Counter?.add).not.toHaveBeenCalled();
+      });
     });
 
     it.each(['Months', 'month', ' MONTH '])(
@@ -734,6 +960,10 @@ describe('findEligible', () => {
       { age: 52, ageUnit: 'weeks', extreme: true },
       { age: 53, ageUnit: 'weeks', extreme: false },
       { age: 120, ageUnit: 'days', extreme: true },
+      // Each unit's maximum (#213): 120 upstream years, 118.3 calendar years in days.
+      { age: 1440, ageUnit: 'months', extreme: true },
+      { age: 6171, ageUnit: 'weeks', extreme: true },
+      { age: 43_200, ageUnit: 'days', extreme: true },
     ])(
       'judges $age $ageUnit extreme=$extreme on the demographics stage, never the condition stage',
       async ({ age, ageUnit, extreme }) => {
@@ -750,6 +980,89 @@ describe('findEligible', () => {
         expect(notice.includes(note)).toBe(extreme);
         expect(notice).not.toMatch(/Age \d+ is at the extreme/);
         expect(textOf(staged).includes(note)).toBe(extreme);
+      },
+    );
+  });
+
+  // The off switch restores 2.11.5's age, advertised and enforced. The schema
+  // is built at import, so each case loads the tool fresh under the variable.
+  describe('CT_UNIT_AGE_BOUNDS (#213)', () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    });
+
+    async function loadWith(value: string) {
+      vi.resetModules();
+      vi.stubEnv('CT_UNIT_AGE_BOUNDS', value);
+      return (await import('@/mcp-server/tools/definitions/find-eligible.tool.js')).findEligible;
+    }
+
+    const ageSchemaOf = (tool: typeof findEligible) =>
+      JSON.stringify(
+        (z.toJSONSchema(tool.input!) as unknown as { properties: { age: unknown } }).properties.age,
+      );
+
+    it('false advertises the age property 2.11.5 advertises, byte for byte', async () => {
+      expect(ageSchemaOf(await loadWith('false'))).toBe(AGE_SCHEMA_2_11_5);
+    });
+
+    it.each([
+      [121, 'days'],
+      [43_200, 'days'],
+      [121, 'months'],
+      [121, 'weeks'],
+      [999, 'years'],
+    ] as const)('false refuses %i %s at 120, as 2.11.5 does', async (age, ageUnit) => {
+      const tool = await loadWith('false');
+      const result = await runToolContract(tool, { ...baseInput, age, ageUnit });
+      const { error } = result.structuredContent as Rejection;
+
+      expect(result.isError).toBe(true);
+      expect(error.code).toBe(JsonRpcErrorCode.InvalidParams);
+      expect(error.data?.reason).toBe('invalid_arguments');
+      expect(error.message).toBe(REFUSED_121_YEARS.message);
+      expect(JSON.stringify(error.data?.issues)).toBe(REFUSED_121_YEARS.issues);
+      expect((result.content as { text: string }[]).map(({ text }) => text).join('\n')).toBe(
+        REFUSED_121_YEARS.text,
+      );
+      expect(mockService.searchStudies).not.toHaveBeenCalled();
+    });
+
+    it('false accepts 0 and 120 in every unit, and refuses -1, 0.5, and 6.5', async () => {
+      const tool = await loadWith('false');
+      for (const ageUnit of ['years', 'months', 'weeks', 'days']) {
+        for (const age of [0, 120]) {
+          expect(() => tool.input!.parse({ ...baseInput, age, ageUnit })).not.toThrow();
+        }
+        for (const age of [-1, 0.5, 6.5]) {
+          expect(() => tool.input!.parse({ ...baseInput, age, ageUnit })).toThrow();
+        }
+      }
+    });
+
+    it('false reports 121 years once, first, beside an error in another field', async () => {
+      const tool = await loadWith('false');
+      const parsed = tool.input!.safeParse({ ...baseInput, age: 121, sex: 'X' });
+
+      expect(parsed.error?.issues.map(({ code, path }) => ({ code, path }))).toEqual([
+        { code: 'too_big', path: ['age'] },
+        { code: 'invalid_value', path: ['sex'] },
+      ]);
+    });
+
+    it.each(['true', 'maybe', '', `\${user_config.CT_UNIT_AGE_BOUNDS}`])(
+      '%j bounds age per unit, the default',
+      async (value) => {
+        const tool = await loadWith(value);
+
+        expect(ageSchemaOf(tool)).not.toBe(AGE_SCHEMA_2_11_5);
+        expect(() =>
+          tool.input!.parse({ ...baseInput, age: 43_200, ageUnit: 'days' }),
+        ).not.toThrow();
+        expect(() => tool.input!.parse({ ...baseInput, age: 43_201, ageUnit: 'days' })).toThrow(
+          'Too big: expected number to be <=43200',
+        );
       },
     );
   });

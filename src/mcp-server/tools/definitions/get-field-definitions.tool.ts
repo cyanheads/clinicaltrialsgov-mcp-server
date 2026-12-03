@@ -6,6 +6,11 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
+import {
+  countLabel,
+  formatRemainingStudyFields,
+  UNCAPPED_FIELDS,
+} from '@/mcp-server/tools/utils/format-helpers.js';
 import { blankValueMessage, firstBlankParam } from '@/mcp-server/tools/utils/query-helpers.js';
 import { RECOVERY_HINTS } from '@/mcp-server/tools/utils/recovery-hints.js';
 import { getClinicalTrialsService } from '@/services/clinical-trials/clinical-trials-service.js';
@@ -34,6 +39,12 @@ function toFieldResult(node: FieldNode, path: string): FieldDefResult {
   if (node.description != null) r.description = node.description;
   return r;
 }
+
+/**
+ * The overview child keys format() reads. Any other key a child carries renders
+ * beneath it, so content[] keeps every key structuredContent does.
+ */
+const CHILD_KEYS_RENDERED = new Set(['name', 'piece', 'type', 'isEnum', 'hasChildren']);
 
 /** Convert a flat search-index entry into the tool's output shape. */
 function indexEntryToResult(entry: FieldIndexEntry): FieldDefResult {
@@ -153,7 +164,7 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
       .string()
       .optional()
       .describe(
-        'drill mode only. Dot-notation path to drill into — e.g., "protocolSection.designModule", "protocolSection.eligibilityModule", "resultsSection". Returns the section\'s individual fields.',
+        'drill mode only. Dot-notation path to drill into — e.g., "protocolSection.designModule", "protocolSection.eligibilityModule", "resultsSection". Returns the section\'s individual fields; a leaf path (e.g., "protocolSection.statusModule.overallStatus") returns that field\'s own definition.',
       ),
     limit: z
       .number()
@@ -320,7 +331,11 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
             `Path '${input.path}' not found. Top-level sections: ${tree.map((n) => n.name).join(', ')}.`,
           );
         }
-        const fields = flattenChildren(node, input.path);
+        // A leaf has nothing to flatten, so drilling to one answers with its own
+        // definition, the same entry a group drill lists for it.
+        const fields = node.children?.length
+          ? flattenChildren(node, input.path)
+          : [toFieldResult(node, input.path)];
         ctx.log.info('Field path resolved', { path: input.path, fieldCount: fields.length });
         return { fields, totalFields: fields.length, resolvedPath: input.path };
       }
@@ -354,9 +369,9 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
     const lines: string[] = [];
 
     if (result.resolvedPath) {
-      lines.push(`**${result.resolvedPath}** (${result.totalFields} fields):\n`);
+      lines.push(`**${result.resolvedPath}** (${countLabel(result.totalFields, 'field')}):\n`);
     } else if (result.fields.length > 0) {
-      lines.push(`${result.totalFields} field${result.totalFields === 1 ? '' : 's'}:\n`);
+      lines.push(`${countLabel(result.totalFields, 'field')}:\n`);
     }
 
     for (const field of result.fields) {
@@ -377,6 +392,12 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
           const cts = ct || ce ? ` (${ct}${ce})` : '';
           const arrow = child.hasChildren ? ' →' : '';
           lines.push(`    ${child.name as string}${cp}${cts}${arrow}`);
+          for (const line of formatRemainingStudyFields(
+            child,
+            CHILD_KEYS_RENDERED,
+            UNCAPPED_FIELDS,
+          ))
+            lines.push(`    ${line}`);
         }
       } else {
         lines.push(`${field.name}${piece}${typeStr}${path}`);

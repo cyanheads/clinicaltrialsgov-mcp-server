@@ -2071,6 +2071,153 @@ describe('searchStudies', () => {
     });
   });
 
+  // Under a geoFilter the service adds LocationGeoPoint to a fields list that
+  // reaches the sites without it; the handler sorts by it, then drops it (#217).
+  describe('site coordinates the caller left out of fields (#217)', () => {
+    const GEO = 'distance(47.6062,-122.3321,50mi)';
+    const SITE_FIELDS = ['NCTId', 'LocationCity', 'LocationState', 'LocationStatus'];
+    const SITES_ORDER =
+      'Sites keep registration order without distanceMi: sorting them by distance needs LocationGeoPoint, which fields does not name, and adding it would run the request past the length ClinicalTrials.gov accepts. Name fewer fields, or shorten the query or filter text, to make room.';
+    const MI_SENTENCE =
+      'The geoFilter radius is past 12,451 mi, and no two points on Earth lie farther apart than that, so it was sent as 12451 mi: both reach every site that publishes coordinates.';
+    type Site = { city?: string; distanceMi?: number; geoPoint?: unknown };
+    type SitesStudy = {
+      protocolSection: { contactsLocationsModule: { locations: Site[] } };
+    };
+    /** A study as upstream answers the site fields: registration order, coordinates when sent for. */
+    const study = (withGeo: boolean) => {
+      const at = (lat: number, lon: number) => (withGeo ? { geoPoint: { lat, lon } } : {});
+      return {
+        protocolSection: {
+          identificationModule: { nctId: 'NCT00635505' },
+          contactsLocationsModule: {
+            locations: [
+              { city: 'Phoenix', state: 'AZ', status: 'COMPLETED', ...at(33.4484, -112.074) },
+              { city: 'Redmond', state: 'WA', status: 'RECRUITING', ...at(47.674, -122.1215) },
+              { city: 'Unknown', status: 'RECRUITING' },
+            ],
+          },
+        },
+      };
+    };
+    const run = async (input: Record<string, unknown>, answer: Record<string, unknown>) => {
+      mockService.searchStudies.mockResolvedValue(answer);
+      const result = await runToolContract(searchStudies, input);
+      expect(result.isError).toBeFalsy();
+      const sc = result.structuredContent as Record<string, unknown> & { studies: SitesStudy[] };
+      const text = (result.content as { text: string }[]).map((b) => b.text).join('\n');
+      return {
+        sc,
+        sites: sc.studies[0]?.protocolSection.contactsLocationsModule.locations,
+        lines: text.split('\n'),
+        seen: readMarkdown(text),
+      };
+    };
+
+    it('asks the service for site coordinates under a geoFilter, and only there', async () => {
+      mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 0 });
+      await runToolContract(searchStudies, { geoFilter: GEO, fields: SITE_FIELDS });
+      await runToolContract(searchStudies, { fields: SITE_FIELDS });
+
+      const sent = mockService.searchStudies.mock.calls.map(([params]) => params);
+      expect(sent.map((p) => p.addSiteGeoPoint)).toEqual([true, false]);
+      expect(sent.map((p) => p.fields)).toEqual([SITE_FIELDS, SITE_FIELDS]);
+    });
+
+    it('sorts by the coordinates it added, then drops them from both surfaces', async () => {
+      const { sc, sites, lines } = await run(
+        { geoFilter: GEO, fields: SITE_FIELDS },
+        { studies: [study(true)], totalCount: 1, siteGeoPoint: 'added' },
+      );
+
+      expect(sites).toEqual([
+        { city: 'Redmond', state: 'WA', status: 'RECRUITING', distanceMi: 10.9 },
+        { city: 'Phoenix', state: 'AZ', status: 'COMPLETED', distanceMi: 1114.5 },
+        { city: 'Unknown', status: 'RECRUITING' },
+      ]);
+      expect(lines).toEqual(
+        expect.arrayContaining([
+          '  Locations (3):',
+          '    - Redmond, WA [RECRUITING] (10.9 mi)',
+          '    - Phoenix, AZ [COMPLETED] (1114.5 mi)',
+          '    - Unknown [RECRUITING]',
+        ]),
+      );
+      expect(lines.join('\n')).not.toMatch(/@-?\d/);
+      expect(sc.requestedFields).toEqual(SITE_FIELDS);
+      expect(sc).not.toHaveProperty('siteGeoPoint');
+      expect(sc).not.toHaveProperty('notice');
+    });
+
+    it('keeps the coordinates the caller named', async () => {
+      const { sites, lines } = await run(
+        { geoFilter: GEO, fields: [...SITE_FIELDS, 'LocationGeoPoint'] },
+        { studies: [study(true)], totalCount: 1 },
+      );
+
+      expect(sites?.[0]).toEqual({
+        city: 'Redmond',
+        state: 'WA',
+        status: 'RECRUITING',
+        geoPoint: { lat: 47.674, lon: -122.1215 },
+        distanceMi: 10.9,
+      });
+      expect(lines).toContain('    - Redmond, WA [RECRUITING] (10.9 mi) @47.674,-122.1215');
+    });
+
+    it('says sites keep registration order when the request had no room for them', async () => {
+      const { sc, sites, seen } = await run(
+        { geoFilter: GEO, fields: SITE_FIELDS },
+        { studies: [study(false)], totalCount: 1, siteGeoPoint: 'no_room' },
+      );
+
+      expect(sites?.map((s) => [s.city, s.distanceMi])).toEqual([
+        ['Phoenix', undefined],
+        ['Redmond', undefined],
+        ['Unknown', undefined],
+      ]);
+      expect(sc.notice).toBe(SITES_ORDER);
+      expect(seen).toContain(SITES_ORDER);
+      expect(sc).not.toHaveProperty('siteGeoPoint');
+    });
+
+    it('comes before the radius-cap sentence', async () => {
+      const { sc, seen } = await run(
+        { geoFilter: 'distance(47.6062,-122.3321,12452mi)', fields: SITE_FIELDS },
+        { studies: [study(false)], totalCount: 1, siteGeoPoint: 'no_room' },
+      );
+
+      expect(sc.notice).toBe(`${SITES_ORDER} ${MI_SENTENCE}`);
+      expect(seen).toContain(`${SITES_ORDER} ${MI_SENTENCE}`);
+    });
+
+    it('follows the page-cap notice', async () => {
+      const { sc, seen } = await run(
+        { geoFilter: GEO, fields: SITE_FIELDS, pageSize: 500 },
+        {
+          studies: [study(false)],
+          totalCount: 546028,
+          nextPageToken: 'tok_page2',
+          siteGeoPoint: 'no_room',
+        },
+      );
+
+      const notice = `Requested pageSize 500 is above this server's per-page cap of 200, so this page holds 1 study. Pass nextPageToken to continue. ${SITES_ORDER}`;
+      expect(sc).toMatchObject({ truncated: true, shown: 1, cap: 200 });
+      expect(sc.notice).toBe(notice);
+      expect(seen).toContain(notice);
+    });
+
+    it('adds nothing to a page with no studies', async () => {
+      const { sc } = await run(
+        { geoFilter: GEO, fields: SITE_FIELDS },
+        { studies: [], totalCount: 0, siteGeoPoint: 'no_room' },
+      );
+
+      expect(sc.notice).toBe('Try removing or broadening filters.');
+    });
+  });
+
   // #93 routed the shapes upstream rejects with `incorrect format` to the typed
   // geo_invalid contract. The shapes upstream does NOT reject are the gap this
   // covers: a unit-less radius answers 200 with a near-empty set (read as metres),

@@ -37,21 +37,52 @@ const ServerConfigSchema = z.object({
     ),
 });
 
+/** The settings `ClinicalTrialsService` reads at request time. */
 export type ServerConfig = z.infer<typeof ServerConfigSchema>;
+
+/**
+ * `CT_UNIT_AGE_BOUNDS`, kept out of {@link ServerConfig}: it shapes
+ * `clinicaltrials_find_eligible`'s input schema, which is built at import, so
+ * it is read once there through {@link unitAgeBoundsEnabled} and never at
+ * request time. {@link getServerConfig} still validates it.
+ */
+const unitAgeBounds = z
+  .stringbool()
+  .default(true)
+  .describe(
+    'Whether clinicaltrials_find_eligible bounds age per unit (120 years, 1440 months, 6171 weeks, or 43200 days); false bounds it at 120 in every unit',
+  );
 
 let _config: ServerConfig | undefined;
 
 /**
  * Get server configuration, parsed from env vars on first call and cached.
  * First called from `setup()` (via `initClinicalTrialsService()`), never at
- * module import, so an invalid `CT_*` value reaches the framework's startup
- * configuration banner. Throws a ConfigurationError naming the variable.
+ * module import, so an invalid `CT_*` value — `CT_UNIT_AGE_BOUNDS` included —
+ * reaches the framework's startup configuration banner. Throws a
+ * ConfigurationError naming the variable.
  */
 export function getServerConfig(): ServerConfig {
-  _config ??= parseEnvConfig(ServerConfigSchema, {
+  _config ??= parseEnvConfig(ServerConfigSchema.extend({ unitAgeBounds }), {
     apiBaseUrl: 'CT_API_BASE_URL',
     requestTimeoutMs: 'CT_REQUEST_TIMEOUT_MS',
     maxPageSize: 'CT_MAX_PAGE_SIZE',
+    unitAgeBounds: 'CT_UNIT_AGE_BOUNDS',
   });
   return _config;
+}
+
+const UnitAgeBoundsSchema = z.object({ unitAgeBounds: unitAgeBounds.catch(true) });
+
+/**
+ * `CT_UNIT_AGE_BOUNDS` alone, for the one read that has to happen at import:
+ * `clinicaltrials_find_eligible` builds its `age` schema when its definition
+ * loads, before `setup()`. Reads only this variable, so a bad value in another
+ * `CT_*` variable cannot fail the import; a bad value here reads as on, and the
+ * full parse in `setup()` fails startup on it with the configuration banner.
+ * `parseEnvConfig` loads `./.env` before reading, so a value set only there
+ * applies under Node as under Bun.
+ */
+export function unitAgeBoundsEnabled(): boolean {
+  return parseEnvConfig(UnitAgeBoundsSchema, { unitAgeBounds: 'CT_UNIT_AGE_BOUNDS' }).unitAgeBounds;
 }

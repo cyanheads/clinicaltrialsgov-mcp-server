@@ -854,12 +854,12 @@ describe('an explicit field_invalid hint outranks the declared one on the wire (
  */
 describe('an explicit field_invalid hint blaming no field reaches the wire (#206)', () => {
   const BESIDE = 'AREA[LocationGeoPoint]DISTANCE[lat,lon,radius] AND SEARCH[Location](…)';
-  const hint = `Move the DISTANCE[] or RANGE[] term out of SEARCH[Location](…) and join it beside the wrapper with AND: a radius as ${BESIDE} in the advancedFilter of clinicaltrials_search_studies or clinicaltrials_get_study_count, or as geoFilter on clinicaltrials_search_studies or location.near on clinicaltrials_find_eligible. Beside the wrapper the radius and the wrapper's terms can match different sites of one study, so check each in-range site's own status with clinicaltrials_get_study_record and nearLocation.`;
+  const hint = `Move the DISTANCE[] or RANGE[] term out of SEARCH[Location](…) and join it beside the wrapper with AND: a radius as ${BESIDE} in the advancedFilter of clinicaltrials_search_studies or clinicaltrials_get_study_count, or as geoFilter on clinicaltrials_search_studies or clinicaltrials_get_study_count, or as location.near on clinicaltrials_find_eligible. Beside the wrapper the radius and the wrapper's terms can match different sites of one study, so check each in-range site's own status with clinicaltrials_get_study_record and nearLocation.`;
   const literals = ['SEARCH[Location](…)', 'DISTANCE[]', 'RANGE[]', BESIDE];
   /** The refusal as the service raises it, for the parameter upstream names as `where`. */
   const operatorInLocationScope = (where: string) =>
     validationError(
-      `Error parsing query in ${where}: Cannot invoke "gov.nih.nlm.ncbi.ctg.common.datadefs.Piece.getDataType()" because the return value of "java.util.Map.get(Object)" is null. SEARCH[Location](…) evaluates no DISTANCE[] or RANGE[] term on any site field, so the term goes beside the wrapper, joined with AND: a radius as ${BESIDE}, or as geoFilter on clinicaltrials_search_studies or location.near on clinicaltrials_find_eligible.`,
+      `Error parsing query in ${where}: Cannot invoke "gov.nih.nlm.ncbi.ctg.common.datadefs.Piece.getDataType()" because the return value of "java.util.Map.get(Object)" is null. SEARCH[Location](…) evaluates no DISTANCE[] or RANGE[] term on any site field, so the term goes beside the wrapper, joined with AND: a radius as ${BESIDE}, or as geoFilter on clinicaltrials_search_studies or clinicaltrials_get_study_count, or as location.near on clinicaltrials_find_eligible.`,
       { reason: 'field_invalid', recovery: { hint } },
       { literals },
     );
@@ -947,7 +947,7 @@ describe('query_parse_error contracts name an unreadable DISTANCE[] operand', ()
       'Error parsing query in advanced filter: Radius must be set to less than or equal to 500 miles (805 kilometers)';
     const message = `${body}. DISTANCE[] reads three values, DISTANCE[lat,lon,radius]: a latitude from -90 to 90, a longitude from -180 to 180, and a radius of 1 to 500 mi or 1 to 805 km, written with its unit, as in AREA[LocationGeoPoint]DISTANCE[47.6062,-122.3321,25mi].`;
     const hint =
-      'Write the radius term as AREA[LocationGeoPoint]DISTANCE[lat,lon,radius] with a latitude from -90 to 90, a longitude from -180 to 180, and a radius of 1 to 500 mi or 1 to 805 km, written with its unit, such as 25mi or 40km. Past 500 mi or 805 km, leave the DISTANCE[] term out and pass the radius as geoFilter on clinicaltrials_search_studies or location.near on clinicaltrials_find_eligible, which take a larger one.';
+      'Write the radius term as AREA[LocationGeoPoint]DISTANCE[lat,lon,radius] with a latitude from -90 to 90, a longitude from -180 to 180, and a radius of 1 to 500 mi or 1 to 805 km, written with its unit, such as 25mi or 40km. Past 500 mi or 805 km, leave the DISTANCE[] term out and pass the radius as geoFilter on clinicaltrials_search_studies or clinicaltrials_get_study_count, or as location.near on clinicaltrials_find_eligible, which take a larger one.';
     const literals = [
       'DISTANCE[]',
       'DISTANCE[lat,lon,radius]',
@@ -1007,7 +1007,7 @@ describe('query_parse_error contracts name an unreadable DISTANCE[] operand', ()
  * is tabled at the service seam.
  */
 describe('#208 a 400 naming no cause on the wire', () => {
-  const expression = '(AREA[Phase]PHASE2) AND (NOT AREA[EnrollmentCount]RANGE[99999999, MAX])';
+  const expression = '(AREA[Phase]PHASE2) AND (NOT AREA[EnrollmentCount]99999999)';
   const hint =
     'Send the AREA[…], RANGE[…], and DISTANCE[…] terms of the expression one at a time to find the one ClinicalTrials.gov refuses, then look up the field it names with clinicaltrials_get_field_definitions.';
   const literals = [expression, 'AREA[…]', 'RANGE[…]', 'DISTANCE[…]'];

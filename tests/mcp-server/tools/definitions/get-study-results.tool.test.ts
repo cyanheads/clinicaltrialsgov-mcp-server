@@ -29,9 +29,19 @@ import { getStudyResults } from '@/mcp-server/tools/definitions/get-study-result
 import { formatReferenceLines, oneLine } from '@/mcp-server/tools/utils/format-helpers.js';
 import type { RawStudyShape } from '@/services/clinical-trials/types.js';
 import { expectLinearGrowth, LINE_BREAK_SHAPES } from '../../../helpers/cpu-timing.js';
-import { loadStudyFixture, missingLeaves } from '../../../helpers/format-parity.js';
+import {
+  loadStudyFixture,
+  missingBooleanLeaves,
+  missingLeaves,
+} from '../../../helpers/format-parity.js';
 
 const SECTIONS = ['outcomes', 'adverseEvents', 'participantFlow', 'baseline', 'moreInfo'] as const;
+
+type ResultsOutput = Parameters<NonNullable<typeof getStudyResults.format>>[0];
+
+/** The rendered `content[]` text of a results payload. */
+const renderResults = (output: ResultsOutput) =>
+  (getStudyResults.format!(output)[0] as { text: string }).text;
 
 /** Read the recovery hint off a `runToolContract` error envelope. */
 function wireRecoveryHint(result: { structuredContent?: unknown }): string | undefined {
@@ -4050,11 +4060,13 @@ describe('getStudyResults', () => {
       it(`renders every ${section} leaf in full mode`, async () => {
         const { result, text } = await render(section, false);
         expect(missingLeaves(result, text)).toEqual([]);
+        expect(missingBooleanLeaves(result, renderResults)).toEqual([]);
       });
 
       it(`renders every ${section} leaf in summary mode`, async () => {
         const { result, text } = await render(section, true);
         expect(missingLeaves(result, text)).toEqual([]);
+        expect(missingBooleanLeaves(result, renderResults)).toEqual([]);
       });
     }
 
@@ -4184,6 +4196,321 @@ describe('getStudyResults', () => {
       expect(deepest).toBeDefined();
       const classes = deepest!.classes as Array<{ title?: string }>;
       for (const cls of classes) if (cls.title) expect(text).toContain(cls.title);
+    });
+  });
+
+  describe('module keys a section formatter does not read (format-parity)', () => {
+    const MODULE_KEYS = {
+      adverseEvents: 'adverseEventsModule',
+      participantFlow: 'participantFlowModule',
+      baseline: 'baselineCharacteristicsModule',
+      moreInfo: 'moreInfoModule',
+    } as const;
+    type ModuleSection = keyof typeof MODULE_KEYS;
+    const MODULE_SECTIONS = Object.keys(MODULE_KEYS) as ModuleSection[];
+
+    /** NCT03722472 with one key added to a section's results module. */
+    const withModuleKey = (section: ModuleSection, key: string, value: unknown): RawStudyShape => {
+      const study = loadStudyFixture('nct03722472');
+      const modules = study.resultsSection as Record<string, Record<string, unknown>>;
+      modules[MODULE_KEYS[section]]![key] = value;
+      return study as RawStudyShape;
+    };
+
+    const render = async (study: RawStudyShape, section: ModuleSection, summary: boolean) => {
+      mockService.getStudiesBatch.mockResolvedValue([study]);
+      const ctx = createMockContext({ errors: getStudyResults.errors });
+      const input = getStudyResults.input!.parse({
+        nctIds: 'NCT03722472',
+        sections: section,
+        summary,
+      });
+      const result = await getStudyResults.handler(input, ctx);
+      return { result, text: (getStudyResults.format!(result)[0] as { text: string }).text };
+    };
+
+    // A verbatim module holds only the keys its formatter reads, so its
+    // rendering gains no line from the remainder pass.
+    it.each([
+      ['adverseEvents', false, 30],
+      ['adverseEvents', true, 22],
+      ['participantFlow', false, 14],
+      ['participantFlow', true, 13],
+      ['baseline', false, 31],
+      ['baseline', true, 9],
+      ['moreInfo', false, 6],
+      ['moreInfo', true, 6],
+    ] as const)(
+      'renders the %s module (summary: %s) line for line as before',
+      async (section, summary, lineCount) => {
+        const { text } = await render(
+          loadStudyFixture('nct03722472') as RawStudyShape,
+          section,
+          summary,
+        );
+        expect(text.split('\n')).toHaveLength(lineCount);
+      },
+    );
+
+    for (const section of MODULE_SECTIONS) {
+      it(`renders an unread ${section} module key on both channels in full mode`, async () => {
+        const value = `Future ${section} value XQ7`;
+        const { result, text } = await render(
+          withModuleKey(section, 'futureKey', value),
+          section,
+          false,
+        );
+
+        expect(result.results[0]![section]).toHaveProperty('futureKey', value);
+        expect(text).toContain(`Future Key: ${value}`);
+        expect(missingLeaves(result, text)).toEqual([]);
+      });
+
+      it(`leaves a ${section} module key out of both channels in summary mode`, async () => {
+        const value = `Future ${section} value XQ7`;
+        const { result, text } = await render(
+          withModuleKey(section, 'futureKey', value),
+          section,
+          true,
+        );
+
+        expect(result.results[0]![section]).not.toHaveProperty('futureKey');
+        expect(text).not.toContain(value);
+      });
+
+      it(`adds no line for a ${section} module key holding nothing`, async () => {
+        const plain = await render(
+          loadStudyFixture('nct03722472') as RawStudyShape,
+          section,
+          false,
+        );
+        const { result, text } = await render(
+          withModuleKey(section, 'futureKey', null),
+          section,
+          false,
+        );
+
+        expect(result.results[0]![section]).toHaveProperty('futureKey', null);
+        expect(text).toBe(plain.text);
+      });
+    }
+  });
+
+  describe('outcome-measure keys and calculatePct reach content[] (#216)', () => {
+    const FUTURE_VALUE = 'Future outcome value XQ7';
+
+    /** NCT03722472 with `extra` merged into outcome measure `index`. */
+    const withOutcomeKeys = (index: number, extra: Record<string, unknown>): RawStudyShape => {
+      const study = loadStudyFixture('nct03722472');
+      const modules = study.resultsSection as Record<string, Record<string, unknown>>;
+      const measures = modules.outcomeMeasuresModule!.outcomeMeasures as Array<
+        Record<string, unknown>
+      >;
+      Object.assign(measures[index]!, extra);
+      return study as RawStudyShape;
+    };
+
+    const render = async (study: RawStudyShape, summary: boolean) => {
+      mockService.getStudiesBatch.mockResolvedValue([study]);
+      const ctx = createMockContext({ errors: getStudyResults.errors });
+      const input = getStudyResults.input!.parse({
+        nctIds: 'NCT03722472',
+        sections: 'outcomes',
+        summary,
+      });
+      const result = await getStudyResults.handler(input, ctx);
+      return { result, text: renderResults(result) };
+    };
+
+    /** The lines of outcome measure `index`, from its bullet to the next measure's. */
+    const measureLines = (text: string, index: number) =>
+      text.split('\n- **')[index + 1]!.split('\n');
+
+    /** One full-mode outcome measure, rendered alone. */
+    const outcomeOutput = (measure: Record<string, unknown>): ResultsOutput => ({
+      results: [
+        {
+          nctId: 'NCT03515551',
+          title: 'Nivolumab Study',
+          hasResults: true,
+          outcomes: [
+            {
+              type: 'PRIMARY',
+              title: 'Phase 1: Number of Participants With Best Overall Response (BOR)',
+              populationDescription: 'All treated participants.',
+              typeUnitsAnalyzed: 'Participants',
+              ...measure,
+            },
+          ],
+        },
+      ],
+    });
+
+    // A verbatim measure holds only the keys formatOutcomes reads, so its
+    // rendering gains no line from the remainder pass.
+    it.each([
+      [false, 215],
+      [true, 46],
+    ])(
+      'renders the verbatim outcomes (summary: %s) line for line as before',
+      async (summary, n) => {
+        const { result, text } = await render(
+          loadStudyFixture('nct03722472') as RawStudyShape,
+          summary,
+        );
+        expect(text.split('\n')).toHaveLength(n);
+        expect(missingBooleanLeaves(result, renderResults)).toEqual([]);
+      },
+    );
+
+    it.each([
+      [false, '  Percentages: no'],
+      [true, '  Percentages: yes'],
+    ])(
+      'renders calculatePct %s on its own line under the Population line',
+      (calculatePct, line) => {
+        const output = outcomeOutput({ calculatePct });
+        expect(renderResults(output)).toContain(
+          `\n  Population: All treated participants.\n${line}\n  Units analyzed: Participants`,
+        );
+        expect(missingBooleanLeaves(output, renderResults)).toEqual([]);
+      },
+    );
+
+    it('prints no Percentages line for a measure without calculatePct', () => {
+      expect(renderResults(outcomeOutput({}))).not.toMatch(/^ {2}Percentages:/m);
+    });
+
+    it('renders a measure carrying every key formatOutcomes reads, each once and in its place', () => {
+      const text = renderResults({
+        results: [
+          {
+            nctId: 'NCT03515551',
+            title: 'Nivolumab Study',
+            hasResults: true,
+            outcomes: [
+              {
+                type: 'SECONDARY',
+                title: 'Overall Survival',
+                description: 'Time from randomization to death.',
+                populationDescription: 'All randomized participants.',
+                reportingStatus: 'POSTED',
+                anticipatedPostingDate: '2027-01',
+                paramType: 'MEDIAN',
+                dispersionType: 'FULL_RANGE',
+                unitOfMeasure: 'months',
+                calculatePct: false,
+                timeFrame: 'Up to 5 years',
+                typeUnitsAnalyzed: 'Participants',
+                denomUnitsSelected: 'Participants',
+                groups: [
+                  {
+                    id: 'OG000',
+                    title: 'Nivolumab',
+                    description: 'Nivolumab 3 mg/kg every 2 weeks.',
+                  },
+                ],
+                denoms: [{ units: 'Participants', counts: [{ groupId: 'OG000', value: '20' }] }],
+                classes: [
+                  {
+                    categories: [
+                      {
+                        measurements: [
+                          {
+                            groupId: 'OG000',
+                            value: '14.2',
+                            lowerLimit: '1.1',
+                            upperLimit: '60.3',
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+                analyses: [
+                  { groupIds: ['OG000'], statisticalMethod: 'Kaplan-Meier', pValue: '0.04' },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+
+      expect(text).toBe(
+        [
+          '## NCT03515551: Nivolumab Study',
+          '',
+          '### Outcomes (1 measure)',
+          '- **Overall Survival** (SECONDARY, MEDIAN, FULL_RANGE, months, 1 group, 1 class, reporting: POSTED) [Up to 5 years]',
+          '  Time from randomization to death.',
+          '  Population: All randomized participants.',
+          '  Percentages: no',
+          '  Units analyzed: Participants | Denominator units: Participants | Anticipated posting: 2027-01',
+          '  Groups:',
+          '  - OG000: Nivolumab',
+          '    Nivolumab 3 mg/kg every 2 weeks.',
+          '  Denominator (Participants): OG000: 20',
+          '    Values: OG000: 14.2 [1.1 to 60.3]',
+          '  Analysis: Method: Kaplan-Meier, p=0.04, groups: OG000',
+          '',
+        ].join('\n'),
+      );
+    });
+
+    it('renders calculatePct under its own measure in full mode and leaves summary mode as it was', async () => {
+      const full = await render(withOutcomeKeys(4, { calculatePct: false }), false);
+      expect(full.result.results[0]!.outcomes![4]).toHaveProperty('calculatePct', false);
+      expect(measureLines(full.text, 4)).toContain('  Percentages: no');
+      expect(full.text.match(/^ {2}Percentages: /gm)).toEqual(['  Percentages: ']);
+      expect(missingBooleanLeaves(full.result, renderResults)).toEqual([]);
+
+      const plain = await render(loadStudyFixture('nct03722472') as RawStudyShape, true);
+      const summary = await render(withOutcomeKeys(4, { calculatePct: false }), true);
+      expect(summary.result.results[0]!.outcomes![4]).not.toHaveProperty('calculatePct');
+      expect(summary.text).toBe(plain.text);
+    });
+
+    it('renders an outcome-measure key formatOutcomes does not read as the last line of its measure', async () => {
+      const { result, text } = await render(withOutcomeKeys(2, { futureKey: FUTURE_VALUE }), false);
+
+      expect(result.results[0]!.outcomes![2]).toHaveProperty('futureKey', FUTURE_VALUE);
+      expect(measureLines(text, 2).at(-1)).toBe(`  Future Key: ${FUTURE_VALUE}`);
+      expect(text.split(FUTURE_VALUE)).toHaveLength(2);
+      expect(missingLeaves(result, text)).toEqual([]);
+    });
+
+    it('adds only the analysis count and the lifted analysis to a summarized measure with analyses', async () => {
+      const analyses = [
+        { groupIds: ['OG000', 'OG001'], statisticalMethod: 'Fisher Exact', pValue: '0.21' },
+        { groupIds: ['OG000', 'OG001'], statisticalMethod: 'Chi-squared', pValue: '0.30' },
+      ];
+      const plain = await render(loadStudyFixture('nct03722472') as RawStudyShape, true);
+      const { result, text } = await render(withOutcomeKeys(0, { analyses }), true);
+
+      expect(result.results[0]!.outcomes![0]).toMatchObject({
+        analysisCount: 2,
+        topAnalysis: { statisticalMethod: 'Fisher Exact', pValue: '0.21' },
+      });
+      const before = measureLines(plain.text, 0);
+      const after = measureLines(text, 0);
+      expect(after[0]).toContain(', 1 class, 2 analyses, reporting: POSTED)');
+      expect(after.slice(1)).toEqual([
+        ...before.slice(1),
+        '  Analysis: Method: Fisher Exact, p=0.21, groups: OG000 (Single-vial Presentation ID93 + GLA-SE), OG001 (Two-vial Presentation ID93 + GLA-SE)',
+      ]);
+    });
+
+    it('leaves an unread outcome-measure key out of both channels in summary mode', async () => {
+      const { result, text } = await render(withOutcomeKeys(2, { futureKey: FUTURE_VALUE }), true);
+      expect(result.results[0]!.outcomes![2]).not.toHaveProperty('futureKey');
+      expect(text).not.toContain(FUTURE_VALUE);
+    });
+
+    it('adds no line for an outcome-measure key holding nothing', async () => {
+      const plain = await render(loadStudyFixture('nct03722472') as RawStudyShape, false);
+      const { result, text } = await render(withOutcomeKeys(2, { futureKey: null }), false);
+      expect(result.results[0]!.outcomes![2]).toHaveProperty('futureKey', null);
+      expect(text).toBe(plain.text);
     });
   });
 

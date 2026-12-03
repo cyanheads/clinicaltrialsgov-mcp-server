@@ -12,7 +12,9 @@ import {
   contactPhone,
   countLabel,
   formatReferenceLines,
+  formatRemainingStudyFields,
   oneLine,
+  UNCAPPED_FIELDS,
 } from '../utils/format-helpers.js';
 import { blankValueMessage, firstBlankListParam, toArray } from '../utils/query-helpers.js';
 import { RECOVERY_HINTS } from '../utils/recovery-hints.js';
@@ -903,6 +905,43 @@ function formatCaps(meta: ResultsFilterMeta, lines: string[]) {
   lines.push(`_Bounded: returning ${trimmed.map(formatBound).join('; ')}. ${route}_`);
 }
 
+/**
+ * Render the keys of a full-mode results module, or of one outcome measure,
+ * its formatter does not read, so a key ClinicalTrials.gov adds reaches
+ * content[] as it reaches structuredContent. A summary projection holds only
+ * keys its formatter reads.
+ */
+function renderUnreadKeys(module: RO, read: ReadonlySet<string>, lines: string[]): void {
+  lines.push(...formatRemainingStudyFields(module, read, UNCAPPED_FIELDS));
+}
+
+/** The outcome-measure keys formatOutcomes reads, from the full and summary shapes alike. */
+const OUTCOME_READ = new Set([
+  'type',
+  'title',
+  'description',
+  'populationDescription',
+  'reportingStatus',
+  'anticipatedPostingDate',
+  'paramType',
+  'dispersionType',
+  'unitOfMeasure',
+  'calculatePct',
+  'timeFrame',
+  'typeUnitsAnalyzed',
+  'denomUnitsSelected',
+  'groups',
+  'denoms',
+  'classes',
+  'analyses',
+  'groupCount',
+  'classCount',
+  'analysisCount',
+  'topStats',
+  'topStatsFrom',
+  'topAnalysis',
+]);
+
 function formatOutcomes(outcomes: RO[], lines: string[]) {
   lines.push(`\n### Outcomes (${countLabel(outcomes.length, 'measure')})`);
   for (const o of outcomes) {
@@ -937,6 +976,7 @@ function formatOutcomes(outcomes: RO[], lines: string[]) {
     if (description) lines.push(`  ${description}`);
     const population = text(o.populationDescription);
     if (population) lines.push(`  Population: ${population}`);
+    if (o.calculatePct != null) lines.push(`  Percentages: ${o.calculatePct ? 'yes' : 'no'}`);
     const unitsAnalyzed = text(o.typeUnitsAnalyzed);
     const denomUnits = text(o.denomUnitsSelected);
     const anticipatedPosting = text(o.anticipatedPostingDate);
@@ -986,6 +1026,7 @@ function formatOutcomes(outcomes: RO[], lines: string[]) {
       const line = formatAnalysisLine(a);
       if (line) lines.push(line);
     }
+    renderUnreadKeys(o, OUTCOME_READ, lines);
   }
 }
 
@@ -997,6 +1038,21 @@ function formatOutcomes(outcomes: RO[], lines: string[]) {
  * value that misses is rejected in one pass.
  */
 const NUMERIC_THRESHOLD = /^(?:\d+(?:[.,]\d*)?|[.,]\d+)$/;
+
+/** The adverse-events module keys formatAdverseEvents reads. */
+const ADVERSE_EVENTS_READ = new Set([
+  'timeFrame',
+  'description',
+  'frequencyThreshold',
+  'allCauseMortalityComment',
+  'groupCount',
+  'seriousEventCount',
+  'otherEventCount',
+  'eventGroups',
+  'topEvents',
+  'seriousEvents',
+  'otherEvents',
+]);
 
 function formatAdverseEvents(ae: RO, lines: string[]) {
   lines.push('\n### Adverse Events');
@@ -1071,7 +1127,19 @@ function formatAdverseEvents(ae: RO, lines: string[]) {
   const other = ae.otherEvents as Array<RO> | undefined;
   if (serious?.length) renderEvents('Serious Events', serious);
   if (other?.length) renderEvents('Other Events', other);
+  renderUnreadKeys(ae, ADVERSE_EVENTS_READ, lines);
 }
+
+/** The participant-flow module keys formatParticipantFlow reads. */
+const PARTICIPANT_FLOW_READ = new Set([
+  'groupCount',
+  'periodCount',
+  'recruitmentDetails',
+  'preAssignmentDetails',
+  'typeUnitsAnalyzed',
+  'groups',
+  'periods',
+]);
 
 function formatParticipantFlow(pf: RO, lines: string[]) {
   lines.push('\n### Participant Flow');
@@ -1120,7 +1188,19 @@ function formatParticipantFlow(pf: RO, lines: string[]) {
       );
     }
   }
+  renderUnreadKeys(pf, PARTICIPANT_FLOW_READ, lines);
 }
+
+/** The baseline-characteristics module keys formatBaseline reads. */
+const BASELINE_READ = new Set([
+  'groupCount',
+  'measureCount',
+  'measures',
+  'populationDescription',
+  'typeUnitsAnalyzed',
+  'groups',
+  'denoms',
+]);
 
 function formatBaseline(bl: RO, lines: string[]) {
   lines.push('\n### Baseline Characteristics');
@@ -1165,12 +1245,15 @@ function formatBaseline(bl: RO, lines: string[]) {
     renderDenoms(m.denoms, '  ', lines);
     renderClasses(m.classes, '  ', lines);
   }
+  renderUnreadKeys(bl, BASELINE_READ, lines);
 }
 
+/** The more-info module keys formatMoreInfo reads. */
+const MORE_INFO_READ = new Set(['limitationsAndCaveats', 'certainAgreement', 'pointOfContact']);
+
 function formatMoreInfo(mi: RO, lines: string[]) {
-  // Header is unconditional, matching the sibling section renderers — keeps the
-  // section visible on the content[] channel for format-parity, whose synthetic
-  // sample for an opaque record carries none of the named sub-keys below.
+  // Header is unconditional, matching the sibling section renderers, so a module
+  // holding only keys renderUnreadKeys dumps still renders under its heading.
   lines.push('\n### More Info');
   const lim = mi.limitationsAndCaveats as { description?: string } | undefined;
   const agr = mi.certainAgreement as RO | undefined;
@@ -1194,6 +1277,7 @@ function formatMoreInfo(mi: RO, lines: string[]) {
     const parts = [poc.title, poc.organization, poc.email, phone].filter(Boolean);
     if (parts.length) lines.push(oneLine(`**Point of Contact:** ${parts.join(' | ')}`));
   }
+  renderUnreadKeys(mi, MORE_INFO_READ, lines);
 }
 
 /** One journal article a study's record lists as reporting its results. */

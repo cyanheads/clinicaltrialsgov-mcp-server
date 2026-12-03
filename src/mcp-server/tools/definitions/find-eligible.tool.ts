@@ -7,7 +7,8 @@
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
-import { escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { createCounter, escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
+import { unitAgeBoundsEnabled } from '@/config/server-config.js';
 import { getClinicalTrialsService } from '@/services/clinical-trials/clinical-trials-service.js';
 import type { RawStudyShape, StudyLocation } from '@/services/clinical-trials/types.js';
 import {
@@ -15,6 +16,7 @@ import {
   formatEchoValue,
   formatRemainingStudyFields,
   oneLine,
+  UNCAPPED_FIELDS,
 } from '../utils/format-helpers.js';
 import {
   capRadius,
@@ -78,6 +80,40 @@ const DAYS_PER_AGE_UNIT: Record<AgeUnit, number> = {
   weeks: 7,
   days: 1,
 };
+
+/**
+ * The largest `age` each unit accepts: 120 years as ClinicalTrials.gov reads
+ * units, on a 7-day week, a 30-day month, and a 360-day year — 43,200 days, of
+ * which 6,171 whole weeks fit. One past each reads past 120 years upstream.
+ * Unlike {@link DAYS_PER_AGE_UNIT}, this follows upstream's scale, not the
+ * calendar: it bounds what is sent, not how old the patient is.
+ */
+const MAX_AGE_IN_UNIT: Record<AgeUnit, number> = {
+  years: 120,
+  months: 1440,
+  weeks: 6171,
+  days: 43_200,
+};
+
+/**
+ * The bound `age` had in every unit before {@link MAX_AGE_IN_UNIT}, and still
+ * has under `CT_UNIT_AGE_BOUNDS=false`.
+ */
+const LEGACY_MAX_AGE = 120;
+
+/**
+ * Whether `age` takes {@link MAX_AGE_IN_UNIT} (`CT_UNIT_AGE_BOUNDS`, default
+ * on). Read once, here: the input schema is built when this file loads, and
+ * off advertises and enforces the 0–120 `age` in every unit unchanged.
+ */
+const UNIT_AGE_BOUNDS = unitAgeBoundsEnabled();
+
+/** Calls whose `age` passed {@link LEGACY_MAX_AGE}: the per-unit bounds in use. */
+const ageAboveLegacyMaxCalls = createCounter(
+  'clinicaltrials.find_eligible.age_above_120',
+  'clinicaltrials_find_eligible calls accepted with an age above 120 in months, weeks, or days under per-unit age bounds',
+  '{calls}',
+);
 
 /**
  * Reads an `ageUnit` the way a caller writes it: case-insensitive, singular or
@@ -696,88 +732,134 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
   // The result count's generic name, as on clinicaltrials_search_studies; max_results already folds onto maxResults.
   inputAliases: { limit: 'maxResults' },
 
-  input: z.object({
-    age: z
-      .number()
-      .int()
-      .min(0)
-      .max(120)
-      .describe('Patient age as a whole number in ageUnit (years unless ageUnit says otherwise).'),
-    ageUnit: z
-      .preprocess(normalizeAgeUnit, z.enum(AGE_UNITS).optional())
-      .describe(
-        'Unit age is given in: years (default), months, weeks, or days; case and singular forms are accepted. Use a smaller unit for an infant or young child whose eligibility window is narrower than a year — age 7 with ageUnit "months" matches a study registered for 6 Months to 8 Months, which no whole number of years reaches. ClinicalTrials.gov compares ages across units, so the unit only sets how precisely age is stated.',
-      ),
-    sex: z
-      .enum(['FEMALE', 'MALE', 'ALL'])
-      .describe(
-        "Patient's biological sex. Use 'ALL' to include studies regardless of sex restrictions.",
-      ),
-    conditions: z
-      .array(z.string())
-      .describe(
-        'Medical conditions or diagnoses, e.g. ["Type 2 Diabetes", "Hypertension"]. Each entry is matched as a condition: an entry containing whitespace is quoted and matches as a phrase, and any other entry is sent as written, punctuation included (double quotes are stripped from every entry); multiple entries are combined with OR, so studies for any listed condition qualify. Returned studies are re-ranked so those whose own condition list names a requested condition rank above tangential matches the upstream fuzzy search pulls in via the MeSH umbrella.',
-      ),
-    location: z
-      .object({
-        country: z
-          .string()
-          .describe(
-            'Country name, e.g. "United States". Common synonyms rank sites as the registry spelling does: USA and US as United States, UK and England as United Kingdom, Czech Republic as Czechia, Republic of Korea as South Korea, and PR, GU, VI, AS, and MP as the US territories, which the registry files as countries.',
+  input: z
+    .object({
+      age: UNIT_AGE_BOUNDS
+        ? z
+            .number()
+            .int()
+            .min(0)
+            .describe(
+              `Patient age as a whole number in ageUnit (years unless ageUnit says otherwise), at most 120 years: ${MAX_AGE_IN_UNIT.years} years, ${MAX_AGE_IN_UNIT.months} months, ${MAX_AGE_IN_UNIT.weeks} weeks, or ${MAX_AGE_IN_UNIT.days} days.`,
+            )
+        : z
+            .number()
+            .int()
+            .min(0)
+            .max(LEGACY_MAX_AGE)
+            .describe(
+              'Patient age as a whole number in ageUnit (years unless ageUnit says otherwise).',
+            ),
+      ageUnit: z
+        .preprocess(normalizeAgeUnit, z.enum(AGE_UNITS).optional())
+        .describe(
+          'Unit age is given in: years (default), months, weeks, or days; case and singular forms are accepted. Use a smaller unit for an infant or young child whose eligibility window is narrower than a year — age 7 with ageUnit "months" matches a study registered for 6 Months to 8 Months, which no whole number of years reaches. ClinicalTrials.gov compares ages across units on a 7-day week, a 30-day month, and a 360-day year, so a day or week count taken from a birth date reads about 5 days older per year of age than the calendar age; give an older child or adult in months or years.',
+        ),
+      sex: z
+        .enum(['FEMALE', 'MALE', 'ALL'])
+        .describe(
+          "Patient's biological sex. Use 'ALL' to include studies regardless of sex restrictions.",
+        ),
+      conditions: z
+        .array(z.string())
+        .describe(
+          'Medical conditions or diagnoses, e.g. ["Type 2 Diabetes", "Hypertension"]. Each entry is matched as a condition: an entry containing whitespace is quoted and matches as a phrase, and any other entry is sent as written, punctuation included (double quotes are stripped from every entry); multiple entries are combined with OR, so studies for any listed condition qualify. Returned studies are re-ranked so those whose own condition list names a requested condition rank above tangential matches the upstream fuzzy search pulls in via the MeSH umbrella.',
+        ),
+      location: z
+        .object({
+          country: z
+            .string()
+            .describe(
+              'Country name, e.g. "United States". Common synonyms rank sites as the registry spelling does: USA and US as United States, UK and England as United Kingdom, Czech Republic as Czechia, Republic of Korea as South Korea, and PR, GU, VI, AS, and MP as the US territories, which the registry files as countries.',
+            ),
+          state: z
+            .string()
+            .optional()
+            .describe(
+              'State or province, compared with the state the site files. A US state or DC abbreviation (WA, DC) is compared as its full name when the country is the United States or a synonym for it. With city also given, a site that files no state still matches; without city, only sites filing this state match.',
+            ),
+          city: z.string().optional().describe('City name.'),
+          near: z
+            .object({
+              lat: z.number().min(-90).max(90).describe('Latitude in decimal degrees.'),
+              lon: z.number().min(-180).max(180).describe('Longitude in decimal degrees.'),
+              radiusMi: z
+                .number()
+                .min(1)
+                .default(50)
+                .describe(
+                  'Radius in miles around the point, at least 1; decimals are allowed. Default 50; there is no maximum, but no two points on Earth lie more than 12,451 mi apart, so a larger radius is sent as 12451, which reaches the same sites, and the notice says so.',
+                ),
+            })
+            .strict()
+            .optional()
+            .describe(
+              "The patient's coordinates and how far they can travel, as `{ lat, lon, radiusMi }`. A study qualifies when one of its sites lies within radiusMi of the point (sent upstream as filter.geo), and each candidate returns its sites within the radius, nearest first, each carrying distanceMi from the point. Replaces city and state: giving either with near fails as location_conflict. Country stays required and is still sent, but ClinicalTrials.gov matches it on any one of the study's sites, separately from the radius, so a candidate's sites within the radius can all lie in another country; each site carries its own country, and when none of the sites listed is in location.country while one of the study's sites there recruits, one recruiting site there is added — the nearest the point, with its distanceMi, when coordinates allow. Nothing here geocodes, so look the coordinates up first. Distances use the registry's site coordinates, typically a city centroid, and a site that publishes none is never within the radius.",
+            ),
+        })
+        .strict()
+        .describe(
+          "Patient location as `{ country (required), state?, city?, near? }`. Country is required; state and city narrow the match, or near replaces them with a radius around the patient. Every part given but near must hold for the same study site: country and state are compared with the site's filed country and state, while city is matched against the site's whole location text, so a site filed under a borough or neighbouring town that names the city still counts. near's radius is matched on its own, so a study can qualify on a site in the country and a different site within the radius.",
+        ),
+      healthyVolunteer: z
+        .boolean()
+        .default(false)
+        .describe(
+          'Whether the patient is a healthy volunteer. When true, only studies accepting healthy volunteers are queried.',
+        ),
+      recruitingOnly: z
+        .boolean()
+        .default(true)
+        .describe('Only include actively recruiting studies.'),
+      maxResults: z
+        .number()
+        .int()
+        .min(1)
+        .default(10)
+        .describe(
+          `Maximum candidates to return. Default 10; a larger value returns at most ${MAX_RESULTS_PER_CALL} and says so in truncated/shown/cap when more studies match, and the searchCriteria replay through clinicaltrials_search_studies pages the rest.`,
+        ),
+      locationLimit: z
+        .number()
+        .int()
+        .min(1)
+        .default(10)
+        .describe(
+          "Cap on the sites returned per candidate. Each candidate keeps only the sites matching the requested location at the narrowest level that matched (city, else state, else country), capped at this many; the rest of the study's registered sites are omitted. Under location.near the matched sites are those within radiusMi in any country, nearest first, or the nearest measured site when none measures inside. The cap governs those matched sites — when none of the sites it keeps is recruiting, or under location.near none of them is in location.country while a site there recruits, one recruiting site is added on top of it (the nearest to any matched site, measured before this cap, when coordinates allow — under location.near, the nearest to the point, which can be a site within the radius that the cap cut — in the requested country whenever a site there recruits), so a candidate can carry one site more than this. Raise it to see more nearby sites — there is no upper bound, and a limit past the matched sites returns all of them — or fetch the complete site list with clinicaltrials_get_study_record. Each candidate reports totalLocations / matchedLocations / locationsTruncated / nearestRecruitingSiteAdded in locationSummary only when the bound actually dropped sites.",
+        ),
+    })
+    /**
+     * The per-unit age bound, at the root because it reads ageUnit. It runs
+     * whenever the arguments are an object and age and ageUnit parsed without
+     * an aborting issue, as a bound on the age field itself would, so an error
+     * in another field does not hide it. Its issue carries the keys of the
+     * field bound's issue, in that order, so 121 years is refused byte for byte
+     * as before. Off, the age field's own max(120) is the bound, and an issue
+     * here would repeat it.
+     */
+    .superRefine(
+      ({ age, ageUnit = 'years' }, ctx) => {
+        const maximum = MAX_AGE_IN_UNIT[ageUnit];
+        if (age > maximum)
+          ctx.addIssue({
+            origin: 'number',
+            code: 'too_big',
+            maximum,
+            input: age,
+            inclusive: true,
+            path: ['age'],
+          });
+      },
+      {
+        when: ({ issues }) =>
+          UNIT_AGE_BOUNDS &&
+          !issues.some(
+            ({ continue: continues, path = [] }) =>
+              continues !== true &&
+              (path.length === 0 || path[0] === 'age' || path[0] === 'ageUnit'),
           ),
-        state: z
-          .string()
-          .optional()
-          .describe(
-            'State or province, compared with the state the site files. A US state or DC abbreviation (WA, DC) is compared as its full name when the country is the United States or a synonym for it. With city also given, a site that files no state still matches; without city, only sites filing this state match.',
-          ),
-        city: z.string().optional().describe('City name.'),
-        near: z
-          .object({
-            lat: z.number().min(-90).max(90).describe('Latitude in decimal degrees.'),
-            lon: z.number().min(-180).max(180).describe('Longitude in decimal degrees.'),
-            radiusMi: z
-              .number()
-              .min(1)
-              .default(50)
-              .describe(
-                'Radius in miles around the point, at least 1; decimals are allowed. Default 50; there is no maximum, but no two points on Earth lie more than 12,451 mi apart, so a larger radius is sent as 12451, which reaches the same sites, and the notice says so.',
-              ),
-          })
-          .strict()
-          .optional()
-          .describe(
-            "The patient's coordinates and how far they can travel, as `{ lat, lon, radiusMi }`. A study qualifies when one of its sites lies within radiusMi of the point (sent upstream as filter.geo), and each candidate returns its sites within the radius, nearest first, each carrying distanceMi from the point. Replaces city and state: giving either with near fails as location_conflict. Country stays required and is still sent, but ClinicalTrials.gov matches it on any one of the study's sites, separately from the radius, so a candidate's sites within the radius can all lie in another country; each site carries its own country, and when none of the sites listed is in location.country while one of the study's sites there recruits, one recruiting site there is added — the nearest the point, with its distanceMi, when coordinates allow. Nothing here geocodes, so look the coordinates up first. Distances use the registry's site coordinates, typically a city centroid, and a site that publishes none is never within the radius.",
-          ),
-      })
-      .strict()
-      .describe(
-        "Patient location as `{ country (required), state?, city?, near? }`. Country is required; state and city narrow the match, or near replaces them with a radius around the patient. Every part given but near must hold for the same study site: country and state are compared with the site's filed country and state, while city is matched against the site's whole location text, so a site filed under a borough or neighbouring town that names the city still counts. near's radius is matched on its own, so a study can qualify on a site in the country and a different site within the radius.",
-      ),
-    healthyVolunteer: z
-      .boolean()
-      .default(false)
-      .describe(
-        'Whether the patient is a healthy volunteer. When true, only studies accepting healthy volunteers are queried.',
-      ),
-    recruitingOnly: z.boolean().default(true).describe('Only include actively recruiting studies.'),
-    maxResults: z
-      .number()
-      .int()
-      .min(1)
-      .default(10)
-      .describe(
-        `Maximum candidates to return. Default 10; a larger value returns at most ${MAX_RESULTS_PER_CALL} and says so in truncated/shown/cap when more studies match, and the searchCriteria replay through clinicaltrials_search_studies pages the rest.`,
-      ),
-    locationLimit: z
-      .number()
-      .int()
-      .min(1)
-      .default(10)
-      .describe(
-        "Cap on the sites returned per candidate. Each candidate keeps only the sites matching the requested location at the narrowest level that matched (city, else state, else country), capped at this many; the rest of the study's registered sites are omitted. Under location.near the matched sites are those within radiusMi in any country, nearest first, or the nearest measured site when none measures inside. The cap governs those matched sites — when none of the sites it keeps is recruiting, or under location.near none of them is in location.country while a site there recruits, one recruiting site is added on top of it (the nearest to any matched site, measured before this cap, when coordinates allow — under location.near, the nearest to the point, which can be a site within the radius that the cap cut — in the requested country whenever a site there recruits), so a candidate can carry one site more than this. Raise it to see more nearby sites — there is no upper bound, and a limit past the matched sites returns all of them — or fetch the complete site list with clinicaltrials_get_study_record. Each candidate reports totalLocations / matchedLocations / locationsTruncated / nearestRecruitingSiteAdded in locationSummary only when the bound actually dropped sites.",
-      ),
-  }),
+      },
+    ),
 
   output: z.object({
     studies: z
@@ -1098,6 +1180,12 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
      */
     const ageUnit = input.ageUnit ?? 'years';
     const ageTerm = `${input.age} ${ageUnit}`;
+    // Only per-unit bounds admit an age past 120 (in months, weeks, or days);
+    // CT_UNIT_AGE_BOUNDS=false rejects it at the schema.
+    if (input.age > LEGACY_MAX_AGE) {
+      ctx.log.info('Age above 120 accepted under per-unit bounds', { age: input.age, ageUnit });
+      ageAboveLegacyMaxCalls.add(1, { 'clinicaltrials.age_unit': ageUnit });
+    }
     const advancedParts: string[] = [
       `(AREA[MinimumAge]RANGE[MIN, ${ageTerm}] OR AREA[MinimumAge]MISSING)`,
       `(AREA[MaximumAge]RANGE[${ageTerm}, MAX] OR AREA[MaximumAge]MISSING)`,
@@ -1484,10 +1572,11 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
         // Lift both caps on the field-dump fallback so any remaining requested leaf
         // reaches content[] at full length, matching structuredContent (#91, mirrors #89).
         lines.push(
-          ...formatRemainingStudyFields(study as Record<string, unknown>, ELIGIBLE_RENDERED, {
-            maxLines: Number.POSITIVE_INFINITY,
-            maxValueLen: Number.POSITIVE_INFINITY,
-          }),
+          ...formatRemainingStudyFields(
+            study as Record<string, unknown>,
+            ELIGIBLE_RENDERED,
+            UNCAPPED_FIELDS,
+          ),
         );
       }
     }

@@ -17,6 +17,7 @@ vi.mock('@/services/clinical-trials/clinical-trials-service.js', () => ({
 
 import { getStudyCount } from '@/mcp-server/tools/definitions/get-study-count.tool.js';
 import { searchStudies } from '@/mcp-server/tools/definitions/search-studies.tool.js';
+import { RECOVERY_HINTS } from '@/mcp-server/tools/utils/recovery-hints.js';
 import {
   buildExtendedIndex,
   flattenMetadata,
@@ -729,6 +730,153 @@ describe('getStudyCount', () => {
         'sentinelFilterActive: true',
       ].join('\n'),
     );
+  });
+
+  // The geo validation, cap, and notice sentence are tabled at the
+  // geo-helpers seam and through search_studies (#123, #211); these prove the
+  // count tool wires each one, on both surfaces.
+  describe('geoFilter (#218)', () => {
+    const SEATTLE = 'distance(47.6062,-122.3321,50mi)';
+    const CAPPED = 'distance(47.6062,-122.3321,12451mi)';
+    const MI_SENTENCE =
+      'The geoFilter radius is past 12,451 mi, and no two points on Earth lie farther apart than that, so it was sent as 12451 mi: both reach every site that publishes coordinates.';
+    const run = async (input: Record<string, unknown>, count: number) => {
+      mockService.countStudies.mockResolvedValue(count);
+      const result = await runToolContract(getStudyCount, input as never);
+      const sc = result.structuredContent as Record<string, unknown> & {
+        searchCriteria?: Record<string, unknown>;
+      };
+      const seen = readMarkdown(
+        (result.content as { text: string }[]).map((b) => b.text).join('\n'),
+      );
+      return { result, sc, seen };
+    };
+
+    it('counts within the radius, echoes the geoFilter sent, and keeps the sentinel exclusion', async () => {
+      const { sc, seen } = await run(
+        {
+          conditionQuery: 'non-small cell lung cancer',
+          statusFilter: 'RECRUITING',
+          geoFilter: SEATTLE,
+        },
+        99,
+      );
+
+      expect(mockService.countStudies).toHaveBeenCalledWith(
+        expect.objectContaining({ filterGeo: SEATTLE, includeUnknownEnrollment: false }),
+        expect.anything(),
+      );
+      expect(sc.totalCount).toBe(99);
+      expect(sc.searchCriteria).toEqual({
+        conditionQuery: 'non-small cell lung cancer',
+        statusFilter: 'RECRUITING',
+        geoFilter: SEATTLE,
+        sentinelFilterActive: true,
+      });
+      expect(sc).not.toHaveProperty('notice');
+      expect(seen).toContain(`geoFilter: ${SEATTLE}\nsentinelFilterActive: true`);
+    });
+
+    it('lifts the sentinel exclusion beside a geoFilter when includeUnknownEnrollment is set', async () => {
+      const { sc } = await run({ geoFilter: SEATTLE, includeUnknownEnrollment: true }, 157);
+
+      expect(mockService.countStudies).toHaveBeenCalledWith(
+        expect.objectContaining({ filterGeo: SEATTLE, includeUnknownEnrollment: true }),
+        expect.anything(),
+      );
+      expect(sc.searchCriteria).toEqual({ geoFilter: SEATTLE });
+    });
+
+    it('rejects a unit-less radius as geo_invalid with its recovery hint, before any request', async () => {
+      const { result, seen } = await run({ geoFilter: 'distance(47.6062,-122.3321,50)' }, 0);
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'geo_invalid', recovery: { hint: RECOVERY_HINTS.geo_invalid } },
+        },
+      });
+      expect(seen).toContain(`Recovery: ${RECOVERY_HINTS.geo_invalid}`);
+      expect(mockService.countStudies).not.toHaveBeenCalled();
+    });
+
+    it.each(['', '   '])(
+      'answers a blank geoFilter (%j) with blank_value, not geo_invalid',
+      async (geoFilter) => {
+        const ctx = createMockContext({ errors: getStudyCount.errors });
+        await expect(
+          getStudyCount.handler(getStudyCount.input!.parse({ geoFilter }), ctx),
+        ).rejects.toMatchObject({ data: { reason: 'blank_value', param: 'geoFilter' } });
+        expect(mockService.countStudies).not.toHaveBeenCalled();
+      },
+    );
+
+    it('sends a radius at the cap as written, with no notice', async () => {
+      const { sc } = await run({ geoFilter: CAPPED }, 5);
+
+      expect(mockService.countStudies).toHaveBeenCalledWith(
+        expect.objectContaining({ filterGeo: CAPPED }),
+        expect.anything(),
+      );
+      expect(sc.searchCriteria?.geoFilter).toBe(CAPPED);
+      expect(sc).not.toHaveProperty('notice');
+    });
+
+    it.each([
+      { count: 288, notice: MI_SENTENCE },
+      { count: 0, notice: `Try broader search terms or fewer filters. ${MI_SENTENCE}` },
+    ])(
+      'sends a radius past the cap at the cap, echoes it, and says so on a count of $count',
+      async ({ count, notice }) => {
+        const { sc, seen } = await run({ geoFilter: 'distance(47.6062,-122.3321,20000mi)' }, count);
+
+        expect(mockService.countStudies).toHaveBeenCalledWith(
+          expect.objectContaining({ filterGeo: CAPPED }),
+          expect.anything(),
+        );
+        expect(sc.totalCount).toBe(count);
+        expect(sc.searchCriteria?.geoFilter).toBe(CAPPED);
+        expect(sc.notice).toBe(notice);
+        expect(seen).toContain(notice);
+        expect(seen).toContain(`geoFilter: ${CAPPED}`);
+        expect(seen).not.toContain('20000mi');
+      },
+    );
+
+    it.each([
+      ['search_studies', searchStudies],
+      ['get_study_count', getStudyCount],
+    ] as const)(
+      '%s rejects filter.geo sent beside geoFilter before any request',
+      async (_name, definition) => {
+        const result = await runToolContract(
+          definition as typeof getStudyCount,
+          { 'filter.geo': SEATTLE, geoFilter: SEATTLE } as never,
+        );
+
+        expect(result.isError).toBe(true);
+        expect((result.structuredContent as { error: { code: number } }).error.code).toBe(-32602);
+        expect(readMarkdown((result.content as { text: string }[])[0]!.text)).toContain(
+          'filter.geo is an alias of geoFilter; send one of them, not both.',
+        );
+        expect(mockService.countStudies).not.toHaveBeenCalled();
+        expect(mockService.searchStudies).not.toHaveBeenCalled();
+      },
+    );
+
+    it('describes geoFilter as search_studies does, less the location re-sort a count has no studies for', () => {
+      const countShape = getStudyCount.input!.shape as Record<string, { description?: string }>;
+      const searchShape = searchStudies.input!.shape as Record<string, { description?: string }>;
+      const description = countShape.geoFilter?.description;
+
+      expect(description).toMatch(/^Geographic proximity filter\. /);
+      expect(
+        searchShape.geoFilter?.description?.startsWith(
+          `${description} When set, each study's locations are re-sorted`,
+        ),
+      ).toBe(true);
+    });
   });
 
   describe('format', () => {

@@ -116,6 +116,61 @@ describe('getServerConfig', () => {
       expect(config.requestTimeoutMs).toBe(1);
     });
   });
+
+  describe('CT_UNIT_AGE_BOUNDS (#213)', () => {
+    async function unitAgeBoundsEnabled() {
+      const mod = await import('@/config/server-config.js');
+      return mod.unitAgeBoundsEnabled();
+    }
+
+    it('is on when unset, blank, or an unsubstituted placeholder', async () => {
+      expect(await unitAgeBoundsEnabled()).toBe(true);
+      vi.stubEnv('CT_UNIT_AGE_BOUNDS', '');
+      expect(await unitAgeBoundsEnabled()).toBe(true);
+      vi.stubEnv('CT_UNIT_AGE_BOUNDS', `\${user_config.CT_UNIT_AGE_BOUNDS}`);
+      expect(await unitAgeBoundsEnabled()).toBe(true);
+    });
+
+    it.each([
+      ['false', false],
+      ['0', false],
+      ['no', false],
+      ['off', false],
+      ['FALSE', false],
+      ['true', true],
+      ['1', true],
+      ['on', true],
+    ])('reads %j as %s', async (value, expected) => {
+      vi.stubEnv('CT_UNIT_AGE_BOUNDS', value);
+      expect(await unitAgeBoundsEnabled()).toBe(expected);
+    });
+
+    // The import-time read never throws; the full parse in setup() does.
+    it('reads an invalid value as on without throwing', async () => {
+      vi.stubEnv('CT_UNIT_AGE_BOUNDS', 'maybe');
+      expect(await unitAgeBoundsEnabled()).toBe(true);
+    });
+
+    it('reads only CT_UNIT_AGE_BOUNDS, so another bad CT_* value cannot fail it', async () => {
+      vi.stubEnv('CT_MAX_PAGE_SIZE', 'abc');
+      vi.stubEnv('CT_UNIT_AGE_BOUNDS', 'false');
+      expect(await unitAgeBoundsEnabled()).toBe(false);
+    });
+
+    it('fails the full parse on an invalid value, naming the variable', async () => {
+      vi.stubEnv('CT_UNIT_AGE_BOUNDS', 'maybe');
+      await expect(loadConfig()).rejects.toMatchObject({
+        code: JsonRpcErrorCode.ConfigurationError,
+        message: expect.stringContaining('CT_UNIT_AGE_BOUNDS'),
+      });
+    });
+
+    it('passes the full parse on a valid value', async () => {
+      vi.stubEnv('CT_UNIT_AGE_BOUNDS', 'false');
+      const config = await loadConfig();
+      expect(config.maxPageSize).toBe(200);
+    });
+  });
 });
 
 /**
@@ -169,6 +224,8 @@ describe('startup with an invalid CT_* value (#157)', () => {
     ['CT_REQUEST_TIMEOUT_MS', 'abc'],
     ['CT_MAX_PAGE_SIZE', 'abc'],
     ['CT_MAX_PAGE_SIZE', '0'],
+    // Read at import too, where it must not escape as a raw stack (#213).
+    ['CT_UNIT_AGE_BOUNDS', 'maybe'],
   ] as const;
 
   for (const [transport, transportEnv] of transports) {

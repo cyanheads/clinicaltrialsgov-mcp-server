@@ -558,6 +558,7 @@ describe('REST and generic parameter names reach their targets as inputAliases (
     [dotted, value, param, sent],
     [dotted.replace('.', '_'), value, param, sent],
   ];
+  const geo = 'distance(47.6062,-122.3321,50mi)';
   const COMMON: Row[] = [
     ...rest('query.term', 'covid', 'query.term', 'covid'),
     ...rest('query.cond', 'migraine', 'query.cond', 'migraine'),
@@ -578,10 +579,9 @@ describe('REST and generic parameter names reach their targets as inputAliases (
     ),
     ...rest('filter.advanced', 'heart failure', 'filter.advanced', 'heart failure'),
     ['phase', 'Phase 3', 'filter.advanced', 'AREA[Phase]PHASE3'],
-  ];
-  const geo = 'distance(47.6062,-122.3321,50mi)';
-  const SEARCH_ONLY: Row[] = [
     ...rest('filter.geo', geo, 'filter.geo', geo),
+  ];
+  const SEARCH_ONLY: Row[] = [
     ['limit', 5, 'pageSize', '5'],
     ['max_results', 5, 'pageSize', '5'],
   ];
@@ -979,7 +979,7 @@ describe('AREA[] field names reach upstream in the spelling it accepts (#170)', 
 
       expect(result.isError).toBeFalsy();
       expect(sent?.searchParams.get('filter.advanced')).toBe(
-        '(AREA[OverallStatus]RECRUITING) AND (NOT AREA[EnrollmentCount]RANGE[99999999, MAX])',
+        '(AREA[OverallStatus]RECRUITING) AND (NOT AREA[EnrollmentCount]99999999)',
       );
       expect(sent?.searchParams.get('query.term')).toBe(
         'AREA[StudyFirstSubmitQCDate]RANGE[2024-01-01,MAX]',
@@ -1571,7 +1571,7 @@ describe('a valid field upstream refuses where it stands (#183, #187)', () => {
       expect(message).toContain('Error parsing query in Conditions or disease:');
       // find_eligible takes neither an advancedFilter nor a geoFilter, so the hint names the tools that do, and its own location.near.
       expect(seenText(result)).toContain(
-        'in the advancedFilter of clinicaltrials_search_studies or clinicaltrials_get_study_count, or as geoFilter on clinicaltrials_search_studies or location.near on clinicaltrials_find_eligible.',
+        'in the advancedFilter of clinicaltrials_search_studies or clinicaltrials_get_study_count, or as geoFilter on clinicaltrials_search_studies or clinicaltrials_get_study_count, or as location.near on clinicaltrials_find_eligible.',
       );
       expect(seenText(result)).not.toContain(RECOVERY_HINTS.field_invalid);
       expect(seenText(result)).not.toContain('Free-text');
@@ -1692,7 +1692,7 @@ describe('#208 a 400 that only repeats the expression as sent', () => {
       'advancedFilter',
       'filter.advanced',
       { advancedFilter: ZIP_RANGE },
-      `(${ZIP_RANGE}) AND (NOT AREA[EnrollmentCount]RANGE[99999999, MAX])`,
+      `(${ZIP_RANGE}) AND (NOT AREA[EnrollmentCount]99999999)`,
     ],
     ['locationQuery', 'query.locn', { locationQuery: ZIP_RANGE }, ZIP_RANGE],
     ['conditionQuery', 'query.cond', { conditionQuery: ZIP_RANGE }, ZIP_RANGE],
@@ -1749,7 +1749,7 @@ describe('#208 a 400 that only repeats the expression as sent', () => {
       const result = await call(definition, { advancedFilter: 'AREA[Phase]PHASE2' });
       const { data, message } = wire(result);
       const hint = (data.recovery as { hint: string }).hint;
-      const expression = '(AREA[Phase]PHASE2) AND (NOT AREA[EnrollmentCount]RANGE[99999999, MAX])';
+      const expression = '(AREA[Phase]PHASE2) AND (NOT AREA[EnrollmentCount]99999999)';
 
       expect(sent('filter.advanced')).toBe(expression);
       expect(data).toMatchObject({ reason: 'query_parse_error' });
@@ -1786,7 +1786,7 @@ describe('#208 a 400 that only repeats the expression as sent', () => {
     expect(data).not.toHaveProperty('invalid');
     expect(message).toContain(noCause('Conditions or disease', entry));
     expect(seenText(result)).toContain(
-      `in the advancedFilter of clinicaltrials_search_studies or clinicaltrials_get_study_count, or as geoFilter on clinicaltrials_search_studies or location.near on clinicaltrials_find_eligible; or match the site field by value, OR-joining the values inside the wrapper, as in ${ZIP_VALUES}.`,
+      `in the advancedFilter of clinicaltrials_search_studies or clinicaltrials_get_study_count, or as geoFilter on clinicaltrials_search_studies or clinicaltrials_get_study_count, or as location.near on clinicaltrials_find_eligible; or match the site field by value, OR-joining the values inside the wrapper, as in ${ZIP_VALUES}.`,
     );
     expect(text(result)).toContain(`\`${ZIP_VALUES}\``);
     expect(seenText(result)).not.toContain(RECOVERY_HINTS.field_invalid);

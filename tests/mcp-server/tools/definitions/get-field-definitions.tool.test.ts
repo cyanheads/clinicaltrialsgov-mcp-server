@@ -263,6 +263,36 @@ describe('getFieldDefinitions', () => {
       expect(result.totalFields).toBe(5);
     });
 
+    it('flattens a group depth-first, every descendant under its full path', async () => {
+      mockService.getMetadata.mockResolvedValue(sampleTree);
+      const ctx = createMockContext({ errors: getFieldDefinitions.errors });
+      const result = await getFieldDefinitions.handler(
+        getFieldDefinitions.input!.parse({ mode: 'drill', path: 'protocolSection' }),
+        ctx,
+      );
+
+      expect(result.fields.map((f) => f.path)).toEqual([
+        'protocolSection.identificationModule',
+        'protocolSection.identificationModule.nctId',
+        'protocolSection.identificationModule.briefTitle',
+        'protocolSection.statusModule',
+        'protocolSection.statusModule.overallStatus',
+      ]);
+    });
+
+    it('reports a path continuing past a leaf as path_not_found', async () => {
+      mockService.getMetadata.mockResolvedValue(sampleTree);
+      const ctx = createMockContext({ errors: getFieldDefinitions.errors });
+      const input = getFieldDefinitions.input!.parse({
+        mode: 'drill',
+        path: 'protocolSection.statusModule.overallStatus.code',
+      });
+
+      await expect(getFieldDefinitions.handler(input, ctx)).rejects.toMatchObject({
+        data: { reason: 'path_not_found' },
+      });
+    });
+
     it('passes includeIndexedOnly to service in drill mode', async () => {
       mockService.getMetadata.mockResolvedValue(sampleTree);
       const ctx = createMockContext({ errors: getFieldDefinitions.errors });
@@ -476,6 +506,138 @@ describe('getFieldDefinitions', () => {
 
       expect(Object.keys(result.fields[0]!).sort()).toEqual(['name', 'path', 'piece', 'type']);
       expect(result.fields[0]!.type).toBe('text');
+    });
+  });
+
+  // A drill path naming a node with no children answered an empty field list,
+  // since only a node's children were flattened (#215).
+  describe('drill into a node without children (#215)', () => {
+    // The one top-level leaf upstream sends, as /studies/metadata sends it: no isEnum.
+    const hasResults: FieldNode = {
+      name: 'hasResults',
+      piece: 'HasResults',
+      sourceType: 'FUNC Present(ResultsFirstSubmitDate)',
+      type: 'boolean',
+      description: 'Flag that indicates if a study has posted results on public site',
+    };
+
+    const drill = (path: string) => runToolContract(getFieldDefinitions, { mode: 'drill', path });
+    const textOf = (result: Awaited<ReturnType<typeof drill>>) =>
+      (result.content[0] as { text: string }).text;
+
+    it.each([
+      [
+        'a top-level leaf',
+        [...sampleTree, hasResults],
+        'hasResults',
+        {
+          name: 'hasResults',
+          piece: 'HasResults',
+          sourceType: 'FUNC Present(ResultsFirstSubmitDate)',
+          type: 'boolean',
+          description: 'Flag that indicates if a study has posted results on public site',
+          path: 'hasResults',
+        },
+        [
+          'hasResults [HasResults] (FUNC Present(ResultsFirstSubmitDate), boolean) — hasResults',
+          '  Flag that indicates if a study has posted results on public site',
+        ],
+      ],
+      [
+        'a leaf two levels down',
+        sampleTree,
+        'protocolSection.identificationModule.nctId',
+        {
+          name: 'nctId',
+          piece: 'NCTId',
+          sourceType: 'STRING',
+          type: 'STRING',
+          isEnum: false,
+          description: 'The NCT identifier',
+          path: 'protocolSection.identificationModule.nctId',
+        },
+        [
+          'nctId [NCTId] (STRING, STRING) — protocolSection.identificationModule.nctId',
+          '  The NCT identifier',
+        ],
+      ],
+      [
+        'an enum leaf with no description',
+        sampleTree,
+        'protocolSection.statusModule.overallStatus',
+        {
+          name: 'overallStatus',
+          piece: 'OverallStatus',
+          sourceType: 'STRING',
+          type: 'STRING',
+          isEnum: true,
+          path: 'protocolSection.statusModule.overallStatus',
+        },
+        [
+          'overallStatus [OverallStatus] (STRING, STRING, ENUM) — protocolSection.statusModule.overallStatus',
+        ],
+      ],
+      [
+        'a module carrying no children key',
+        sampleTree,
+        'resultsSection.outcomeMeasuresModule',
+        {
+          name: 'outcomeMeasuresModule',
+          piece: 'OutcomeMeasuresModule',
+          type: 'OBJECT',
+          path: 'resultsSection.outcomeMeasuresModule',
+        },
+        [
+          'outcomeMeasuresModule [OutcomeMeasuresModule] (OBJECT) — resultsSection.outcomeMeasuresModule',
+        ],
+      ],
+      [
+        'a group whose children list is empty',
+        [{ name: 'emptyGroup', piece: 'EmptyGroup', sourceType: 'STRUCT', children: [] }],
+        'emptyGroup',
+        { name: 'emptyGroup', piece: 'EmptyGroup', sourceType: 'STRUCT', path: 'emptyGroup' },
+        ['emptyGroup [EmptyGroup] (STRUCT) — emptyGroup'],
+      ],
+    ] satisfies Array<[string, FieldNode[], string, Record<string, unknown>, string[]]>)(
+      'returns %s as its own definition on both surfaces',
+      async (_label, tree, path, field, lines) => {
+        mockService.getMetadata.mockResolvedValue(tree);
+        const result = await drill(path);
+
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toEqual({
+          fields: [field],
+          totalFields: 1,
+          resolvedPath: path,
+        });
+        expect(textOf(result)).toBe([`**${path}** (1 field):\n`, ...lines].join('\n'));
+      },
+    );
+
+    it('still returns the one descendant of a group, counted as 1 field', async () => {
+      mockService.getMetadata.mockResolvedValue(sampleTree);
+      const result = await drill('protocolSection.statusModule');
+
+      expect(result.structuredContent).toEqual({
+        fields: [
+          {
+            name: 'overallStatus',
+            piece: 'OverallStatus',
+            sourceType: 'STRING',
+            type: 'STRING',
+            isEnum: true,
+            path: 'protocolSection.statusModule.overallStatus',
+          },
+        ],
+        totalFields: 1,
+        resolvedPath: 'protocolSection.statusModule',
+      });
+      expect(textOf(result)).toBe(
+        [
+          '**protocolSection.statusModule** (1 field):\n',
+          'overallStatus [OverallStatus] (STRING, STRING, ENUM) — protocolSection.statusModule.overallStatus',
+        ].join('\n'),
+      );
     });
   });
 
@@ -716,6 +878,20 @@ describe('getFieldDefinitions', () => {
         { fields: [{ name: 'enrollmentInfo', piece: 'EnrollmentCount' }], totalFields: 1 },
         '1 field:',
       ],
+      [
+        'a two-field drill',
+        {
+          fields: [{ name: 'nctId' }, { name: 'briefTitle' }],
+          totalFields: 2,
+          resolvedPath: 'protocolSection.identificationModule',
+        },
+        '**protocolSection.identificationModule** (2 fields):',
+      ],
+      [
+        'a one-field drill',
+        { fields: [{ name: 'hasResults' }], totalFields: 1, resolvedPath: 'hasResults' },
+        '**hasResults** (1 field):',
+      ],
     ])(
       'states the totalFields of %s in content[], as structuredContent carries it',
       (_label, result, header) => {
@@ -723,6 +899,59 @@ describe('getFieldDefinitions', () => {
         expect(text.split('\n')[0]).toBe(header);
       },
     );
+
+    // The handler builds each overview child from the keys format() reads, so
+    // its rendering gains no line from the remainder pass.
+    it('renders a handler-built overview line for line as before', async () => {
+      mockService.getMetadata.mockResolvedValue(sampleTree);
+      const ctx = createMockContext({ errors: getFieldDefinitions.errors });
+      const result = await getFieldDefinitions.handler(
+        getFieldDefinitions.input!.parse({ mode: 'overview' }),
+        ctx,
+      );
+
+      expect((getFieldDefinitions.format!(result)[0] as { text: string }).text).toBe(
+        [
+          '5 fields:\n',
+          'protocolSection — protocolSection',
+          '  children (2):',
+          '    identificationModule [IdentificationModule] (OBJECT) →',
+          '    statusModule [StatusModule] (OBJECT) →',
+          'resultsSection — resultsSection',
+          '  children (1):',
+          '    outcomeMeasuresModule [OutcomeMeasuresModule] (OBJECT)',
+        ].join('\n'),
+      );
+    });
+
+    it('renders an overview child key no line reads beneath its child', () => {
+      const text = (
+        getFieldDefinitions.format!({
+          fields: [
+            {
+              name: 'protocolSection',
+              children: [
+                {
+                  name: 'statusModule',
+                  piece: 'StatusModule',
+                  futureKey: 'Future child value XQ7',
+                },
+                { name: 'designModule', futureNote: null },
+              ],
+            },
+          ],
+          totalFields: 3,
+        })[0] as { text: string }
+      ).text;
+
+      expect(text.split('\n').slice(2)).toEqual([
+        'protocolSection',
+        '  children (2):',
+        '    statusModule [StatusModule]',
+        '      Future Key: Future child value XQ7',
+        '    designModule',
+      ]);
+    });
 
     it('renders empty result', () => {
       const blocks = getFieldDefinitions.format!({ fields: [], totalFields: 0 });

@@ -15,7 +15,14 @@ import type {
   StudyIdInfo,
 } from '@/services/clinical-trials/types.js';
 import { nctIdSchema } from '../utils/_schemas.js';
-import { contactLine, countLabel, formatReferenceLines, oneLine } from '../utils/format-helpers.js';
+import {
+  contactLine,
+  countLabel,
+  formatReferenceLines,
+  formatRemainingStudyFields,
+  oneLine,
+  UNCAPPED_FIELDS,
+} from '../utils/format-helpers.js';
 import type { LocationWithDistance } from '../utils/geo-helpers.js';
 import { RECOVERY_HINTS } from '../utils/recovery-hints.js';
 import { applyFilters, summarizeResults } from '../utils/study-filters.js';
@@ -92,6 +99,19 @@ function renderBrowseModule(
     .filter(Boolean);
   if (branches.length) lines.push(oneLine(`**${noun} Browse Branches:** ${branches.join(', ')}`));
 }
+
+/**
+ * The record's top-level keys format() renders section by section. Every other
+ * top-level key is dumped under Other Fields, so a section ClinicalTrials.gov
+ * adds reaches content[] as it reaches structuredContent.
+ */
+const SECTIONS_RENDERED = new Set([
+  'protocolSection',
+  'derivedSection',
+  'documentSection',
+  'annotationSection',
+  'hasResults',
+]);
 
 export const getStudy = tool('clinicaltrials_get_study_record', {
   description:
@@ -436,6 +456,12 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
         `**Has Results:** ${s.hasResults ? 'yes — fetch via clinicaltrials_get_study_results' : 'no'}`,
       );
     }
+    // Posting flags — delayed posting marks a withheld device study (a sparse record).
+    const postingParts = labeledParts([
+      ['Delayed Posting', status.delayedPosting],
+      ['Results Waived', status.resultsWaived],
+    ]);
+    if (postingParts.length) lines.push(`**Posting:** ${postingParts.join(' | ')}`);
 
     // Expanded access — an EAP record is a separate NCT ID worth surfacing.
     const expandedAccess = status.expandedAccessInfo;
@@ -449,6 +475,13 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
     }
     if (design.nPtrsToThisExpAccNctId != null)
       lines.push(`**Studies Referencing This Expanded Access:** ${design.nPtrsToThisExpAccNctId}`);
+    const eaTypes = design.expandedAccessTypes;
+    const eaTypeParts = labeledParts([
+      ['Individual', eaTypes?.individual],
+      ['Intermediate', eaTypes?.intermediate],
+      ['Treatment', eaTypes?.treatment],
+    ]);
+    if (eaTypeParts.length) lines.push(`**Expanded Access Types:** ${eaTypeParts.join(' | ')}`);
 
     // Sponsor + collaborators
     if (sponsor.leadSponsor?.name) {
@@ -496,6 +529,7 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
       ['Unapproved Device', oversight.isUnapprovedDevice],
       ['US Export', oversight.isUsExport],
       ['Pediatric Postmarket Surveillance', oversight.isPpsd],
+      ['FDAAA 801 Violation', oversight.fdaaa801Violation],
     ]);
     if (oversightParts.length) lines.push(`**Oversight:** ${oversightParts.join(' | ')}`);
 
@@ -513,32 +547,27 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
       lines.push(desc.detailedDescription.trim());
     }
 
-    // Eligibility
-    lines.push('');
-    lines.push('## Eligibility');
+    // Eligibility — the heading renders only over a line: a withheld record
+    // publishes no eligibilityModule at all.
+    const eligLines: string[] = [];
     const minAge = elig.minimumAge;
     const maxAge = elig.maximumAge;
-    if (minAge && maxAge) lines.push(oneLine(`**Age:** ${minAge} – ${maxAge}`));
-    else if (minAge) lines.push(oneLine(`**Age:** ≥ ${minAge}`));
-    else if (maxAge) lines.push(oneLine(`**Age:** ≤ ${maxAge}`));
-    if (elig.sex) lines.push(oneLine(`**Sex:** ${elig.sex}`));
-    if (elig.genderBased != null) lines.push(`**Gender Based:** ${yesNo(elig.genderBased)}`);
-    if (elig.genderDescription) lines.push(`**Gender Description:** ${elig.genderDescription}`);
+    if (minAge && maxAge) eligLines.push(oneLine(`**Age:** ${minAge} – ${maxAge}`));
+    else if (minAge) eligLines.push(oneLine(`**Age:** ≥ ${minAge}`));
+    else if (maxAge) eligLines.push(oneLine(`**Age:** ≤ ${maxAge}`));
+    if (elig.sex) eligLines.push(oneLine(`**Sex:** ${elig.sex}`));
+    if (elig.genderBased != null) eligLines.push(`**Gender Based:** ${yesNo(elig.genderBased)}`);
+    if (elig.genderDescription) eligLines.push(`**Gender Description:** ${elig.genderDescription}`);
     if (elig.healthyVolunteers != null)
-      lines.push(`**Healthy Volunteers:** ${yesNo(elig.healthyVolunteers)}`);
-    if (elig.stdAges?.length) lines.push(oneLine(`**Std Ages:** ${elig.stdAges.join(', ')}`));
+      eligLines.push(`**Healthy Volunteers:** ${yesNo(elig.healthyVolunteers)}`);
+    if (elig.stdAges?.length) eligLines.push(oneLine(`**Std Ages:** ${elig.stdAges.join(', ')}`));
     // Observational studies define their cohort here, separately from
     // eligibilityCriteria — for those records this is the eligibility surface.
-    if (elig.samplingMethod) lines.push(oneLine(`**Sampling Method:** ${elig.samplingMethod}`));
-    if (elig.studyPopulation) {
-      lines.push('');
-      lines.push('**Study Population:**');
-      lines.push(elig.studyPopulation.trim());
-    }
-    if (elig.eligibilityCriteria) {
-      lines.push('');
-      lines.push(elig.eligibilityCriteria.trim());
-    }
+    if (elig.samplingMethod) eligLines.push(oneLine(`**Sampling Method:** ${elig.samplingMethod}`));
+    if (elig.studyPopulation)
+      eligLines.push('', '**Study Population:**', elig.studyPopulation.trim());
+    if (elig.eligibilityCriteria) eligLines.push('', elig.eligibilityCriteria.trim());
+    if (eligLines.length) lines.push('', '## Eligibility', ...eligLines);
 
     // Interventions
     if (armsInterv.interventions?.length) {
@@ -835,6 +864,17 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
         ].filter(Boolean);
         if (parts.length) lines.push(oneLine(`- Submission: ${parts.join(' | ')}`));
       }
+    }
+
+    const otherFields = formatRemainingStudyFields(
+      result.study,
+      SECTIONS_RENDERED,
+      UNCAPPED_FIELDS,
+    );
+    if (otherFields.length) {
+      lines.push('');
+      lines.push('## Other Fields');
+      lines.push(...otherFields);
     }
 
     // Filters Applied footer — guarantees every filtersApplied field appears

@@ -17,6 +17,7 @@ import {
   parseUnsupportedFieldType,
   rangeInLocationScope,
   repeatedExpression,
+  type SearchStudiesParams,
 } from '@/services/clinical-trials/clinical-trials-service.js';
 import { normalizeAreaNames } from '@/services/clinical-trials/field-search.js';
 import type { FieldNode } from '@/services/clinical-trials/types.js';
@@ -186,7 +187,7 @@ describe('ClinicalTrialsService', () => {
       expect(calledUrl.searchParams.get('filter.ids')).toBe('NCT12345678');
       // Sentinel filter is appended unless the caller opts in.
       expect(calledUrl.searchParams.get('filter.advanced')).toBe(
-        '(AREA[StudyType]INTERVENTIONAL) AND (NOT AREA[EnrollmentCount]RANGE[99999999, MAX])',
+        '(AREA[StudyType]INTERVENTIONAL) AND (NOT AREA[EnrollmentCount]99999999)',
       );
       expect(calledUrl.searchParams.get('fields')).toBe('NCTId|BriefTitle');
       expect(calledUrl.searchParams.get('sort')).toBe('LastUpdatePostDate:desc');
@@ -203,17 +204,16 @@ describe('ClinicalTrialsService', () => {
 
       const calledUrl = new URL(mockFetch.mock.calls[0]![0] as string);
       expect(calledUrl.searchParams.get('filter.advanced')).toBe(
-        'NOT AREA[EnrollmentCount]RANGE[99999999, MAX]',
+        'NOT AREA[EnrollmentCount]99999999',
       );
     });
 
-    it('negates the sentinel range instead of bounding it, so a study with no EnrollmentCount survives (#106)', async () => {
+    it('negates the sentinel instead of bounding a range, so a study with no EnrollmentCount survives (#106)', async () => {
       // A closed AREA[EnrollmentCount]RANGE[…] predicate matches only studies
-      // that publish the field, so it excluded two disjoint sets: the handful of
-      // rows at or above the unknown-enrollment boundary it was written for, and
-      // every study carrying no EnrollmentCount at all — the whole of expanded
-      // access among them. The negated single-sided range expresses the
-      // documented intent directly and needs no MISSING arm.
+      // that publish the field, so it excluded two disjoint sets: the sentinel
+      // rows it was written for, and every study carrying no EnrollmentCount at
+      // all — the whole of expanded access among them. The negated sentinel
+      // match expresses the documented intent directly and needs no MISSING arm.
       mockFetch.mockResolvedValue(jsonResponse({ studies: [] }));
       const ctx = createMockContext();
 
@@ -222,7 +222,7 @@ describe('ClinicalTrialsService', () => {
       const advanced = new URL(mockFetch.mock.calls[0]![0] as string).searchParams.get(
         'filter.advanced',
       );
-      expect(advanced).toBe('NOT AREA[EnrollmentCount]RANGE[99999999, MAX]');
+      expect(advanced).toBe('NOT AREA[EnrollmentCount]99999999');
       // The old bounded form is what dropped the missing-enrollment studies.
       expect(advanced).not.toContain('RANGE[0, 99999998]');
     });
@@ -237,7 +237,28 @@ describe('ClinicalTrialsService', () => {
 
       expect(
         new URL(mockFetch.mock.calls[0]![0] as string).searchParams.get('filter.advanced'),
-      ).toBe('(AREA[OverallStatus]AVAILABLE) AND (NOT AREA[EnrollmentCount]RANGE[99999999, MAX])');
+      ).toBe('(AREA[OverallStatus]AVAILABLE) AND (NOT AREA[EnrollmentCount]99999999)');
+    });
+
+    it('excludes the sentinel value alone, so a registered enrollment above it stays (#214)', async () => {
+      // A range from the sentinel up also dropped NCT05697705, an ACTUAL
+      // enrollment of 188,814,085: only the exact value 99999999 means unknown.
+      mockFetch.mockResolvedValue(jsonResponse({ totalCount: 0, studies: [] }));
+      const ctx = createMockContext();
+
+      await service.searchStudies({ queryCond: 'covid' }, ctx);
+      // The second request waits out the service's gap between request starts.
+      await advanceUntilSettled(
+        service.countStudies({ filterAdvanced: 'AREA[EnrollmentCount]RANGE[1000, MAX]' }, ctx),
+      );
+
+      const sent = mockFetch.mock.calls.map((call) =>
+        new URL(call[0] as string).searchParams.get('filter.advanced'),
+      );
+      expect(sent).toEqual([
+        'NOT AREA[EnrollmentCount]99999999',
+        '(AREA[EnrollmentCount]RANGE[1000, MAX]) AND (NOT AREA[EnrollmentCount]99999999)',
+      ]);
     });
 
     it('skips the sentinel filter when includeUnknownEnrollment=true', async () => {
@@ -344,7 +365,7 @@ describe('ClinicalTrialsService', () => {
       );
       expect(calledUrl.searchParams.get('filter.overallStatus')).toBe('RECRUITING');
       expect(calledUrl.searchParams.get('filter.advanced')).toBe(
-        '(AREA[Phase]PHASE3) AND (NOT AREA[EnrollmentCount]RANGE[99999999, MAX])',
+        '(AREA[Phase]PHASE3) AND (NOT AREA[EnrollmentCount]99999999)',
       );
     });
 
@@ -787,6 +808,338 @@ describe('ClinicalTrialsService', () => {
 
       expect(err).toBeInstanceOf(McpError);
       expect(((err as McpError).data as Record<string, unknown>).reason).toBe('request_too_long');
+    });
+  });
+
+  /**
+   * A sort by distance reads each site's coordinates, so under
+   * `addSiteGeoPoint` a `fields` list that reaches the sites without them gets
+   * LocationGeoPoint beside it, judged on the names as normalized and only when
+   * the request carrying it fits.
+   */
+  describe('site coordinates for a distance sort (#217)', () => {
+    /**
+     * The slice of the live `/studies/metadata` tree (captured 2026-12-03) the
+     * judgment reads: the sites, their contacts beneath them, and the central
+     * contacts beside them under the same module.
+     */
+    const SITES_METADATA: FieldNode[] = [
+      {
+        name: 'protocolSection',
+        piece: 'ProtocolSection',
+        sourceType: 'STRUCT',
+        type: 'ProtocolSection',
+        children: [
+          {
+            name: 'identificationModule',
+            piece: 'IdentificationModule',
+            sourceType: 'STRUCT',
+            type: 'IdentificationModule',
+            children: [
+              { name: 'nctId', piece: 'NCTId', sourceType: 'TEXT', type: 'nct' },
+              { name: 'briefTitle', piece: 'BriefTitle', sourceType: 'TEXT', type: 'text' },
+            ],
+          },
+          {
+            name: 'contactsLocationsModule',
+            piece: 'ContactsLocationsModule',
+            sourceType: 'STRUCT',
+            type: 'ContactsLocationsModule',
+            children: [
+              {
+                name: 'centralContacts',
+                piece: 'CentralContact',
+                sourceType: 'STRUCT',
+                type: 'Contact[]',
+                children: [
+                  { name: 'name', piece: 'CentralContactName', sourceType: 'TEXT', type: 'text' },
+                ],
+              },
+              {
+                name: 'locations',
+                piece: 'Location',
+                sourceType: 'STRUCT',
+                type: 'Location[]',
+                children: [
+                  { name: 'facility', piece: 'LocationFacility', sourceType: 'TEXT', type: 'text' },
+                  {
+                    name: 'status',
+                    piece: 'LocationStatus',
+                    sourceType: 'TEXT',
+                    type: 'RecruitmentStatus',
+                  },
+                  { name: 'city', piece: 'LocationCity', sourceType: 'TEXT', type: 'GeoName' },
+                  { name: 'state', piece: 'LocationState', sourceType: 'TEXT', type: 'GeoName' },
+                  { name: 'zip', piece: 'LocationZip', sourceType: 'TEXT', type: 'text' },
+                  {
+                    name: 'contacts',
+                    piece: 'LocationContact',
+                    sourceType: 'STRUCT',
+                    type: 'Contact[]',
+                    children: [
+                      {
+                        name: 'name',
+                        piece: 'LocationContactName',
+                        sourceType: 'TEXT',
+                        type: 'text',
+                      },
+                      {
+                        name: 'email',
+                        piece: 'LocationContactEMail',
+                        sourceType: 'TEXT',
+                        type: 'text',
+                      },
+                    ],
+                  },
+                  {
+                    name: 'geoPoint',
+                    piece: 'LocationGeoPoint',
+                    sourceType: 'FUNC GeoPoint(LocationCity, LocationState, LocationCountry)',
+                    type: 'GeoPoint',
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    ];
+    const PAGE = {
+      studies: [{ protocolSection: { identificationModule: { nctId: 'NCT00635505' } } }],
+    };
+    const GEO = 'distance(47.6062,-122.3321,25mi)';
+
+    /** Answer /studies/metadata with `metadata`, and every search with PAGE. */
+    const serve = (metadata: unknown = jsonResponse(SITES_METADATA)) =>
+      mockFetch.mockImplementation((url: string) =>
+        Promise.resolve(
+          new URL(url).pathname === '/v2/studies/metadata' ? metadata : jsonResponse(PAGE),
+        ),
+      );
+    const searches = () =>
+      mockFetch.mock.calls
+        .map(([url]) => new URL(String(url)))
+        .filter((url) => url.pathname === '/v2/studies');
+    const sentFields = () => searches().map((url) => url.searchParams.get('fields'));
+    const targetBytes = (url: URL) => url.pathname.length + url.search.length;
+    /** A search on a validating instance of its own, its index read and search on the fake clock. */
+    const search = (params: SearchStudiesParams) =>
+      advanceUntilSettled(
+        new ClinicalTrialsService(testConfig, {
+          ...fastOptions,
+          validateFieldsLocally: true,
+        }).searchStudies(params, createMockContext()),
+      );
+
+    it('sends the fields as given when nothing asks for the coordinates', async () => {
+      serve();
+      const result = await search({ filterGeo: GEO, fields: ['NCTId', 'LocationCity'] });
+
+      expect(sentFields()).toEqual(['NCTId|LocationCity']);
+      expect(result).not.toHaveProperty('siteGeoPoint');
+    });
+
+    it.each([
+      [
+        'site leaves',
+        ['NCTId', 'BriefTitle', 'LocationCity', 'LocationState', 'LocationStatus'],
+        'NCTId|BriefTitle|LocationCity|LocationState|LocationStatus|LocationGeoPoint',
+      ],
+      [
+        'a site leaf in lower case',
+        ['nctid', 'locationcity'],
+        'NCTId|LocationCity|LocationGeoPoint',
+      ],
+      ['a padded site leaf', ['  LocationFacility '], 'LocationFacility|LocationGeoPoint'],
+      [
+        'a site leaf as its metadata path',
+        ['protocolSection.contactsLocationsModule.locations.city'],
+        'LocationCity|LocationGeoPoint',
+      ],
+      [
+        'a metadata path in upper case',
+        ['PROTOCOLSECTION.CONTACTSLOCATIONSMODULE.LOCATIONS.ZIP'],
+        'LocationZip|LocationGeoPoint',
+      ],
+      [
+        'the site contacts group',
+        ['NCTId', 'LocationContact'],
+        'NCTId|LocationContact|LocationGeoPoint',
+      ],
+      [
+        'a leaf under the site contacts',
+        ['locationcontactemail'],
+        'LocationContactEMail|LocationGeoPoint',
+      ],
+      [
+        'a site contact leaf as its metadata path',
+        ['protocolSection.contactsLocationsModule.locations.contacts.name'],
+        'LocationContactName|LocationGeoPoint',
+      ],
+    ])('adds LocationGeoPoint beside %s', async (_label, fields, sent) => {
+      serve();
+      const result = await search({ filterGeo: GEO, fields, addSiteGeoPoint: true });
+
+      expect(sentFields()).toEqual([sent]);
+      expect(result.siteGeoPoint).toBe('added');
+      expect(result.studies).toEqual(PAGE.studies);
+    });
+
+    it.each([
+      ['LocationGeoPoint', ['NCTId', 'LocationGeoPoint'], 'NCTId|LocationGeoPoint'],
+      ['the sites group', ['NCTId', 'Location'], 'NCTId|Location'],
+      [
+        'the module above the sites',
+        ['NCTId', 'ContactsLocationsModule'],
+        'NCTId|ContactsLocationsModule',
+      ],
+      ['the protocol section', ['NCTId', 'ProtocolSection'], 'NCTId|ProtocolSection'],
+      [
+        'LocationGeoPoint in lower case',
+        ['locationcity', 'locationgeopoint'],
+        'LocationCity|LocationGeoPoint',
+      ],
+      [
+        'LocationGeoPoint as its metadata path',
+        ['LocationCity', 'protocolSection.contactsLocationsModule.locations.geoPoint'],
+        'LocationCity|LocationGeoPoint',
+      ],
+      [
+        'a site leaf beside the module',
+        ['LocationCity', 'ContactsLocationsModule'],
+        'LocationCity|ContactsLocationsModule',
+      ],
+    ])(
+      'adds nothing to a list naming %s, which carries the coordinates',
+      async (_label, fields, sent) => {
+        serve();
+        const result = await search({ filterGeo: GEO, fields, addSiteGeoPoint: true });
+
+        expect(sentFields()).toEqual([sent]);
+        expect(result).not.toHaveProperty('siteGeoPoint');
+      },
+    );
+
+    it.each([
+      ['study-level leaves', ['NCTId', 'BriefTitle'], 'NCTId|BriefTitle'],
+      [
+        'a central contact beside the sites',
+        ['CentralContact', 'centralcontactname'],
+        'CentralContact|CentralContactName',
+      ],
+    ])('adds nothing to %s, which reach no site', async (_label, fields, sent) => {
+      serve();
+      const result = await search({ filterGeo: GEO, fields, addSiteGeoPoint: true });
+
+      expect(sentFields()).toEqual([sent]);
+      expect(result).not.toHaveProperty('siteGeoPoint');
+    });
+
+    it('adds nothing when the field index cannot be read, and sends the names as given', async () => {
+      serve(jsonResponse(null, 403));
+      const result = await search({
+        filterGeo: GEO,
+        fields: ['locationcity'],
+        addSiteGeoPoint: true,
+      });
+
+      expect(sentFields()).toEqual(['locationcity']);
+      expect(result).not.toHaveProperty('siteGeoPoint');
+    });
+
+    it('adds nothing when local field validation is off', async () => {
+      serve();
+      const result = await service.searchStudies(
+        { filterGeo: GEO, fields: ['LocationCity'], addSiteGeoPoint: true },
+        createMockContext(),
+      );
+
+      expect(sentFields()).toEqual(['LocationCity']);
+      expect(result).not.toHaveProperty('siteGeoPoint');
+    });
+
+    /**
+     * `/v2/studies` (11) + `?format=json` (12) + `&query.term=` (12) + the pad +
+     * `&fields=LocationCity` (20) comes to 55 + pad, and `%7CLocationGeoPoint`
+     * adds 19: the leaf rides while pad ≤ 8103.
+     */
+    const edge = (pad: number) => ({
+      queryTerm: 'a'.repeat(pad),
+      fields: ['LocationCity'],
+      includeUnknownEnrollment: true,
+      addSiteGeoPoint: true,
+    });
+
+    it('adds the leaf when the request carrying it lands exactly on 8,177 bytes', async () => {
+      serve();
+      const result = await search(edge(8103));
+
+      expect(sentFields()).toEqual(['LocationCity|LocationGeoPoint']);
+      expect(targetBytes(searches()[0]!)).toBe(8177);
+      expect(result.siteGeoPoint).toBe('added');
+    });
+
+    it('sends the request without the leaf a byte past that, and returns its page', async () => {
+      serve();
+      const result = await search(edge(8104));
+
+      expect(sentFields()).toEqual(['LocationCity']);
+      expect(targetBytes(searches()[0]!)).toBe(8159);
+      expect(result.siteGeoPoint).toBe('no_room');
+      expect(result.studies).toEqual(PAGE.studies);
+    });
+
+    it("measures the page's own request, its paging parameters included", async () => {
+      serve();
+      // `&pageSize=10` (12) takes the pad's place; `&pageToken=t` (12) then leaves no room.
+      const first = await search({ ...edge(8091), pageSize: 10 });
+      const next = await search({ ...edge(8091), pageSize: 10, pageToken: 't' });
+
+      expect(sentFields()).toEqual(['LocationCity|LocationGeoPoint', 'LocationCity']);
+      expect(searches().map(targetBytes)).toEqual([8177, 8170]);
+      expect([first.siteGeoPoint, next.siteGeoPoint]).toEqual(['added', 'no_room']);
+    });
+
+    /**
+     * The ID fit measures the fields as given, before the leaf: with
+     * `&fields=LocationCity` (20) beside a 7,717-byte pad, pad + 20 + 14n ≤ 7877
+     * fits 10 of 15 IDs, where measuring the leaf too would fit 8.
+     */
+    it('defers the same IDs with the leaf as without it', async () => {
+      serve();
+      const params = {
+        queryTerm: 'a'.repeat(7717),
+        filterIds: ids(15),
+        fields: ['LocationCity'],
+        includeUnknownEnrollment: true,
+      };
+      const plain = await search(params);
+      const withLeaf = await search({ ...params, addSiteGeoPoint: true });
+
+      const sentIds = searches().map((url) => url.searchParams.get('filter.ids')?.split('|'));
+      expect(sentIds).toEqual([ids(10), ids(10)]);
+      expect([plain.deferredIds, withLeaf.deferredIds]).toEqual([ids(5, 10), ids(5, 10)]);
+      expect(sentFields()).toEqual(['LocationCity', 'LocationCity|LocationGeoPoint']);
+      expect(withLeaf.siteGeoPoint).toBe('added');
+    });
+
+    it('keeps the one-ID fit on a page whose token leaves no room for the leaf', async () => {
+      serve();
+      // 8,078 bytes with one ID and `&fields=LocationCity`; an 80-character token brings it to 8,169.
+      const result = await search({
+        queryTerm: 'a'.repeat(8000),
+        filterIds: ids(3),
+        fields: ['LocationCity'],
+        includeUnknownEnrollment: true,
+        addSiteGeoPoint: true,
+        pageToken: 't'.repeat(80),
+      });
+
+      expect(searches()[0]!.searchParams.get('filter.ids')).toBe(ids(1)[0]);
+      expect(result.deferredIds).toEqual(ids(2, 1));
+      expect(sentFields()).toEqual(['LocationCity']);
+      expect(targetBytes(searches()[0]!)).toBe(8169);
+      expect(result.siteGeoPoint).toBe('no_room');
     });
   });
 
@@ -4313,7 +4666,7 @@ describe('ClinicalTrialsService', () => {
     const reads = () => mockFetch.mock.calls.filter((c) => !String(c[0]).includes('/v2/studies?'));
     /** filter.advanced as the service sends a caller's expression, the enrollment sentinel beside it. */
     const withSentinel = (expression: string) =>
-      `(${expression}) AND (NOT AREA[EnrollmentCount]RANGE[99999999, MAX])`;
+      `(${expression}) AND (NOT AREA[EnrollmentCount]99999999)`;
     /** A rejection as one string to compare: its kind, then the name or path it carries. */
     const summary = (rejection: AreaRejection | undefined) =>
       rejection &&
@@ -4332,14 +4685,14 @@ describe('ClinicalTrialsService', () => {
     const ZIP_VALUES = 'SEARCH[Location](AREA[LocationZip]98101 OR AREA[LocationZip]98102)';
     /** What a DISTANCE[] term inside the wrapper gets, and any term the scan places nowhere: move it beside the wrapper. */
     const MOVE = {
-      tail: `SEARCH[Location](…) evaluates no DISTANCE[] or RANGE[] term on any site field, so the term goes beside the wrapper, joined with AND: a radius as ${BESIDE}, or as geoFilter on clinicaltrials_search_studies or location.near on clinicaltrials_find_eligible.`,
-      hint: `Move the DISTANCE[] or RANGE[] term out of SEARCH[Location](…) and join it beside the wrapper with AND: a radius as ${BESIDE} in the advancedFilter of clinicaltrials_search_studies or clinicaltrials_get_study_count, or as geoFilter on clinicaltrials_search_studies or location.near on clinicaltrials_find_eligible. Beside the wrapper the radius and the wrapper's terms can match different sites of one study, so check each in-range site's own status with clinicaltrials_get_study_record and nearLocation.`,
+      tail: `SEARCH[Location](…) evaluates no DISTANCE[] or RANGE[] term on any site field, so the term goes beside the wrapper, joined with AND: a radius as ${BESIDE}, or as geoFilter on clinicaltrials_search_studies or clinicaltrials_get_study_count, or as location.near on clinicaltrials_find_eligible.`,
+      hint: `Move the DISTANCE[] or RANGE[] term out of SEARCH[Location](…) and join it beside the wrapper with AND: a radius as ${BESIDE} in the advancedFilter of clinicaltrials_search_studies or clinicaltrials_get_study_count, or as geoFilter on clinicaltrials_search_studies or clinicaltrials_get_study_count, or as location.near on clinicaltrials_find_eligible. Beside the wrapper the radius and the wrapper's terms can match different sites of one study, so check each in-range site's own status with clinicaltrials_get_study_record and nearLocation.`,
       literals: ['SEARCH[Location](…)', 'DISTANCE[]', 'RANGE[]', BESIDE],
     };
     /** What a RANGE[] term inside the wrapper gets: the levers that work in its place. */
     const RANGE = {
-      tail: `SEARCH[Location](…) evaluates no DISTANCE[] or RANGE[] term on any site field, and beside the wrapper RANGE[] takes date, numeric, and age fields (StartDate, EnrollmentCount, MinimumAge), which no site field is but the count NumLocationContacts. Bound the place by a radius beside the wrapper, joined with AND, as ${BESIDE}, or as geoFilter on clinicaltrials_search_studies or location.near on clinicaltrials_find_eligible; or match the site field by value, OR-joined inside the wrapper, as in ${ZIP_VALUES}.`,
-      hint: `Inside SEARCH[Location](…) RANGE[] takes no site field, and beside it none but the count NumLocationContacts: bound the place by a radius beside the wrapper, joined with AND, as ${BESIDE} in the advancedFilter of clinicaltrials_search_studies or clinicaltrials_get_study_count, or as geoFilter on clinicaltrials_search_studies or location.near on clinicaltrials_find_eligible; or match the site field by value, OR-joining the values inside the wrapper, as in ${ZIP_VALUES}. Beside the wrapper the radius and the wrapper's terms can match different sites of one study, so check each in-range site's own status with clinicaltrials_get_study_record and nearLocation.`,
+      tail: `SEARCH[Location](…) evaluates no DISTANCE[] or RANGE[] term on any site field, and beside the wrapper RANGE[] takes date, numeric, and age fields (StartDate, EnrollmentCount, MinimumAge), which no site field is but the count NumLocationContacts. Bound the place by a radius beside the wrapper, joined with AND, as ${BESIDE}, or as geoFilter on clinicaltrials_search_studies or clinicaltrials_get_study_count, or as location.near on clinicaltrials_find_eligible; or match the site field by value, OR-joined inside the wrapper, as in ${ZIP_VALUES}.`,
+      hint: `Inside SEARCH[Location](…) RANGE[] takes no site field, and beside it none but the count NumLocationContacts: bound the place by a radius beside the wrapper, joined with AND, as ${BESIDE} in the advancedFilter of clinicaltrials_search_studies or clinicaltrials_get_study_count, or as geoFilter on clinicaltrials_search_studies or clinicaltrials_get_study_count, or as location.near on clinicaltrials_find_eligible; or match the site field by value, OR-joining the values inside the wrapper, as in ${ZIP_VALUES}. Beside the wrapper the radius and the wrapper's terms can match different sites of one study, so check each in-range site's own status with clinicaltrials_get_study_record and nearLocation.`,
       literals: ['SEARCH[Location](…)', 'DISTANCE[]', 'RANGE[]', BESIDE, ZIP_VALUES],
     };
 
@@ -4882,7 +5235,7 @@ describe('ClinicalTrialsService', () => {
         const SEVERAL_FIELDS_TAIL =
           'A bare RANGE[] or DISTANCE[], or one after a search area, spans several fields; RANGE[] needs AREA[Field] naming one of the date, numeric, and age fields (StartDate, EnrollmentCount, MinimumAge), and DISTANCE[] needs AREA[LocationGeoPoint], as in AREA[LocationGeoPoint]DISTANCE[lat,lon,radius].';
         const SEVERAL_FIELDS_HINT =
-          'Name one field before the range with AREA[Field], as in AREA[StartDate]RANGE[2020-01-01, MAX]; RANGE[] takes date, numeric, and age fields (StartDate, EnrollmentCount, MinimumAge). Name LocationGeoPoint for a radius, as in AREA[LocationGeoPoint]DISTANCE[lat,lon,radius] in the advancedFilter of clinicaltrials_search_studies or clinicaltrials_get_study_count, or as geoFilter on clinicaltrials_search_studies or location.near on clinicaltrials_find_eligible.';
+          'Name one field before the range with AREA[Field], as in AREA[StartDate]RANGE[2020-01-01, MAX]; RANGE[] takes date, numeric, and age fields (StartDate, EnrollmentCount, MinimumAge). Name LocationGeoPoint for a radius, as in AREA[LocationGeoPoint]DISTANCE[lat,lon,radius] in the advancedFilter of clinicaltrials_search_studies or clinicaltrials_get_study_count, or as geoFilter on clinicaltrials_search_studies or clinicaltrials_get_study_count, or as location.near on clinicaltrials_find_eligible.';
         const SEVERAL_FIELDS_LITERALS = [
           'RANGE[]',
           'AREA[Field]',
@@ -5069,7 +5422,7 @@ describe('ClinicalTrialsService', () => {
 
         it('reads the body that only repeats the expression as sent as the same refusal, naming no cause (#208)', async () => {
           const repeated =
-            '(SEARCH[Location](AREA[LocationZip]RANGE[98000, 98199])) AND (NOT AREA[EnrollmentCount]RANGE[99999999, MAX])';
+            '(SEARCH[Location](AREA[LocationZip]RANGE[98000, 98199])) AND (NOT AREA[EnrollmentCount]99999999)';
           refusing(parseError(`Error parsing query: ${repeated}`));
           const err = await advanceUntilSettled(
             rejection(() =>
@@ -5092,7 +5445,7 @@ describe('ClinicalTrialsService', () => {
 
       describe('DISTANCE[] on a field that is not LocationGeoPoint (fold-in)', () => {
         const HINT =
-          'Name LocationGeoPoint for a radius, as in AREA[LocationGeoPoint]DISTANCE[lat,lon,radius] in the advancedFilter of clinicaltrials_search_studies or clinicaltrials_get_study_count, or as geoFilter on clinicaltrials_search_studies or location.near on clinicaltrials_find_eligible; DISTANCE[] takes no other field.';
+          'Name LocationGeoPoint for a radius, as in AREA[LocationGeoPoint]DISTANCE[lat,lon,radius] in the advancedFilter of clinicaltrials_search_studies or clinicaltrials_get_study_count, or as geoFilter on clinicaltrials_search_studies or clinicaltrials_get_study_count, or as location.near on clinicaltrials_find_eligible; DISTANCE[] takes no other field.';
 
         it('names LocationCity from the path, and the one field DISTANCE[] takes', async () => {
           refusing(
@@ -5248,7 +5601,7 @@ describe('ClinicalTrialsService', () => {
       // 805.1km, and 806km draw this, in advancedFilter and every query
       // parameter probed.
       const CEILING = 'Radius must be set to less than or equal to 500 miles (805 kilometers)';
-      const CEILING_HINT = `${HINT} Past 500 mi or 805 km, leave the DISTANCE[] term out and pass the radius as geoFilter on clinicaltrials_search_studies or location.near on clinicaltrials_find_eligible, which take a larger one.`;
+      const CEILING_HINT = `${HINT} Past 500 mi or 805 km, leave the DISTANCE[] term out and pass the radius as geoFilter on clinicaltrials_search_studies or clinicaltrials_get_study_count, or as location.near on clinicaltrials_find_eligible, which take a larger one.`;
       const OPERAND_LITERALS = [
         'DISTANCE[]',
         'DISTANCE[lat,lon,radius]',
@@ -5335,7 +5688,7 @@ describe('ClinicalTrialsService', () => {
         const filterAdvanced =
           'SEARCH[Location](AREA[LocationZip]RANGE[98000, 98199]) AND AREA[BriefTitle]"Latitude must be a number"';
         // Live (2026-11-21): the body that only repeats the expression as sent.
-        const repeated = `(${filterAdvanced}) AND (NOT AREA[EnrollmentCount]RANGE[99999999, MAX])`;
+        const repeated = `(${filterAdvanced}) AND (NOT AREA[EnrollmentCount]99999999)`;
         route(parseError(`Error parsing query: ${repeated}`));
         const err = await advanceUntilSettled(
           rejection(() => validating.countStudies({ filterAdvanced }, createMockContext())),
@@ -5353,7 +5706,7 @@ describe('ClinicalTrialsService', () => {
       it('reads the repeated expression, not a DISTANCE[] refusal in the caller’s own text it repeats (#208)', async () => {
         const filterAdvanced =
           'SEARCH[Location](AREA[LocationZip]RANGE[98000, 98199]) AND AREA[BriefTitle]"DISTANCE is not supported for text field Foo"';
-        const repeated = `(${filterAdvanced}) AND (NOT AREA[EnrollmentCount]RANGE[99999999, MAX])`;
+        const repeated = `(${filterAdvanced}) AND (NOT AREA[EnrollmentCount]99999999)`;
         route(parseError(`Error parsing query: ${repeated}`));
         const err = await advanceUntilSettled(
           rejection(() => validating.countStudies({ filterAdvanced }, createMockContext())),
@@ -5503,9 +5856,9 @@ describe('ClinicalTrialsService', () => {
         'Error parsing query in advanced filter: Cannot invoke "gov.nih.nlm.ncbi.ctg.common.datadefs.Piece.getName()" because the return value of "java.util.Map.get(Object)" is null',
         'Error parsing query in advanced filter: Cannot invoke "gov.nih.nlm.ncbi.ctg.common.datadefs.Piece.getDataType()"',
         // The body that only repeats the expression as sent.
-        'Error parsing query in advanced filter: Error parsing query: (SEARCH[Location](AREA[LocationZip]RANGE[98000, 98199])) AND (NOT AREA[EnrollmentCount]RANGE[99999999, MAX])',
+        'Error parsing query in advanced filter: Error parsing query: (SEARCH[Location](AREA[LocationZip]RANGE[98000, 98199])) AND (NOT AREA[EnrollmentCount]99999999)',
         // That body again, the sentence inside the caller's own expression it repeats.
-        'Error parsing query in advanced filter: Error parsing query: (AREA[BriefTitle]Cannot invoke "gov.nih.nlm.ncbi.ctg.common.datadefs.Piece.getDataType()" because the return value of "java.util.Map.get(Object)" is null) AND (NOT AREA[EnrollmentCount]RANGE[99999999, MAX])',
+        'Error parsing query in advanced filter: Error parsing query: (AREA[BriefTitle]Cannot invoke "gov.nih.nlm.ncbi.ctg.common.datadefs.Piece.getDataType()" because the return value of "java.util.Map.get(Object)" is null) AND (NOT AREA[EnrollmentCount]99999999)',
       ])('reads no DISTANCE[] or RANGE[] term inside SEARCH[Location](…) in %j', (text) => {
         expect(parseAreaRejection(text)).toBeUndefined();
       });
@@ -5515,7 +5868,7 @@ describe('ClinicalTrialsService', () => {
       // refusal sentence there is the caller's, never upstream's (live,
       // 2026-11-21: the first body answers the expression below).
       it.each([
-        'Error parsing query in advanced filter: Error parsing query: (SEARCH[Location](AREA[LocationZip]RANGE[98000, 98199]) AND AREA[BriefTitle]"DISTANCE is not supported for text field Foo") AND (NOT AREA[EnrollmentCount]RANGE[99999999, MAX])',
+        'Error parsing query in advanced filter: Error parsing query: (SEARCH[Location](AREA[LocationZip]RANGE[98000, 98199]) AND AREA[BriefTitle]"DISTANCE is not supported for text field Foo") AND (NOT AREA[EnrollmentCount]99999999)',
         `Error parsing query in advanced filter: token recognition error at: '"DISTANCE is not supported for text field Foo'`,
       ])('reads no DISTANCE[] refusal in caller text upstream repeats: %j', (text) => {
         expect(parseAreaRejection(text)).toBeUndefined();
@@ -5720,7 +6073,7 @@ describe('ClinicalTrialsService', () => {
         'Error parsing query in advanced filter: Radius must be set to less than or equal to 500 miles',
         // Caller text upstream repeats (live, 2026-11-21): the body that repeats
         // the expression as sent, and an unterminated quote's ANTLR error.
-        'Error parsing query in advanced filter: Error parsing query: (SEARCH[Location](AREA[LocationZip]RANGE[98000, 98199]) AND AREA[BriefTitle]"Latitude must be a number") AND (NOT AREA[EnrollmentCount]RANGE[99999999, MAX])',
+        'Error parsing query in advanced filter: Error parsing query: (SEARCH[Location](AREA[LocationZip]RANGE[98000, 98199]) AND AREA[BriefTitle]"Latitude must be a number") AND (NOT AREA[EnrollmentCount]99999999)',
         `Error parsing query in advanced filter: token recognition error at: '"Latitude must be a number'\nmismatched input '<EOF>' expecting {'(', ',', 'NOT', 'SEARCH', 'AREA', 'RANGE', 'DISTANCE', Term}`,
         '',
       ])('reads no DISTANCE[] operand in %j', (text) => {
@@ -5915,7 +6268,7 @@ describe('ClinicalTrialsService', () => {
           const filterAdvanced = `AREA[BriefTitle]"${phrase}`;
           route(
             parseError(
-              `token recognition error at: '"${phrase}) AND (NOT AREA[EnrollmentCount]RANGE[99999999, MAX])'${EOF_TAIL}`,
+              `token recognition error at: '"${phrase}) AND (NOT AREA[EnrollmentCount]99999999)'${EOF_TAIL}`,
             ),
           );
           const err = await advanceUntilSettled(
@@ -5935,7 +6288,7 @@ describe('ClinicalTrialsService', () => {
         // sentinel included, and query.locn with its trailing spaces trimmed.
         it.each([
           [
-            'Error parsing query in advanced filter: Error parsing query: (SEARCH[Location](AREA[LocationZip]RANGE[98000, 98199])) AND (NOT AREA[EnrollmentCount]RANGE[99999999, MAX])',
+            'Error parsing query in advanced filter: Error parsing query: (SEARCH[Location](AREA[LocationZip]RANGE[98000, 98199])) AND (NOT AREA[EnrollmentCount]99999999)',
             { 'filter.advanced': withSentinel(ZIP_RANGE), pageSize: '1' },
             withSentinel(ZIP_RANGE),
           ],
@@ -5943,7 +6296,7 @@ describe('ClinicalTrialsService', () => {
             'Error parsing query in Location terms: Error parsing query: SEARCH[Location](AREA[LocationZip]RANGE[98000,    98199])',
             {
               'query.locn': 'SEARCH[Location](AREA[LocationZip]RANGE[98000,    98199])   ',
-              'filter.advanced': 'NOT AREA[EnrollmentCount]RANGE[99999999, MAX]',
+              'filter.advanced': 'NOT AREA[EnrollmentCount]99999999',
             },
             'SEARCH[Location](AREA[LocationZip]RANGE[98000,    98199])',
           ],
@@ -6787,7 +7140,7 @@ describe('ClinicalTrialsService', () => {
 
         expect(count).toBe(7);
         expect(studyRequests()[0]?.searchParams.get('filter.advanced')).toBe(
-          '(AREA[NumLocations]RANGE[100,MAX]) AND (NOT AREA[EnrollmentCount]RANGE[99999999, MAX])',
+          '(AREA[NumLocations]RANGE[100,MAX]) AND (NOT AREA[EnrollmentCount]99999999)',
         );
         expect(err.data).toEqual({
           reason: 'field_invalid',

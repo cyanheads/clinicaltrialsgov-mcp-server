@@ -122,15 +122,17 @@ const PAGING_RESERVE_BYTES = 256;
  * default — `RANGE[5000, MAX]` and `EnrollmentCount:desc` otherwise surface
  * sentinel-polluted results that look like the largest trials but aren't.
  *
- * Stated as a negated single-sided range rather than a bounded one. An
- * `AREA[Field]RANGE[…]` predicate matches only studies that publish the field,
- * so the bounded form `RANGE[0, 99999998]` excluded a second, unintended set:
- * every study carrying no `EnrollmentCount` at all. Expanded-access records
- * never publish one, so every compassionate-use query answered zero. The
- * negation excludes only what sits at or above the sentinel boundary and needs
- * no `MISSING` arm.
+ * Stated as a negated exact match on the sentinel value. An `AREA[Field]…`
+ * predicate matches only studies that publish the field, so the bounded form
+ * `RANGE[0, 99999998]` excluded a second, unintended set: every study carrying
+ * no `EnrollmentCount` at all. Expanded-access records never publish one, so
+ * every compassionate-use query answered zero. The negation needs no `MISSING`
+ * arm. A range from the sentinel up (`RANGE[99999999, MAX]`) also dropped
+ * NCT05697705, a registered ACTUAL enrollment of 188,814,085, so the match is
+ * on the value alone (#214). It is also the shortest spelling, which matters
+ * because the clause rides every default request toward the URL limit.
  */
-const ENROLLMENT_SENTINEL_FILTER = 'NOT AREA[EnrollmentCount]RANGE[99999999, MAX]';
+const ENROLLMENT_SENTINEL_FILTER = 'NOT AREA[EnrollmentCount]99999999';
 
 /**
  * Colloquial / legacy field labels that map unambiguously to a canonical v2
@@ -498,15 +500,16 @@ const RADIUS_TERM = 'AREA[LocationGeoPoint]DISTANCE[lat,lon,radius]';
 const RADIUS_BESIDE_WRAPPER = `${RADIUS_TERM} AND ${LOCATION_WRAPPER}`;
 /**
  * The two inputs that take a radius as a point and a distance, each named with
- * its tool, for a message and a hint to name alike.
+ * the tools that take it, for a message and a hint to name alike.
  */
 const RADIUS_INPUTS =
-  'as geoFilter on clinicaltrials_search_studies or location.near on clinicaltrials_find_eligible';
+  'as geoFilter on clinicaltrials_search_studies or clinicaltrials_get_study_count, or as location.near on clinicaltrials_find_eligible';
 /**
- * Where a radius goes, each lever named with the tool that has it, since a
+ * Where a radius goes, each lever named with the tools that have it, since a
  * hint reaches every tool and each takes a radius its own way:
- * clinicaltrials_find_eligible takes neither an advancedFilter nor a
- * geoFilter, only location.near.
+ * clinicaltrials_search_studies and clinicaltrials_get_study_count take a
+ * DISTANCE[] term in advancedFilter or a radius in geoFilter, while
+ * clinicaltrials_find_eligible takes neither, only location.near.
  */
 const RADIUS_LEVERS = `in the advancedFilter of clinicaltrials_search_studies or clinicaltrials_get_study_count, or ${RADIUS_INPUTS}`;
 
@@ -1146,6 +1149,13 @@ function describeUnsupportedType(
 /** A search request: its parameters, and how the service treats its `fields`. */
 export interface SearchStudiesParams extends SearchParams {
   /**
+   * Add LocationGeoPoint to `fields` when they reach the study sites without
+   * the sites' coordinates, which a sort by distance reads, and the request has
+   * room for it (fitSiteGeoPoint). `siteGeoPoint` on the result says whether it
+   * went.
+   */
+  addSiteGeoPoint?: boolean;
+  /**
    * `fields` is a projection the server builds itself, whose names never
    * change: it goes out as written, without the local check against the field
    * index, so the call spends no `/studies/metadata` read on it.
@@ -1157,6 +1167,14 @@ export interface SearchStudiesParams extends SearchParams {
 export interface SearchStudiesResult extends PagedStudiesResponse {
   /** Trailing `filterIds` left out of the request, in order. Absent when every ID went out. */
   deferredIds?: string[];
+  /**
+   * Under `addSiteGeoPoint`, for `fields` that reach the sites without their
+   * coordinates: `added` when LocationGeoPoint went out beside them, `no_room`
+   * when the request had no room for it and went out without it. Absent when
+   * nothing was asked, the list needs no coordinates, or the field index could
+   * not tell.
+   */
+  siteGeoPoint?: 'added' | 'no_room';
 }
 
 /** A getFieldValues answer: the statistics, and the pieces whose repetition it could not settle. */
@@ -1262,8 +1280,10 @@ export class ClinicalTrialsService {
    * beside every other parameter go out, and the rest come back unqueried in
    * `deferredIds` (see fitFilterIds). A relevance sort is spelled as upstream
    * accepts it before the fit (rewriteRelevance); every other correction comes
-   * after it and never lengthens the request. `fixedFields` sends `fields`
-   * without the local check.
+   * after it and never lengthens the request. Under `addSiteGeoPoint`,
+   * LocationGeoPoint joins a `fields` list that reaches the sites without it
+   * after every correction, when the finished request has room for it
+   * (fitSiteGeoPoint). `fixedFields` sends `fields` without the local check.
    */
   async searchStudies(params: SearchStudiesParams, ctx: Context): Promise<SearchStudiesResult> {
     const sortCorrections: SortCorrection[] = [];
@@ -1278,9 +1298,10 @@ export class ClinicalTrialsService {
       params = { ...params, filterIds: fit.sent };
       deferredIds = fit.deferred;
     }
+    let index: FieldIndex | undefined;
     if (this.validateFieldsLocally && !params.fixedFields && params.fields?.length) {
       const normalized = await this.normalizeFields(params.fields, ctx);
-      await this.validateFields(normalized, ctx, 'projection');
+      index = (await this.validateFields(normalized, ctx, 'projection'))?.index;
       params = { ...params, fields: normalized };
     }
     if (this.validateFieldsLocally && params.sort) {
@@ -1291,10 +1312,15 @@ export class ClinicalTrialsService {
     if (sortCorrections.length > 0) {
       ctx.log.notice('Sort field auto-corrected', { corrections: sortCorrections });
     }
-    const q = this.buildSearchQuery(params);
+    const { params: sending, siteGeoPoint } = this.fitSiteGeoPoint(params, index);
+    const q = this.buildSearchQuery(sending);
     ctx.log.debug('searchStudies', { paramKeys: Object.keys(q), deferred: deferredIds.length });
     const page = await this.fetchJson<PagedStudiesResponse>('/studies', q, ctx);
-    return deferredIds.length > 0 ? { ...page, deferredIds } : page;
+    return {
+      ...page,
+      ...(deferredIds.length > 0 ? { deferredIds } : {}),
+      ...(siteGeoPoint ? { siteGeoPoint } : {}),
+    };
   }
 
   /**
@@ -2240,13 +2266,15 @@ export class ClinicalTrialsService {
    * request (`relevance` → `@relevance`, see rewriteRelevance), and before
    * field and sort normalization, which only trims, case-folds, maps a metadata
    * path to its piece, and applies the legacy field renames, each to an equal or
-   * shorter name, so the request sent is never longer than the one measured, and
-   * the fit does not shift between pages when the metadata index is reachable
-   * for one page and not the next. The paging parameters stay out of the
-   * measurement, covered by PAGING_RESERVE_BYTES: upstream accepts a pageToken
-   * replayed against a different ID set without complaint, so a fit that moved
-   * with the token would skip or repeat studies silently. The list never leaves
-   * the request empty — that would widen an ID lookup to the whole registry.
+   * shorter name, so the request sent is never longer than the one measured,
+   * LocationGeoPoint aside (fitSiteGeoPoint adds it after the fit, only when the
+   * finished request has room), and the fit does not shift between pages when
+   * the metadata index is reachable for one page and not the next. The paging
+   * parameters stay out of the measurement, covered by PAGING_RESERVE_BYTES:
+   * upstream accepts a pageToken replayed against a different ID set without
+   * complaint, so a fit that moved with the token would skip or repeat studies
+   * silently. The list never leaves the request empty — that would widen an ID
+   * lookup to the whole registry.
    *
    * When the other parameters leave no room for even one ID beside the reserve,
    * the first ID still goes out alone as long as this page's whole request
@@ -2297,6 +2325,40 @@ export class ClinicalTrialsService {
       sent++;
     }
     return { sent: ids.slice(0, sent), deferred: ids.slice(sent) };
+  }
+
+  /**
+   * Under `addSiteGeoPoint`, append LocationGeoPoint to a `fields` list that
+   * reaches the study sites without their coordinates, when the request
+   * carrying it fits.
+   *
+   * Judged on the names as normalized, by their paths in the field index: the
+   * list reaches the sites when a name sits under the sites group (LocationCity,
+   * or the LocationContact group and the leaves under it), and carries the
+   * coordinates already when a name is LocationGeoPoint or a group above it
+   * (Location, ContactsLocationsModule, ProtocolSection), which is left as it
+   * is. Measured on the request as it will be sent, after the ID fit and every
+   * correction, its paging parameters included: the IDs a walk defers never
+   * move with the leaf, and a page whose token leaves no room goes out without
+   * it. Without the index nothing can be judged, and nothing is added.
+   */
+  private fitSiteGeoPoint(
+    params: SearchStudiesParams,
+    index: FieldIndex | undefined,
+  ): Pick<SearchStudiesResult, 'siteGeoPoint'> & { params: SearchStudiesParams } {
+    if (!params.addSiteGeoPoint || !params.fields || !index) return { params };
+    const geoPath = index.byPiece.get('LocationGeoPoint')?.path;
+    if (geoPath === undefined) return { params };
+    const sitesPath = geoPath.slice(0, geoPath.lastIndexOf('.'));
+    const paths = params.fields.flatMap((name) => index.byPiece.get(name)?.path ?? []);
+    const reachesSites = paths.some((path) => path.startsWith(`${sitesPath}.`));
+    const carriesGeo = paths.some((path) => geoPath === path || geoPath.startsWith(`${path}.`));
+    if (!reachesSites || carriesGeo) return { params };
+    const withGeo = { ...params, fields: [...params.fields, 'LocationGeoPoint'] };
+    const bytes = requestTargetBytes(this.buildUrl('/studies', this.buildSearchQuery(withGeo)));
+    return bytes <= UPSTREAM_MAX_REQUEST_TARGET_BYTES
+      ? { params: withGeo, siteGeoPoint: 'added' }
+      : { params, siteGeoPoint: 'no_room' };
   }
 
   /** The request URL for a path and its query params; a blank value is left out. */

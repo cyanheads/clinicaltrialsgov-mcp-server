@@ -333,9 +333,19 @@ function isRendered(path: PathPart[], renderedPrefixes: ReadonlySet<string>): bo
 }
 
 /**
- * Render study fields not already covered by the primary formatter.
- * `renderedPrefixes` uses dot-notation paths matching the study structure
- * (e.g., `"protocolSection.identificationModule.nctId"`).
+ * `formatRemainingStudyFields` options for the tools: every leaf renders, none
+ * cut or dropped, so content[] carries what structuredContent does.
+ */
+export const UNCAPPED_FIELDS = {
+  maxLines: Number.POSITIVE_INFINITY,
+  maxValueLen: Number.POSITIVE_INFINITY,
+} as const;
+
+/**
+ * Render the fields of a record — a study, one of its results modules, or a
+ * field-definition child — not already covered by its primary formatter.
+ * `renderedPrefixes` uses dot-notation paths from the record's root (e.g.,
+ * `"protocolSection.identificationModule.nctId"` for a study).
  *
  * Returns indented lines suitable for appending after a study's primary output,
  * one row per field: a line break in a value folds to a space, unless the leaf

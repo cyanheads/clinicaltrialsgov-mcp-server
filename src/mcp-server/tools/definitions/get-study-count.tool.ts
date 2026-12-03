@@ -9,6 +9,11 @@ import { getClinicalTrialsService } from '@/services/clinical-trials/clinical-tr
 import { normalizeAreaNames } from '@/services/clinical-trials/field-search.js';
 import { formatSearchCriteria } from '../utils/format-helpers.js';
 import {
+  capGeoFilterRadius,
+  describeGeoFilterRejection,
+  radiusCapNotice,
+} from '../utils/geo-helpers.js';
+import {
   blankValueMessage,
   buildAdvancedFilter,
   firstBlankListParam,
@@ -56,6 +61,12 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
       when: 'A free-text query or advancedFilter expression uses syntax the upstream Essie parser rejects — typically a `[` or `]` outside an AREA[…] / RANGE[…] expression, an unmatched `(` / `)`, or an unterminated quote in a query/conditionQuery/etc. value — or carries a DISTANCE[] operand it cannot read: a latitude or longitude that is not a number or is out of range, a radius under 1, past 500 mi or 805 km, or with no mi or km unit, or no radius at all. It is also the reason when ClinicalTrials.gov names no cause and only repeats an expression that holds no SEARCH[Location](…).',
       recovery: RECOVERY_HINTS.query_parse_error,
       thrownBy: 'service',
+    },
+    {
+      reason: 'geo_invalid',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'geoFilter is not a well-formed distance(lat,lon,radius) expression.',
+      recovery: RECOVERY_HINTS.geo_invalid,
     },
     {
       reason: 'request_too_long',
@@ -110,7 +121,7 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
    * Each field's ClinicalTrials.gov REST parameter, dotted and with `_` for
    * `.` (the case-style fold strips `-` and `_` only, so it reaches neither),
    * beside the generic names callers reach for — clinicaltrials_search_studies'
-   * set, less the geoFilter and pageSize names this tool has no field for.
+   * set, less the pageSize names this tool has no field for.
    */
   inputAliases: {
     'query.term': 'query',
@@ -135,6 +146,8 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
     'filter.advanced': 'advancedFilter',
     filter_advanced: 'advancedFilter',
     phase: 'phaseFilter',
+    'filter.geo': 'geoFilter',
+    filter_geo: 'geoFilter',
   },
 
   input: z.object({
@@ -204,6 +217,12 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
       .describe(
         'Advanced filter using AREA[FieldName]value syntax. Examples: "AREA[StudyType]INTERVENTIONAL", "AREA[EnrollmentCount]RANGE[100, 1000]", "AREA[Phase]PHASE2 AND AREA[StudyType]INTERVENTIONAL", "(AREA[Phase]PHASE3 OR AREA[Phase]PHASE4) AND AREA[StudyType]INTERVENTIONAL". AND/OR/NOT join complete AREA[FieldName]value expressions; parentheses group them. Call clinicaltrials_get_field_definitions to find AREA[]-compatible field names. A field name — a record field, an index-only piece such as NumLocations, or a search area such as ConditionSearch — that differs from the spelling AREA[] accepts only by case (AREA[overallstatus]) is corrected before the request, here and in the query parameters, and searchCriteria shows the expression as sent.',
       ),
+    geoFilter: z
+      .string()
+      .optional()
+      .describe(
+        `Geographic proximity filter. Format: distance(lat,lon,radius), where radius carries a \`mi\` or \`km\` suffix — e.g. "distance(47.6062,-122.3321,50mi)" for studies within 50 miles of Seattle. The suffix is required: a radius with no unit is rejected, as are a non-positive radius, a latitude outside [-90, 90], and a longitude outside [-180, 180]. No two points on Earth lie more than 12,451 mi (20,039 km) apart, so a larger radius is sent as 12451mi (20039km), which reaches the same sites; searchCriteria.geoFilter shows the value sent and the notice says so.`,
+      ),
     includeUnknownEnrollment: z
       .boolean()
       .default(false)
@@ -228,7 +247,7 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
       .string()
       .optional()
       .describe(
-        'Recovery guidance when totalCount is 0 — suggests how to broaden the query or filters.',
+        'Recovery guidance when totalCount is 0 — suggests how to broaden the query or filters. When the geoFilter radius was past 12,451 mi (20,039 km), a sentence saying it was sent at that cap closes the notice, or is the whole notice when totalCount is above 0.',
       ),
   },
 
@@ -257,6 +276,7 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
         titleQuery: input.titleQuery,
         outcomeQuery: input.outcomeQuery,
         advancedFilter: input.advancedFilter,
+        geoFilter: input.geoFilter,
       }) ?? firstBlankListParam({ statusFilter, phaseFilter });
     if (blankParam) {
       throw ctx.fail('blank_value', blankValueMessage(blankParam), { param: blankParam });
@@ -280,6 +300,17 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
         { literals },
       );
     }
+
+    // The same gate and cap as search_studies: upstream reads a unit-less radius
+    // as meters and answers a zero radius or an out-of-range coordinate with an
+    // error that names no cause, so the expression is checked before the round
+    // trip; a radius past every distance on Earth is sent, and echoed, at the cap.
+    if (input.geoFilter) {
+      const geoRejection = describeGeoFilterRejection(input.geoFilter);
+      if (geoRejection) throw ctx.fail('geo_invalid', geoRejection);
+    }
+    const cappedGeo = input.geoFilter ? capGeoFilterRadius(input.geoFilter) : undefined;
+    const geoFilter = cappedGeo?.geoFilter ?? input.geoFilter;
 
     const service = getClinicalTrialsService();
     // Upstream matches AREA[] field names case-sensitively; a name that misses
@@ -309,6 +340,7 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
         queryTitles: essie.titleQuery,
         queryOutc: essie.outcomeQuery,
         filterOverallStatus: statusFilter,
+        filterGeo: geoFilter,
         filterAdvanced: buildAdvancedFilter(phaseFilter, essie.advancedFilter),
         includeUnknownEnrollment: input.includeUnknownEnrollment,
       },
@@ -328,13 +360,18 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
     if (statusFilter) criteria.statusFilter = inCallerShape(input.statusFilter, statusFilter);
     if (phaseFilter) criteria.phaseFilter = inCallerShape(input.phaseFilter, phaseFilter);
     if (essie.advancedFilter) criteria.advancedFilter = essie.advancedFilter;
+    if (geoFilter) criteria.geoFilter = geoFilter;
     // Flag the default unknown-enrollment exclusion (EnrollmentCount=99999999),
     // mirroring search_studies — otherwise a count silently differs from an
     // unfiltered /stats total with no signal that a filter was applied.
     if (!input.includeUnknownEnrollment) criteria.sentinelFilterActive = true;
 
     if (Object.keys(criteria).length > 0) ctx.enrich({ searchCriteria: criteria });
-    if (totalCount === 0) ctx.enrich.notice('Try broader search terms or fewer filters.');
+    // The radius cap closes the zero-count guidance, or stands alone on any other count.
+    const noticeParts: string[] = [];
+    if (totalCount === 0) noticeParts.push('Try broader search terms or fewer filters.');
+    if (cappedGeo) noticeParts.push(radiusCapNotice('The geoFilter radius', cappedGeo.unit));
+    if (noticeParts.length > 0) ctx.enrich.notice(noticeParts.join(' '));
 
     return { totalCount };
   },

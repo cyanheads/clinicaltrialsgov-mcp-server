@@ -6,7 +6,7 @@
     "url": "https://github.com/cyanheads/clinicaltrialsgov-mcp-server",
     "source": "github"
   },
-  "version": "2.11.5",
+  "version": "2.11.6",
   "remotes": [
     {
       "type": "streamable-http",
@@ -19,7 +19,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "clinicaltrialsgov-mcp-server",
       "runtimeHint": "npx",
-      "version": "2.11.5",
+      "version": "2.11.6",
       "environmentVariables": [
         {
           "name": "CT_API_BASE_URL",
@@ -66,7 +66,7 @@
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "clinicaltrialsgov-mcp-server",
       "runtimeHint": "npx",
-      "version": "2.11.5",
+      "version": "2.11.6",
       "environmentVariables": [
         {
           "name": "MCP_TRANSPORT_TYPE",

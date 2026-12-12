@@ -4,7 +4,7 @@ description: Gates and query syntax for the clinicaltrials_* tools over Clinical
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.3"
+  version: "1.4"
 ---
 
 ## Scope
@@ -19,9 +19,9 @@ The ClinicalTrials.gov registry as sponsors and investigators submit it: protoco
 | Identifier | Comes from | Goes to |
 |:--|:--|:--|
 | NCT ID | clinicaltrials_search_studies and clinicaltrials_find_eligible results, or the user | clinicaltrials_get_study_record, clinicaltrials_get_study_results, `nctIds` on search, `clinicaltrials://{nctId}` |
-| Piece name (`LeadSponsorName`) | clinicaltrials_get_field_definitions `piece`: search mode by concept, drill mode by section (with `includeIndexedOnly` it adds the index-only pieces such as `NumLocations`, which search mode never lists). Copy it exactly as returned | Search `fields`: any record piece, groups included; an index-only piece comes back as an empty module, so the tool refuses it there. `AREA[…]` and clinicaltrials_get_field_values: leaf pieces only, so `LeadSponsor` is refused where `LeadSponsorName` works. clinicaltrials_get_field_values also takes index-only pieces (`NumLocations`), record alt names (`OVERALL-STATUS`), and a name in another case (`numlocations`, which the registry itself rejects), but not a search area such as `ConditionSearch`. `sort`: date and numeric leaves only (type `NormalizedDate`, `PartialDate`, `DateTimeMinutes`, `integer`, `long`, or `short`), or `@relevance`. In `fields` on either tool, the full path printed beside the piece (`protocolSection.statusModule.overallStatus`) works as the piece |
+| Piece name (`LeadSponsorName`) | clinicaltrials_get_field_definitions `piece`: search mode by concept, drill mode by section (with `includeIndexedOnly` look for `indexedOnly: true` on pieces such as `NumLocations`, which search mode never lists). Copy it exactly as returned | Search `fields`: any record piece, groups included; an index-only piece comes back as an empty module, so the tool refuses it there. `AREA[…]` and clinicaltrials_get_field_values: leaf pieces only, so `LeadSponsor` is refused where `LeadSponsorName` works. clinicaltrials_get_field_values also takes index-only pieces (`NumLocations`), record alt names (`OVERALL-STATUS`), and a name in another case (`numlocations`, which the registry itself rejects), but not a search area such as `ConditionSearch`. `sort`: date and numeric leaves only (type `NormalizedDate`, `PartialDate`, `DateTimeMinutes`, `integer`, `long`, or `short`), or `@relevance`. In `fields` on either tool, the full path printed beside the piece (`protocolSection.statusModule.overallStatus`) works as the piece |
 | Enum value (`RECRUITING`, `PHASE3`, `OLDER_ADULT`) | clinicaltrials_get_field_values `topValues` | `statusFilter`, `phaseFilter`, `AREA[Piece]VALUE` |
-| `nextPageToken` | clinicaltrials_search_studies | `pageToken`, with the same criteria |
+| `nextPageToken` | clinicaltrials_search_studies | `pageToken`, with the same criteria. Check `notice` before treating an absent cursor as the end. If the continuation is too long, shorten the query or projection and restart on page one |
 | Results group ID (`OG000`, `EG001`, `FG000`, `BG002`) | the group list of the same results section | that section only (see Gates) |
 | PMID | `ReferencePMID`, `references[].pmid` on a record, or `resultPublications[].pmid` from clinicaltrials_get_study_results | a PubMed tool |
 
@@ -48,6 +48,8 @@ The ClinicalTrials.gov registry as sponsors and investigators submit it: protoco
 **Results group IDs belong to one section.** Outcomes use OG…, adverse events EG…, participant flow FG…, and baseline BG…, and each section defines its own groups: a study can report two outcome groups and four event groups. Match arms across sections by group title, never by the number in the ID.
 
 **Other adverse events stop at a threshold.** Serious events are reported however rare; other (non-serious) events only at or above the study's `frequencyThreshold`, usually a percentage (`5`, `0.5`) and in rare records text (`any`). An event absent from `otherEvents` may have occurred below it. Summary and full mode both carry the threshold, so read it before saying an event did not occur.
+
+**Check both counts before computing a rate.** In `topEvents[].byGroup` and full event `stats`, use the same group’s `numAffected` and `numAtRisk`. Either can be absent (`?` in text). A row showing `?/39` gives the denominator alone. Report the rate as unknown if either count is missing or the denominator is zero.
 
 ## Syntax
 

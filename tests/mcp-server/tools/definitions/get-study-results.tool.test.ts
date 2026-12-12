@@ -653,7 +653,7 @@ describe('getStudyResults', () => {
           makeStudy('NCT12345678', true, { adverseEventsModule }),
         );
 
-      type Row = { groupId: string; numAffected: number; numAtRisk: number };
+      type Row = { groupId: string; numAffected?: number; numAtRisk?: number };
       type TopEvent = {
         byGroup: Row[];
         kind: string;
@@ -1431,6 +1431,77 @@ describe('getStudyResults', () => {
           `- ${RESULT_REFERENCES.retracted.citation} (PMID: 17039348)\n  Retracted — Intensive Care Med. 2011 Jul;37(7):1232, PMID: 21604011`,
         );
       });
+    });
+  });
+
+  describe('sparse adverse-event counts (#224)', () => {
+    const study = makeStudy('NCT12345678', true, {
+      adverseEventsModule: {
+        seriousEvents: [
+          { term: 'Confusion', stats: [{ groupId: 'A', numAtRisk: 39 }] },
+          { term: 'Pain', stats: [{ groupId: 'A', numAffected: 3, numEvents: 4 }] },
+          { term: 'Rash', stats: [{ groupId: 'A', numAffected: 0, numAtRisk: 0, numEvents: 0 }] },
+        ],
+        otherEvents: [
+          { term: 'Burning', stats: [{ groupId: 'A', numAffected: null, numAtRisk: null }] },
+          {
+            term: 'Nausea',
+            stats: [
+              { groupId: 'A', numAtRisk: 0 },
+              { groupId: 'B', numAffected: 5, numAtRisk: 7 },
+            ],
+          },
+        ],
+      },
+    });
+
+    it('keeps mixed-group peaks and stable ties with measured zero, even on sparse rows', async () => {
+      const { entry } = await runTool({ summary: true }, study);
+      const events = entry.adverseEvents!.topEvents as Array<{ term: string }>;
+      expect(events.map((e) => e.term)).toEqual(['Nausea', 'Pain', 'Confusion', 'Rash', 'Burning']);
+    });
+
+    it('omits each unpublished summary count and renders its own placeholder', async () => {
+      const { entry, text } = await runTool({ summary: true }, study);
+      const events = entry.adverseEvents!.topEvents as Array<{ byGroup: unknown[] }>;
+      expect(events.map((e) => e.byGroup)).toStrictEqual([
+        [
+          { groupId: 'A', numAtRisk: 0 },
+          { groupId: 'B', numAffected: 5, numAtRisk: 7 },
+        ],
+        [{ groupId: 'A', numAffected: 3 }],
+        [{ groupId: 'A', numAtRisk: 39 }],
+        [{ groupId: 'A', numAffected: 0, numAtRisk: 0 }],
+        [{ groupId: 'A' }],
+      ]);
+      expect(text).toContain('- Nausea [other] — A: ?/0 | B: 5/7');
+      expect(text).toContain('- Pain [serious] — A: 3/?');
+      expect(text).toContain('- Confusion [serious] — A: ?/39');
+      expect(text).toContain('- Rash [serious] — A: 0/0');
+      expect(text).toContain('- Burning [other] — A: ?/?');
+    });
+
+    it('preserves raw full stats and renders missing sides on either page', async () => {
+      const { entry, text } = await runTool({ adverseEventLimit: 1 }, study);
+      expect(entry.adverseEvents!.seriousEvents).toStrictEqual([
+        { term: 'Confusion', stats: [{ groupId: 'A', numAtRisk: 39 }] },
+      ]);
+      expect(text).toContain('- Confusion — A: ?/39');
+      expect(text).toContain('- Burning — A: ?/?');
+      const next = await runTool(
+        { adverseEventLimit: 1, seriousEventOffset: 1, otherEventOffset: 1 },
+        study,
+      );
+      expect(next.text).toContain('- Pain — A: 3/? (4 events)');
+      expect(next.text).toContain('- Nausea — A: ?/0, B: 5/7');
+    });
+
+    it('retains zero counts and the event suffix on a full page', async () => {
+      const { entry, text } = await runTool({ seriousEventOffset: 2, adverseEventLimit: 1 }, study);
+      expect(entry.adverseEvents!.seriousEvents).toStrictEqual([
+        { term: 'Rash', stats: [{ groupId: 'A', numAffected: 0, numAtRisk: 0, numEvents: 0 }] },
+      ]);
+      expect(text).toContain('- Rash — A: 0/0 (0 events)');
     });
   });
 
@@ -5266,25 +5337,29 @@ describe('getStudyResults', () => {
         expect(text).not.toContain('deaths');
       });
 
-      it('omits a pair whose affected count is absent, even beside a published at-risk count', async () => {
+      it.each([false, true])('renders sparse roster totals (summary=%s)', async (summary) => {
         const { entry, text } = await call(
           {
             adverseEventsModule: {
               eventGroups: [
                 { id: 'EG000', title: 'Arm A', deathsNumAtRisk: 40, seriousNumAffected: 0 },
                 { id: 'EG001', title: 'Arm B' },
+                { id: 'EG002', seriousNumAtRisk: 0, otherNumAtRisk: 8 },
               ],
             },
           },
           ['adverseEvents'],
+          summary,
         );
         expect(entry.adverseEvents!.eventGroups).toEqual([
           { id: 'EG000', title: 'Arm A', deathsNumAtRisk: 40, seriousNumAffected: 0 },
           { id: 'EG001', title: 'Arm B' },
+          { id: 'EG002', seriousNumAtRisk: 0, otherNumAtRisk: 8 },
         ]);
         // A zero is a published count; a group with no totals gets no totals line.
-        expect(text).toContain('- EG000: Arm A\n  serious 0/?\n- EG001: Arm B\n');
-        expect(text).not.toContain('deaths');
+        expect(text).toContain(
+          '- EG000: Arm A\n  deaths ?/40 | serious 0/?\n- EG001: Arm B\n- EG002\n  serious ?/0 | other ?/8',
+        );
       });
 
       it('carries the flow roster and every milestone of the period, in upstream order', async () => {

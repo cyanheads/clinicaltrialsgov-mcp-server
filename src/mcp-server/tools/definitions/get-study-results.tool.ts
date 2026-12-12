@@ -305,8 +305,8 @@ const TOP_EVENTS_LIMIT = 20;
 /** One event group's affected/at-risk count for a single adverse event. */
 interface EventGroupStat {
   groupId: string;
-  numAffected: number;
-  numAtRisk: number;
+  numAffected?: number;
+  numAtRisk?: number;
 }
 
 interface TopAdverseEvent {
@@ -329,14 +329,14 @@ function eventStatsByGroup(ev: Record<string, unknown>): EventGroupStat[] {
   const stats = (ev.stats as Array<Record<string, unknown>> | undefined) ?? [];
   return stats.map((s) => ({
     groupId: s.groupId as string,
-    numAffected: Number(s.numAffected) || 0,
-    numAtRisk: Number(s.numAtRisk) || 0,
+    ...(typeof s.numAffected === 'number' ? { numAffected: s.numAffected } : {}),
+    ...(typeof s.numAtRisk === 'number' ? { numAtRisk: s.numAtRisk } : {}),
   }));
 }
 
 /** The most participants one event group reports for an event — its ranking key. */
 function peakAffected(ev: TopAdverseEvent): number {
-  return Math.max(0, ...ev.byGroup.map((s) => s.numAffected));
+  return Math.max(0, ...ev.byGroup.map((s) => s.numAffected ?? 0));
 }
 
 /**
@@ -664,6 +664,15 @@ function cellValue(m: MeasurementFields): string {
     .join(' ');
 }
 
+/** Either side of an adverse-event count can be missing, including when the other is zero. */
+function eventCounts(affected: unknown, atRisk: unknown): string {
+  return `${affected ?? '?'}/${atRisk ?? '?'}`;
+}
+
+function eventTotal(label: string, affected: unknown, atRisk: unknown): string {
+  return affected == null && atRisk == null ? '' : `${label} ${eventCounts(affected, atRisk)}`;
+}
+
 /**
  * Render the arm roster for a results section. `id` is the join key every
  * measurement, count, and stat references, and `description` is the arm's
@@ -679,13 +688,9 @@ function renderGroupRoster(obj: RO, indent: string, lines: string[], label = 'Gr
     const desc = text(g.description);
     if (desc) lines.push(`${indent}  ${desc}`);
     const rollup = [
-      g.deathsNumAffected != null
-        ? `deaths ${g.deathsNumAffected}/${g.deathsNumAtRisk ?? '?'}`
-        : '',
-      g.seriousNumAffected != null
-        ? `serious ${g.seriousNumAffected}/${g.seriousNumAtRisk ?? '?'}`
-        : '',
-      g.otherNumAffected != null ? `other ${g.otherNumAffected}/${g.otherNumAtRisk ?? '?'}` : '',
+      eventTotal('deaths', g.deathsNumAffected, g.deathsNumAtRisk),
+      eventTotal('serious', g.seriousNumAffected, g.seriousNumAtRisk),
+      eventTotal('other', g.otherNumAffected, g.otherNumAtRisk),
     ].filter(Boolean);
     if (rollup.length) lines.push(oneLine(`${indent}  ${rollup.join(' | ')}`));
   }
@@ -1086,7 +1091,7 @@ function formatAdverseEvents(ae: RO, lines: string[]) {
       for (const ev of topEvents) {
         const sys = ev.organSystem ? ` _(${ev.organSystem as string})_` : '';
         const cells = ((ev.byGroup as Array<RO> | undefined) ?? [])
-          .map((s) => `${cellGroup(s.groupId)}: ${s.numAffected}/${s.numAtRisk}`)
+          .map((s) => `${cellGroup(s.groupId)}: ${eventCounts(s.numAffected, s.numAtRisk)}`)
           .join(' | ');
         lines.push(oneLine(`- ${ev.term}${sys} [${ev.kind}]${cells ? ` — ${cells}` : ''}`));
       }
@@ -1110,7 +1115,7 @@ function formatAdverseEvents(ae: RO, lines: string[]) {
       const statStr = ((ev.stats as Array<RO> | undefined) ?? [])
         .map((s) => {
           const events_ = s.numEvents != null ? ` (${s.numEvents} events)` : '';
-          return `${cellGroup(s.groupId)}: ${s.numAffected}/${s.numAtRisk}${events_}`;
+          return `${cellGroup(s.groupId)}: ${eventCounts(s.numAffected, s.numAtRisk)}${events_}`;
         })
         .join(', ');
       lines.push(
@@ -1531,7 +1536,7 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
               .record(z.string(), z.unknown())
               .optional()
               .describe(
-                'Adverse events. Summary mode: timeFrame, frequencyThreshold, groupCount, seriousEventCount, otherEventCount, eventGroups (each event group’s id, title, and whole-study totals — deathsNumAffected / deathsNumAtRisk, seriousNumAffected / seriousNumAtRisk, otherNumAffected / otherNumAtRisk — as upstream sends them; a total the study does not publish is absent, not 0), plus topEvents — up to 20 events ranked by the most participants affected in any one event group, each with term, organSystem, kind, and byGroup (one { groupId, numAffected, numAtRisk } row per event group; resolve groupId against eventGroups). Counts are never pooled across groups: groups can overlap (a crossover or second-course group re-counts participants of its parent arm), so compare arms row by row. Full mode: frequencyThreshold, eventGroups with descriptions and per-group totals, plus seriousEvents and otherEvents with per-event term and per-group affected/at-risk stats. frequencyThreshold, in either mode, is the reporting threshold as upstream sends it: other (non-serious) events are listed only when their frequency reaches it, so an other event the study does not list may still have occurred below it. Usually a percentage ("5", "0"), occasionally text ("any"); absent when the study publishes none.',
+                'Adverse events. Summary mode: timeFrame, frequencyThreshold, groupCount, seriousEventCount, otherEventCount, eventGroups (each event group’s id, title, and whole-study totals — deathsNumAffected / deathsNumAtRisk, seriousNumAffected / seriousNumAtRisk, otherNumAffected / otherNumAtRisk — as upstream sends them; a total the study does not publish is absent, not 0), plus topEvents — up to 20 events ranked by the most participants affected in any one event group, each with term, organSystem, kind, and byGroup (one row per reported group stat, with groupId referencing eventGroups and numAffected and numAtRisk each present only when reported. A ? in either position means the count is unavailable). Counts are never pooled across groups: groups can overlap (a crossover or second-course group re-counts participants of its parent arm), so compare arms row by row. Full mode: frequencyThreshold, eventGroups with descriptions and per-group totals, plus seriousEvents and otherEvents with per-event term and per-group affected/at-risk stats. frequencyThreshold, in either mode, is the reporting threshold as upstream sends it: other (non-serious) events are listed only when their frequency reaches it, so an other event the study does not list may still have occurred below it. Usually a percentage ("5", "0"), occasionally text ("any"); absent when the study publishes none.',
               ),
             participantFlow: z
               .record(z.string(), z.unknown())

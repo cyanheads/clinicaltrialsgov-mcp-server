@@ -509,6 +509,85 @@ describe('getFieldDefinitions', () => {
     });
   });
 
+  describe('index-only pieces in a drill (#219)', () => {
+    const group = 'protocolSection.contactsLocationsModule';
+    const leaf = `${group}.numLocations`;
+
+    beforeEach(() => {
+      mockService.getMetadata.mockResolvedValue([
+        {
+          name: 'protocolSection',
+          children: [
+            {
+              name: 'contactsLocationsModule',
+              children: [
+                { name: 'locations', piece: 'Location', indexedOnly: false },
+                {
+                  name: 'numLocations',
+                  piece: 'NumLocations',
+                  sourceType: 'FUNC NOccrs(Location)',
+                  type: 'short',
+                  indexedOnly: true,
+                },
+                { name: 'contactType', isEnum: true, description: 'Contact type' },
+              ],
+            },
+          ],
+        },
+      ] satisfies FieldNode[]);
+    });
+
+    it.each([
+      ['protocolSection', 4, 2],
+      [group, 3, 1],
+      [leaf, 1, 0],
+    ] as const)('marks NumLocations when drilling into %s', async (path, total, index) => {
+      const result = await runToolContract(getFieldDefinitions, {
+        mode: 'drill',
+        path,
+        includeIndexedOnly: true,
+      });
+      expect(result.structuredContent).toMatchObject({ resolvedPath: path, totalFields: total });
+      expect(result.structuredContent).toHaveProperty(`fields.${index}`, {
+        name: 'numLocations',
+        piece: 'NumLocations',
+        sourceType: 'FUNC NOccrs(Location)',
+        type: 'short',
+        indexedOnly: true,
+        path: leaf,
+      });
+      expect(result.content[0]).toMatchObject({
+        text: expect.stringContaining(
+          `numLocations [NumLocations] (FUNC NOccrs(Location), short, index-only) — ${leaf}`,
+        ),
+      });
+    });
+
+    it('keeps record fields unmarked and preserves enum labels and descriptions', async () => {
+      const result = await runToolContract(getFieldDefinitions, {
+        mode: 'drill',
+        path: group,
+        includeIndexedOnly: true,
+      });
+      expect(result.structuredContent).toMatchObject({
+        totalFields: 3,
+        fields: [
+          { path: `${group}.locations` },
+          { path: leaf },
+          { path: `${group}.contactType`, isEnum: true, description: 'Contact type' },
+        ],
+      });
+      expect(result.structuredContent).not.toHaveProperty('fields.0.indexedOnly');
+      expect(result.structuredContent).not.toHaveProperty('fields.2.indexedOnly');
+      expect(result.content[0]).toMatchObject({
+        text: expect.stringContaining(`locations [Location] — ${group}.locations`),
+      });
+      expect(result.content[0]).toMatchObject({
+        text: expect.stringContaining(`contactType (ENUM) — ${group}.contactType\n  Contact type`),
+      });
+    });
+  });
+
   // A drill path naming a node with no children answered an empty field list,
   // since only a node's children were flattened (#215).
   describe('drill into a node without children (#215)', () => {

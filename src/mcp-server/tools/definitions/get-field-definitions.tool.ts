@@ -21,6 +21,7 @@ import type { FieldNode } from '@/services/clinical-trials/types.js';
 interface FieldDefResult {
   children?: Array<Record<string, unknown>>;
   description?: string;
+  indexedOnly?: true;
   isEnum?: boolean;
   name: string;
   path?: string;
@@ -35,6 +36,7 @@ function toFieldResult(node: FieldNode, path: string): FieldDefResult {
   if (node.piece != null) r.piece = node.piece;
   if (node.sourceType != null) r.sourceType = node.sourceType;
   if (node.type != null) r.type = node.type;
+  if (node.indexedOnly === true) r.indexedOnly = true;
   if (node.isEnum != null) r.isEnum = node.isEnum;
   if (node.description != null) r.description = node.description;
   return r;
@@ -178,7 +180,7 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
       .boolean()
       .optional()
       .describe(
-        'drill mode only. Also list index-only pieces (search-index fields such as StudyFirstPostYear, NumLocations) alongside the record fields. They work in `AREA[…]`, in `sort` (the integer counts), and in clinicaltrials_get_field_values, but not in clinicaltrials_search_studies `fields`; search mode never lists them. Default: false.',
+        'Drill mode only. Include search-index pieces such as StudyFirstPostYear and NumLocations, marked `indexedOnly: true`. Use them in `AREA[…]` and clinicaltrials_get_field_values, or in `sort` for integer counts. Omit them from clinicaltrials_search_studies `fields`. Search mode never lists them. Defaults to false.',
       ),
   }),
 
@@ -196,6 +198,12 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
               ),
             sourceType: z.string().optional().describe('Data type in the model.'),
             type: z.string().optional().describe('Semantic type.'),
+            indexedOnly: z
+              .literal(true)
+              .optional()
+              .describe(
+                'Present on index-only pieces in drill mode. These have no record value to retrieve with `fields`.',
+              ),
             isEnum: z.boolean().optional().describe('Whether the field is an enum type.'),
             description: z
               .string()
@@ -378,6 +386,7 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
       const piece = field.piece ? ` [${field.piece}]` : '';
       const typeParts = [field.sourceType, field.type].filter(Boolean);
       if (field.isEnum) typeParts.push('ENUM');
+      if (field.indexedOnly) typeParts.push('index-only');
       const typeStr = typeParts.length ? ` (${typeParts.join(', ')})` : '';
       const path = field.path ? ` — ${field.path}` : '';
 

@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [2.12.0](changelog/2.12.x/2.12.0.md) — 2026-12-12 · ⚠️ Breaking
+
+Adverse-event summaries distinguish missing counts from reported zeros. Check both counts before computing a rate.
+
 ## [2.11.6](changelog/2.11.x/2.11.6.md) — 2026-12-03
 
 clinicaltrials_find_eligible accepts age up to 120 years in months, weeks, and days, clinicaltrials_get_study_count takes geoFilter, the default enrollment filter drops only the 99999999 sentinel, and drilling into a field leaf returns its definition. Adds opt-in usage reports.

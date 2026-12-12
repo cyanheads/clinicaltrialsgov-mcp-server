@@ -1,6 +1,6 @@
 # clinicaltrialsgov-mcp-server - Directory Structure
 
-Generated on: 2026-11-04 04:47:58
+Generated on: 2026-12-12 18:05:55
 
 ```text
 clinicaltrialsgov-mcp-server/
@@ -29,6 +29,7 @@ clinicaltrialsgov-mcp-server/
 │   ├── 2.1.x/
 │   ├── 2.10.x/
 │   ├── 2.11.x/
+│   ├── 2.12.x/
 │   ├── 2.2.x/
 │   ├── 2.3.x/
 │   ├── 2.4.x/

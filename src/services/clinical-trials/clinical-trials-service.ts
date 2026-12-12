@@ -38,14 +38,15 @@ import {
   searchFields,
 } from './field-search.js';
 import { geoFilterShapeMessage } from './geo-filter-message.js';
-import type {
-  CountParams,
-  FieldNode,
-  FieldValueStats,
-  PagedStudiesResponse,
-  SearchAreaGroup,
-  SearchParams,
-  Study,
+import {
+  type CountParams,
+  type FieldNode,
+  type FieldValueStats,
+  isStudyCount,
+  type PagedStudiesResponse,
+  type SearchAreaGroup,
+  type SearchParams,
+  type Study,
 } from './types.js';
 
 const DEFAULT_MAX_RETRIES = 3;
@@ -886,7 +887,7 @@ function isRetryDeadline(err: unknown): err is McpError {
  * | Envelope | Route | Body |
  * |:--|:--|:--|
  * | `search` | `/studies` | object whose `studies` is an array — a continuation page sent `countTotal=true` carries no `totalCount` |
- * | `count` | `/studies`, read by countStudies | the same, plus a numeric `totalCount` |
+ * | `count` | `/studies`, read by countStudies | the same, plus a nonnegative safe integer `totalCount` |
  * | `study` | `/studies/{nctId}` | object whose `protocolSection` is an object |
  * | `list` | `/studies/metadata` (either form), `/stats/field/values`, `/studies/search-areas` | non-empty array |
  *
@@ -907,7 +908,7 @@ function envelopeHolds(envelope: Envelope, body: unknown): boolean {
     case 'search':
       return isRecord(body) && Array.isArray(body.studies);
     case 'count':
-      return isRecord(body) && Array.isArray(body.studies) && typeof body.totalCount === 'number';
+      return isRecord(body) && Array.isArray(body.studies) && isStudyCount(body.totalCount);
     case 'study':
       return isRecord(body) && isRecord(body.protocolSection);
     case 'list':
@@ -1165,6 +1166,8 @@ export interface SearchStudiesParams extends SearchParams {
 
 /** A search page, plus the `filterIds` its request had no room for. */
 export interface SearchStudiesResult extends PagedStudiesResponse {
+  /** Replaying the upstream cursor with these criteria would exceed the request limit. */
+  continuationTooLong?: true;
   /** Trailing `filterIds` left out of the request, in order. Absent when every ID went out. */
   deferredIds?: string[];
   /**
@@ -1276,11 +1279,11 @@ export class ClinicalTrialsService {
 
   /**
    * Search studies with query, filters, pagination, and field selection. A
-   * `filterIds` list is fitted to one request first: the leading IDs that fit
+   * `filterIds` list is fitted to one request: the leading IDs that fit
    * beside every other parameter go out, and the rest come back unqueried in
    * `deferredIds` (see fitFilterIds). A relevance sort is spelled as upstream
-   * accepts it before the fit (rewriteRelevance); every other correction comes
-   * after it and never lengthens the request. Under `addSiteGeoPoint`,
+   * accepts it before measuring the ID budget (rewriteRelevance). Only the
+   * single-ID exception uses the normalized fields and sort. Under `addSiteGeoPoint`,
    * LocationGeoPoint joins a `fields` list that reaches the sites without it
    * after every correction, when the finished request has room for it
    * (fitSiteGeoPoint). `fixedFields` sends `fields` without the local check.
@@ -1292,12 +1295,7 @@ export class ClinicalTrialsService {
       sortCorrections.push(...relevance.corrections);
       params = { ...params, sort: relevance.sort };
     }
-    let deferredIds: string[] = [];
-    if (params.filterIds?.length) {
-      const fit = this.fitFilterIds(params.filterIds, params);
-      params = { ...params, filterIds: fit.sent };
-      deferredIds = fit.deferred;
-    }
+    const beforeNormalization = params;
     let index: FieldIndex | undefined;
     if (this.validateFieldsLocally && !params.fixedFields && params.fields?.length) {
       const normalized = await this.normalizeFields(params.fields, ctx);
@@ -1312,12 +1310,25 @@ export class ClinicalTrialsService {
     if (sortCorrections.length > 0) {
       ctx.log.notice('Sort field auto-corrected', { corrections: sortCorrections });
     }
+    let deferredIds: string[] = [];
+    if (params.filterIds?.length) {
+      const fit = this.fitFilterIds(params.filterIds, beforeNormalization, params);
+      params = { ...params, filterIds: fit.sent };
+      deferredIds = fit.deferred;
+    }
     const { params: sending, siteGeoPoint } = this.fitSiteGeoPoint(params, index);
     const q = this.buildSearchQuery(sending);
     ctx.log.debug('searchStudies', { paramKeys: Object.keys(q), deferred: deferredIds.length });
     const page = await this.fetchJson<PagedStudiesResponse>('/studies', q, ctx);
+    // Measure a replacement cursor on the normalized, fitted criteria. Only
+    // coordinates added for the sort can fall away on the next page (#217).
+    const continuationTooLong =
+      page.nextPageToken &&
+      this.searchTargetBytes({ ...params, pageToken: page.nextPageToken }) >
+        UPSTREAM_MAX_REQUEST_TARGET_BYTES;
     return {
       ...page,
+      ...(continuationTooLong ? { continuationTooLong: true } : {}),
       ...(deferredIds.length > 0 ? { deferredIds } : {}),
       ...(siteGeoPoint ? { siteGeoPoint } : {}),
     };
@@ -1329,7 +1340,7 @@ export class ClinicalTrialsService {
    * for one study projected to `NCTId` — the total rides the same response.
    * The fixed projection skips local field validation, which would otherwise
    * fetch `/studies/metadata` on a fresh server's first count. A page without
-   * a numeric total is refused and retried like an outage, never read as zero.
+   * a nonnegative safe integer total is retried as an outage, never read as zero.
    */
   async countStudies(params: CountParams, ctx: Context): Promise<number> {
     const q = this.buildSearchQuery({
@@ -2258,27 +2269,28 @@ export class ClinicalTrialsService {
     return q;
   }
 
+  /** Measure the encoded search request, including the API base path and format. */
+  private searchTargetBytes(params: SearchParams): number {
+    return requestTargetBytes(this.buildUrl('/studies', this.buildSearchQuery(params)));
+  }
+
   /**
    * Split an ID list into the leading run one request carries and the rest.
    *
-   * Measured on the request as it is built and encoded, from the params as
-   * given — after the relevance rewrite, the one correction that lengthens a
-   * request (`relevance` → `@relevance`, see rewriteRelevance), and before
-   * field and sort normalization, which only trims, case-folds, maps a metadata
-   * path to its piece, and applies the legacy field renames, each to an equal or
-   * shorter name, so the request sent is never longer than the one measured,
-   * LocationGeoPoint aside (fitSiteGeoPoint adds it after the fit, only when the
-   * finished request has room), and the fit does not shift between pages when
-   * the metadata index is reachable for one page and not the next. The paging
-   * parameters stay out of the measurement, covered by PAGING_RESERVE_BYTES:
+   * Use the original names after the relevance rewrite (`relevance` → `@relevance`,
+   * the only correction that lengthens a request). Normalizing fields and sort
+   * can shorten names, so fitting on those would change the ID slice if the
+   * metadata index were unavailable on the next page. fitSiteGeoPoint adds
+   * coordinates only if they fit after normalization. PAGING_RESERVE_BYTES
+   * covers the paging parameters, which stay out of the measurement because
    * upstream accepts a pageToken replayed against a different ID set without
    * complaint, so a fit that moved with the token would skip or repeat studies
    * silently. The list never leaves the request empty — that would widen an ID
    * lookup to the whole registry.
    *
    * When the other parameters leave no room for even one ID beside the reserve,
-   * the first ID still goes out alone as long as this page's whole request
-   * fits: refusing it would refuse a request upstream answers. The fit is then
+   * the first ID still goes out alone as long as this page's normalized request
+   * fits: a dotted path can shrink enough to enable replay (#221). The fit is then
    * one ID on every page, and a page whose token runs it past the limit fails.
    *
    * @throws request_too_long when the request carrying only the first ID is
@@ -2287,6 +2299,7 @@ export class ClinicalTrialsService {
   private fitFilterIds(
     ids: string[],
     params: SearchParams,
+    normalized: SearchParams,
   ): { deferred: string[]; sent: string[] } {
     const budget = UPSTREAM_MAX_REQUEST_TARGET_BYTES - PAGING_RESERVE_BYTES;
     const criteria = {
@@ -2296,13 +2309,9 @@ export class ClinicalTrialsService {
       pageToken: undefined,
     };
     const first = ids.slice(0, 1);
-    let bytes = requestTargetBytes(
-      this.buildUrl('/studies', this.buildSearchQuery({ ...criteria, filterIds: first })),
-    );
+    let bytes = this.searchTargetBytes({ ...criteria, filterIds: first });
     if (bytes > budget) {
-      const requestBytes = requestTargetBytes(
-        this.buildUrl('/studies', this.buildSearchQuery({ ...params, filterIds: first })),
-      );
+      const requestBytes = this.searchTargetBytes({ ...normalized, filterIds: first });
       if (requestBytes <= UPSTREAM_MAX_REQUEST_TARGET_BYTES) {
         return { sent: first, deferred: ids.slice(1) };
       }
@@ -2355,7 +2364,7 @@ export class ClinicalTrialsService {
     const carriesGeo = paths.some((path) => geoPath === path || geoPath.startsWith(`${path}.`));
     if (!reachesSites || carriesGeo) return { params };
     const withGeo = { ...params, fields: [...params.fields, 'LocationGeoPoint'] };
-    const bytes = requestTargetBytes(this.buildUrl('/studies', this.buildSearchQuery(withGeo)));
+    const bytes = this.searchTargetBytes(withGeo);
     return bytes <= UPSTREAM_MAX_REQUEST_TARGET_BYTES
       ? { params: withGeo, siteGeoPoint: 'added' }
       : { params, siteGeoPoint: 'no_room' };

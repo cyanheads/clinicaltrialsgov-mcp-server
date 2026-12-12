@@ -404,6 +404,9 @@ describe('ClinicalTrialsService', () => {
 
     it.each([
       ['a string', { totalCount: '7495', studies: [] }],
+      ['a negative value', { totalCount: -1, studies: [] }],
+      ['a fraction', { totalCount: 1.5, studies: [] }],
+      ['an unsafe integer', { totalCount: 9007199254740992, studies: [] }],
       ['no studies array', { totalCount: 12 }],
     ])('refuses a count whose totalCount comes with %s (#196)', async (_label, body) => {
       mockFetch.mockResolvedValue(jsonResponse(body));
@@ -413,6 +416,14 @@ describe('ClinicalTrialsService', () => {
       );
 
       expect((err as McpError).data?.reason).toBe('upstream_unavailable');
+    });
+
+    it('retries a negative count and preserves a valid zero on the next attempt', async () => {
+      mockFetch.mockResolvedValueOnce(jsonResponse({ studies: [], totalCount: -1 }));
+      mockFetch.mockResolvedValueOnce(jsonResponse({ studies: [], totalCount: 0 }));
+      const pending = service.countStudies({}, createMockContext());
+      await expect(advanceUntilSettled(pending)).resolves.toBe(0);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
     });
 
     it('makes exactly one upstream request on a fresh field-validating service', async () => {
@@ -604,6 +615,43 @@ describe('ClinicalTrialsService', () => {
     /** A second instance, so a test's second request never waits out the first one's pacer slot. */
     const another = () => new ClinicalTrialsService(testConfig, fastOptions);
 
+    it('keeps the fitted ID slice when following an encoded token (#221)', async () => {
+      const token = `${'t'.repeat(205)}+/=`;
+      const params = { ...fitted(7737, 15), pageSize: 1000, countTotal: false };
+      mockFetch.mockResolvedValueOnce(jsonResponse({ studies: [{}], nextPageToken: token }));
+      mockFetch.mockResolvedValueOnce(jsonResponse({ studies: [{}] }));
+      const first = await service.searchStudies(params, createMockContext());
+      expect(first.nextPageToken).toBe(token);
+      expect(first).not.toHaveProperty('continuationTooLong');
+      const next = await another().searchStudies(
+        { ...params, pageToken: first.nextPageToken },
+        createMockContext(),
+      );
+      expect(targetBytes(sentUrl(1))).toBe(8177);
+      expect(sentUrl(1).search).toContain(`&pageToken=${'t'.repeat(205)}%2B%2F%3D`);
+      expect(sentIds(1)).toEqual(ids(10));
+      expect(first.deferredIds).toEqual(ids(5, 10));
+      expect(next.deferredIds).toEqual(first.deferredIds);
+      expect(next).not.toHaveProperty('continuationTooLong');
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+    });
+
+    it.each([205, 206])(
+      'replaces the incoming cursor with an encoded %i-character prefix (#221)',
+      async (size) => {
+        const nextPageToken = `${'t'.repeat(size)}+/=`;
+        mockFetch.mockResolvedValue(jsonResponse({ studies: [{}], nextPageToken }));
+        const result = await service.searchStudies(
+          { ...fitted(7737, 15), pageSize: 1000, countTotal: false, pageToken: 'old' },
+          createMockContext(),
+        );
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+        expect(result.deferredIds).toEqual(ids(5, 10));
+        expect(result.studies).toEqual([{}]);
+        expect(result.continuationTooLong).toBe(size === 206 ? true : undefined);
+      },
+    );
+
     it('sends the leading IDs that fit to the byte and returns the rest in order', async () => {
       mockFetch.mockResolvedValue(jsonResponse({ studies: [], totalCount: 0 }));
       const result = await service.searchStudies(fitted(7737, 15), createMockContext());
@@ -708,6 +756,68 @@ describe('ClinicalTrialsService', () => {
       ]);
       expect(searches[0]?.searchParams.get('filter.ids')?.split('|')).toEqual(ids(10));
       expect(searches[1]?.searchParams.get('filter.ids')?.split('|')).toEqual(ids(10));
+    });
+
+    it.each([95, 96])(
+      'checks a %i-byte cursor against the normalized one-ID exception (#221)',
+      async (size) => {
+        const nextPageToken = 't'.repeat(size);
+        const params = {
+          ...fitted(8000, 3),
+          fields: ['protocolSection.identificationModule.nctId'],
+        };
+        const normalizing = new ClinicalTrialsService(testConfig, {
+          ...fastOptions,
+          validateFieldsLocally: true,
+        });
+        mockFetch.mockResolvedValueOnce(jsonResponse(structuredClone(RECORD_METADATA)));
+        mockFetch.mockResolvedValueOnce(jsonResponse({ studies: [{}], nextPageToken }));
+        mockFetch.mockResolvedValueOnce(jsonResponse({ studies: [] }));
+        const first = await advanceUntilSettled(
+          normalizing.searchStudies(params, createMockContext()),
+        );
+        expect(first.deferredIds).toEqual(ids(2, 1));
+        expect(sentIds(1)).toEqual(ids(1));
+        expect(sentUrl(1).searchParams.get('fields')).toBe('NCTId');
+        // 8058 + &fields=NCTId (13) + &pageToken= (11) leaves exactly 95 bytes.
+        expect(targetBytes(sentUrl(1))).toBe(8071);
+        expect(first.continuationTooLong).toBe(size === 95 ? undefined : true);
+        const replay = advanceUntilSettled(
+          normalizing.searchStudies(
+            { ...params, pageToken: first.nextPageToken },
+            createMockContext(),
+          ),
+        );
+        if (size === 95) {
+          expect((await replay).deferredIds).toEqual(ids(2, 1));
+          expect(sentIds(2)).toEqual(ids(1));
+          expect(targetBytes(sentUrl(2))).toBe(8177);
+        } else {
+          await expect(replay).rejects.toMatchObject({
+            data: { reason: 'request_too_long', requestBytes: 8178 },
+          });
+          expect(mockFetch).toHaveBeenCalledTimes(2);
+        }
+      },
+    );
+
+    it('uses the raw one-ID size when the field metadata is unavailable (#221)', async () => {
+      const normalizing = new ClinicalTrialsService(testConfig, {
+        ...fastOptions,
+        validateFieldsLocally: true,
+      });
+      mockFetch.mockImplementation(() => Promise.resolve(textResponse('Unavailable', 503)));
+      const params = {
+        ...fitted(8000, 3),
+        fields: ['protocolSection.identificationModule.nctId'],
+        pageToken: 't'.repeat(95),
+      };
+      await expect(
+        advanceUntilSettled(normalizing.searchStudies(params, createMockContext())),
+      ).rejects.toMatchObject({ data: { reason: 'request_too_long', requestBytes: 8214 } });
+      expect(mockFetch.mock.calls.map(([url]) => new URL(url).pathname)).toEqual([
+        '/v2/studies/metadata',
+      ]);
     });
 
     it('sends the first ID alone when the criteria leave no room for the paging reserve but the request fits', async () => {
@@ -1069,6 +1179,28 @@ describe('ClinicalTrialsService', () => {
       includeUnknownEnrollment: true,
       addSiteGeoPoint: true,
     });
+
+    it.each([
+      { pad: 8103, explicit: false, blocked: undefined },
+      { pad: 8104, explicit: false, blocked: true },
+      { pad: 8103, explicit: true, blocked: true },
+    ])(
+      'measures normalized fields without dropping requested coordinates (#221) $pad $explicit',
+      async ({ pad, explicit, blocked }) => {
+        answerInTurn(
+          jsonResponse(SITES_METADATA),
+          jsonResponse({ ...PAGE, nextPageToken: '12345678' }),
+        );
+        const fields = ['protocolSection.contactsLocationsModule.locations.city'];
+        if (explicit) fields.push('LocationGeoPoint');
+        const result = await search({ ...edge(pad), fields });
+        expect(searches()).toHaveLength(1);
+        expect(sentFields()).toEqual([
+          pad === 8103 ? 'LocationCity|LocationGeoPoint' : 'LocationCity',
+        ]);
+        expect(result.continuationTooLong).toBe(blocked);
+      },
+    );
 
     it('adds the leaf when the request carrying it lands exactly on 8,177 bytes', async () => {
       serve();

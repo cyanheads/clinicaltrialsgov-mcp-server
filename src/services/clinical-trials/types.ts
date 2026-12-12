@@ -292,6 +292,11 @@ export interface RawStudyShape {
   resultsSection?: Record<string, Record<string, unknown>>;
 }
 
+/** A registry total must count whole studies, including a reported zero. */
+export function isStudyCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
 /** Paginated studies response from GET /studies. */
 export interface PagedStudiesResponse {
   nextPageToken?: string;

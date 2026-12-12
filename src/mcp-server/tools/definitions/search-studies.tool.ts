@@ -14,6 +14,7 @@ import { normalizeAreaNames } from '@/services/clinical-trials/field-search.js';
 import type { RawStudyShape, StudyLocation } from '@/services/clinical-trials/types.js';
 import { nctIdSchema } from '../utils/_schemas.js';
 import {
+  contactLine,
   formatRemainingStudyFields,
   formatSearchCriteria,
   oneLine,
@@ -97,16 +98,14 @@ type PageCapBasis = Exclude<ProjectionClass, 'other'> | 'server';
 /** The notice on a page served at `cap` studies in place of the `requested` pageSize. */
 function pageCapNotice(requested: number, cap: number, shown: number, basis: PageCapBasis): string {
   const held = `${shown} ${shown === 1 ? 'study' : 'studies'}`;
-  switch (basis) {
-    case 'server':
-      return `Requested pageSize ${requested} is above this server's per-page cap of ${cap}, so this page holds ${held}. Pass nextPageToken to continue.`;
-    case 'protocol':
-      return `Requested pageSize ${requested} is above this server's per-page cap of ${cap} for fields that name ProtocolSection, so this page holds ${held}. Pass nextPageToken to continue.`;
-    case 'results':
-      return `Requested pageSize ${requested} is above this server's per-page cap of ${cap} for fields that name ResultsSection or a module or group under it, so this page holds ${held}. Pass nextPageToken to continue.`;
-    case 'unclassifiable':
-      return `Requested pageSize ${requested} is above this server's per-page cap of ${cap} for fields it could not check for results groups (the field metadata could not be read), so this page holds ${held}. Pass nextPageToken to continue.`;
-  }
+  const qualifier = {
+    server: '',
+    protocol: ' for fields that name ProtocolSection',
+    results: ' for fields that name ResultsSection or a module or group under it',
+    unclassifiable:
+      ' for fields it could not check for results groups (the field metadata could not be read)',
+  } satisfies Record<PageCapBasis, string>;
+  return `Requested pageSize ${requested} is above this server's per-page cap of ${cap}${qualifier[basis]}, so this page holds ${held}.`;
 }
 
 /**
@@ -121,15 +120,9 @@ const SITES_ORDER_NOTICE =
  * Dot-notation prefixes already rendered by the search formatter, named at the
  * leaf the dedicated renderers actually emit.
  *
- * Excluding a whole subtree here drops every leaf under it from the field-dump
- * fallback, so a subtree the renderers cover only partly lost the rest —
- * `enrollmentInfo.type`, `leadSponsor.class`, `locations[].zip` and
- * `locations[].contacts[]` survived in structuredContent but never reached
- * content[], even when the caller named them in `fields`. Leaf-level prefixes
- * route everything the renderers skip back through the shared fallback, which
- * already carries the array-entry attribution and label widening those leaves
- * need. Array indices sit outside the dotted path, so one entry here covers
- * every entry of `locations[]`.
+ * Keep the fallback open to unrendered siblings such as `enrollmentInfo.type`,
+ * `leadSponsor.class` and any new contact fields (#120). The path omits array
+ * indices, so each contact leaf applies to every contact at every site.
  */
 const SEARCH_RENDERED = new Set([
   'protocolSection.identificationModule.nctId',
@@ -143,6 +136,12 @@ const SEARCH_RENDERED = new Set([
   'protocolSection.contactsLocationsModule.locations.city',
   'protocolSection.contactsLocationsModule.locations.state',
   'protocolSection.contactsLocationsModule.locations.country',
+  'protocolSection.contactsLocationsModule.locations.zip',
+  'protocolSection.contactsLocationsModule.locations.contacts.name',
+  'protocolSection.contactsLocationsModule.locations.contacts.role',
+  'protocolSection.contactsLocationsModule.locations.contacts.phone',
+  'protocolSection.contactsLocationsModule.locations.contacts.phoneExt',
+  'protocolSection.contactsLocationsModule.locations.contacts.email',
   'protocolSection.contactsLocationsModule.locations.status',
   'protocolSection.contactsLocationsModule.locations.geoPoint',
   'protocolSection.contactsLocationsModule.locations.distanceMi',
@@ -346,22 +345,23 @@ function renderIndexEntry(entry: StudyIndexEntry): string[] {
 }
 
 /**
- * Render the place, status and distance of every site in a requested-`fields`
- * study. The field-dump fallback dedups object-array leaves by label (so it
- * would collapse these to the lead site), which is why the loop is dedicated;
- * the leaves it emits are the ones SEARCH_RENDERED suppresses. Every other
- * location leaf — `zip`, `contacts[]`, anything upstream adds — flows through
- * the fallback, which attributes it to its own site. Mirrors get-study's
- * Locations loop.
+ * Keep each contact with its site in the projected order. A projection of
+ * a single contact leaf can leave empty objects where that leaf is absent.
  */
 function renderSiteLines(locations: LocationWithDistance[]): string[] {
   const lines = [`  Locations (${locations.length}):`];
   for (const loc of locations) {
-    const place = [loc.facility, loc.city, loc.state, loc.country].filter(Boolean).join(', ');
+    const place = [loc.facility, loc.city, loc.state, loc.country, loc.zip]
+      .filter(Boolean)
+      .join(', ');
     const statusNote = loc.status ? ` [${loc.status}]` : '';
     const distNote = loc.distanceMi != null ? ` (${loc.distanceMi.toFixed(1)} mi)` : '';
     const geoNote = loc.geoPoint ? ` @${loc.geoPoint.lat},${loc.geoPoint.lon}` : '';
     lines.push(oneLine(`    - ${place || '(unnamed site)'}${statusNote}${distNote}${geoNote}`));
+    for (const contact of loc.contacts ?? []) {
+      const line = contactLine(contact);
+      if (line) lines.push(oneLine(`      Contact: ${line}`));
+    }
   }
   return lines;
 }
@@ -661,7 +661,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
         .min(1)
         .default(10)
         .describe(
-          `Results per page. Default 10; a larger value returns at most this server's per-page cap (200 unless the operator changed it; 10 when fields names ResultsSection or a module or group under it, or cannot be checked for one; otherwise 75 when it names ProtocolSection; the operator's cap when that is lower) and says so in truncated/shown/cap, with nextPageToken to page the rest. The cap sits below ClinicalTrials.gov's own page maximum of ${UPSTREAM_MAX_PAGE_SIZE} because full study records run to tens of KB each, and one with posted results can run past 1 MB.`,
+          `Results per page. Default 10; a larger value returns at most this server's per-page cap (200 unless the operator changed it; 10 when fields names ResultsSection or a module or group under it, or cannot be checked for one; otherwise 75 when it names ProtocolSection; the operator's cap when that is lower) and says so in truncated/shown/cap. Use nextPageToken when present. The cap sits below ClinicalTrials.gov's own page maximum of ${UPSTREAM_MAX_PAGE_SIZE} because full study records run to tens of KB each, and one with posted results can run past 1 MB.`,
         ),
       pageToken: z
         .string()
@@ -709,7 +709,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
       .string()
       .optional()
       .describe(
-        'Token for the next page. Absent when this response already carries every matching study; otherwise it mirrors the upstream cursor, which ClinicalTrials.gov emits whenever a page fills to pageSize — so on a continuation page a token can still lead to an empty page.',
+        'Token for the next page. Omitted when the first page covers the reported total or adding the token would exceed the request length limit. ClinicalTrials.gov issues a cursor whenever a page fills, so a token can still lead to an empty page.',
       ),
     requestedFields: z
       .array(z.string())
@@ -743,13 +743,13 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
       .string()
       .optional()
       .describe(
-        'Recovery guidance when no studies matched — echoes the constraint and suggests how to broaden, and names nctIds as part of the unmatched criteria when an ID list was supplied. On a page cut to a per-page cap, states the requested and served page sizes and which cap applied, and points at nextPageToken. On a geoFilter page of studies whose fields reach the sites without LocationGeoPoint, when the request had no room to add it, a sentence says the sites keep registration order without distanceMi. When the geoFilter radius was past 12,451 mi (20,039 km), a closing sentence says it was sent at that cap, on every page. Otherwise absent on other pages with results, and on an exhausted continuation page, where the cohort already matched and there is nothing to broaden.',
+        'Recovery guidance when no studies matched — echoes the constraint and suggests how to broaden, and names nctIds as part of the unmatched criteria when an ID list was supplied. On a capped page, states the requested and served page sizes and which cap applied. If the next page would exceed the request length limit, explains how to shorten the search and restart. On a geoFilter page of studies whose fields reach the sites without LocationGeoPoint, when the request had no room to add it, a sentence says the sites keep registration order without distanceMi. When the geoFilter radius was past 12,451 mi (20,039 km), a closing sentence says it was sent at that cap, on every page. Otherwise absent on other pages with results, and on an exhausted continuation page, where the cohort already matched and there is nothing to broaden.',
       ),
     truncated: z
       .boolean()
       .optional()
       .describe(
-        "True when pageSize was above the per-page cap this page was served under — the server's, 10 for fields that name ResultsSection or a group under it or cannot be checked for one, or 75 for fields that name ProtocolSection — and this page filled to the cap with a nextPageToken. Without a total to check against (countTotal: false, or a continuation page), that next page can be empty. Absent otherwise.",
+        "True when pageSize was above the per-page cap this page was served under — the server's, 10 for fields that name ResultsSection or a group under it or cannot be checked for one, or 75 for fields that name ProtocolSection — and the registry returned a cursor beyond the cap, even if it exceeds the request length limit. Absent when the first page covers the reported total. Without a total to check against (countTotal: false, or a continuation page), that next page can be empty. Absent otherwise.",
       ),
     shown: z
       .number()
@@ -897,6 +897,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     // The service sends the leading IDs that fit one request and names the rest;
     // the same criteria fit the same IDs on every page of a walk.
     const {
+      continuationTooLong,
       deferredIds = [],
       siteGeoPoint,
       ...result
@@ -1061,15 +1062,21 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
       input.pageToken === undefined &&
       result.totalCount !== undefined &&
       result.studies.length >= result.totalCount;
-    const servedToken = nextPageToken !== undefined && !exhausted ? nextPageToken : undefined;
+    const hasCursor = nextPageToken !== undefined && !exhausted;
+    if (hasCursor && continuationTooLong) {
+      closing.unshift(
+        'The next page would exceed the ClinicalTrials.gov request length limit. Shorten the query, filters or fields list and restart the search.',
+      );
+    }
 
     // The cap withheld studies only when the caller asked past it and a next
     // page remains; a page the match set ran out on lost nothing to the cap.
     // A capped page holds at least one study, so this notice and the no-match
     // notice above never both fire.
-    if (input.pageSize > pageCap && servedToken !== undefined) {
+    if (input.pageSize > pageCap && hasCursor) {
       const shown = result.studies.length;
       const pageCapped = pageCapNotice(input.pageSize, pageCap, shown, capBasis);
+      if (!continuationTooLong) closing.unshift('Pass nextPageToken to continue.');
       ctx.enrich.truncated({ shown, cap: pageCap, guidance: [pageCapped, ...closing].join(' ') });
     } else if (closing.length > 0 && !noMatch) {
       // No other notice applies to this page, so the closing sentences stand alone.
@@ -1079,7 +1086,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     return {
       ...page,
       studies,
-      ...(servedToken !== undefined ? { nextPageToken: servedToken } : {}),
+      ...(hasCursor && !continuationTooLong ? { nextPageToken } : {}),
       ...(fields?.length ? { requestedFields: fields } : {}),
       ...(pageExhausted ? { pageExhausted } : {}),
       ...(deferredIds.length > 0 ? { deferredNctIds: deferredIds } : {}),
@@ -1113,11 +1120,8 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
       lines.push('No studies matched the search criteria.');
     }
     if (count > 0) {
-      lines.push(
-        result.totalCount === undefined
-          ? `Found ${count} studies`
-          : `Found ${count} studies (${result.totalCount} total matching)`,
-      );
+      const total = result.totalCount === undefined ? '' : ` (${result.totalCount} total matching)`;
+      lines.push(`Found ${count} ${count === 1 ? 'study' : 'studies'}${total}`);
     }
     if (result.requestedFields?.length) {
       lines.push(`Requested fields: ${result.requestedFields.join(', ')}`);

@@ -1507,7 +1507,7 @@ describe('searchStudies', () => {
       );
 
       expect(result.pageExhausted).toBeUndefined();
-      expect(renderText(result)).toContain('Found 1 studies');
+      expect(renderText(result).split('\n')[0]).toBe('Found 1 study');
     });
 
     it('renders the exhaustion line from the output field alone (content[] parity)', () => {
@@ -2208,6 +2208,54 @@ describe('searchStudies', () => {
       expect(seen).toContain(notice);
     });
 
+    it.each([1, 2])(
+      'withholds an oversized continuation and preserves other notices at cap %i (#221)',
+      async (cap) => {
+        mockService.maxPageSize = cap;
+        const { sc, seen } = await run(
+          {
+            geoFilter: 'distance(47.6062,-122.3321,12452mi)',
+            fields: SITE_FIELDS,
+            pageSize: cap === 1 ? 10 : 1,
+            pageToken: 'prior',
+            countTotal: false,
+          },
+          {
+            studies: [study(false)],
+            nextPageToken: 'oversized',
+            continuationTooLong: true,
+            siteGeoPoint: 'no_room',
+          },
+        );
+        expect(sc.studies).toEqual([study(false)]);
+        expect(sc).not.toHaveProperty('continuationTooLong');
+        expect(sc).not.toHaveProperty('nextPageToken');
+        expect(seen).not.toMatch(/oversized|nextPageToken|More results available/);
+        if (cap === 1) {
+          expect(sc).toMatchObject({ truncated: true, shown: 1, cap });
+          expect(sc.notice).toContain('per-page cap of 1');
+        } else expect(sc).not.toHaveProperty('truncated');
+        expect(sc.notice).toMatch(/shorten.*restart/i);
+        expect(sc.notice).toContain(`${SITES_ORDER} ${MI_SENTENCE}`);
+        expect(seen).toContain(sc.notice);
+      },
+    );
+
+    it('gives no length warning for a provably exhausted first page (#221)', async () => {
+      const { sc, seen } = await run(
+        { fields: SITE_FIELDS, pageSize: 1 },
+        {
+          studies: [study(false)],
+          totalCount: 1,
+          nextPageToken: 'oversized',
+          continuationTooLong: true,
+        },
+      );
+      expect(sc).not.toHaveProperty('notice');
+      expect(sc).not.toHaveProperty('nextPageToken');
+      expect(seen).not.toMatch(/oversized|restart|More results available/);
+    });
+
     it('adds nothing to a page with no studies', async () => {
       const { sc } = await run(
         { geoFilter: GEO, fields: SITE_FIELDS },
@@ -2449,7 +2497,9 @@ describe('searchStudies', () => {
         studies: [{ nctId: 'NCT12345678', briefTitle: 'Test Study', overallStatus: 'RECRUITING' }],
         totalCount: 50,
       });
-      expect((blocks[0] as { text: string }).text).toContain('Found 1 studies (50 total matching)');
+      expect((blocks[0] as { text: string }).text.split('\n')[0]).toBe(
+        'Found 1 study (50 total matching)',
+      );
       expect((blocks[0] as { text: string }).text).toContain('NCT12345678');
       expect((blocks[0] as { text: string }).text).toContain('Test Study');
       expect((blocks[0] as { text: string }).text).toContain('RECRUITING');
@@ -2459,8 +2509,13 @@ describe('searchStudies', () => {
       const blocks = searchStudies.format!({
         studies: [{}],
       });
-      expect((blocks[0] as { text: string }).text).toContain('Found 1 studies');
+      expect((blocks[0] as { text: string }).text.split('\n')[0]).toBe('Found 1 study');
       expect((blocks[0] as { text: string }).text).not.toContain('total matching');
+    });
+
+    it('retains the plural for a page with multiple studies', () => {
+      const blocks = searchStudies.format!({ studies: [{}, {}] });
+      expect((blocks[0] as { text: string }).text.split('\n')[0]).toBe('Found 2 studies');
     });
 
     it('renders study metadata (phases, enrollment, sponsor, conditions)', () => {
@@ -2502,7 +2557,9 @@ describe('searchStudies', () => {
 
     it('handles study with missing fields gracefully', () => {
       const blocks = searchStudies.format!({ studies: [{}], totalCount: 1 });
-      expect((blocks[0] as { text: string }).text).toContain('Found 1 studies');
+      expect((blocks[0] as { text: string }).text.split('\n')[0]).toBe(
+        'Found 1 study (1 total matching)',
+      );
       expect((blocks[0] as { text: string }).text).toContain('Unknown');
     });
 
@@ -3011,11 +3068,10 @@ describe('searchStudies', () => {
 
         expect(text).toContain('Enrollment > Type: ESTIMATED');
         expect(text).toContain('Lead Sponsor > Class: INDUSTRY');
-        expect(text).toContain('Locations > Zip: 94608');
-        expect(text).toContain('Contacts > Name: Marisol Okonkwo');
-        expect(text).toContain('Contacts > Phone: 555-0142');
-        expect(text).toContain('Contacts > Email: okonkwo@larkspur.example');
-        expect(text).toContain('Contacts > Role: STUDY_COORDINATOR');
+        expect(text).toContain(
+          'United States, 94608\n      Contact: Marisol Okonkwo | STUDY_COORDINATOR | 555-0142 | okonkwo@larkspur.example',
+        );
+        expect(text).not.toMatch(/ > (Zip|Contacts)/);
         // The leaves the dedicated renderers already cover stay where they are.
         expect(text).toContain('N=4821');
         expect(text).toContain('Zephyr Biosciences');
@@ -3076,13 +3132,75 @@ describe('searchStudies', () => {
 
         // Each site's ZIP and each contact stay attributed to the site they
         // belong to — a flat label would splice two sites' staff together.
-        expect(text).toContain('Locations[0] > Zip: 94608');
-        expect(text).toContain('Locations[1] > Zip: 28801');
-        expect(text).toContain('Locations[0] > Contacts[0] > Name: Marisol Okonkwo');
-        expect(text).toContain('Locations[0] > Contacts[1] > Name: Tobias Ferreira');
-        expect(text).toContain('Locations[1] > Contacts[0] > Name: Priya Raghunathan');
-        expect(text).toContain('Locations[1] > Contacts[1] > Name: Desmond Achebe');
+        expect(text.split('  Locations (2):\n')[1]?.split('\n')).toEqual([
+          '    - Larkspur Research Center, Emeryville, 94608',
+          '      Contact: Marisol Okonkwo | 555-0142',
+          '      Contact: Tobias Ferreira | 555-0143',
+          '    - Windward Clinical, Asheville, 28801',
+          '      Contact: Priya Raghunathan | 555-0144',
+          '      Contact: Desmond Achebe | 555-0145',
+        ]);
         expect(missingLeaves(result, text)).toEqual([]);
+      });
+
+      it.each([
+        ['LocationZip', { zip: '00842' }, '00842'],
+        [
+          'LocationContactPhoneExt',
+          { contacts: [{}, { phoneExt: '042' }] },
+          '(unnamed site)\n      Contact: ext. 042',
+        ],
+        [
+          'LocationContactEMail',
+          { contacts: [{ email: 'a@example.invalid' }] },
+          '(unnamed site)\n      Contact: a@example.invalid',
+        ],
+        [
+          'LocationContact',
+          { contacts: [{ phone: '555', phoneExt: '19' }] },
+          '(unnamed site)\n      Contact: 555 ext. 19',
+        ],
+      ] as const)(
+        'renders sparse %s alone without empty contact lines (#226)',
+        async (field, site, expected) => {
+          const record = { protocolSection: { contactsLocationsModule: { locations: [site] } } };
+          const result = await runWithFields([field], record);
+          expect(result.studies).toEqual([record]);
+          expect(renderText(result).split('  Locations (1):\n')[1]).toBe(`    - ${expected}`);
+        },
+      );
+
+      it('keeps contacts with their sorted sites and preserves unknown leaves (#226)', async () => {
+        const far = { zip: '01801', contacts: [{ name: 'Remote' }] };
+        const near = {
+          zip: '98101',
+          status: 'RECRUITING',
+          geoPoint: { lat: 47.6062, lon: -122.3321 },
+          contacts: [{ name: 'Local\nteam', extra: 'retained' }, { role: 'CONTACT' }],
+        };
+        mockService.searchStudies.mockResolvedValue({
+          studies: [{ protocolSection: { contactsLocationsModule: { locations: [far, near] } } }],
+        });
+        const result = await runToolContract(searchStudies, {
+          fields: ['Location'],
+          geoFilter: seattleGeo,
+        });
+        expect(result.structuredContent).toMatchObject({
+          requestedFields: ['Location'],
+          studies: [
+            {
+              protocolSection: {
+                contactsLocationsModule: { locations: [{ ...near, distanceMi: 0 }, far] },
+              },
+            },
+          ],
+        });
+        const text = (result.content as { text: string }[])[0]!.text;
+        expect(text).toContain(
+          '    - 98101 [RECRUITING] (0.0 mi) @47.6062,-122.3321\n      Contact: Local team\n      Contact: CONTACT\n    - 01801\n      Contact: Remote',
+        );
+        expect(text).toContain('Extra: retained');
+        expect(text.match(/Contact:/g)).toHaveLength(3);
       });
 
       it('leaves the default no-fields index rendering untouched', async () => {
@@ -3101,7 +3219,7 @@ describe('searchStudies', () => {
 
         expect(text).toBe(
           [
-            'Found 1 studies (1 total matching)',
+            'Found 1 study (1 total matching)',
             '- **NCT07770001**: Renal cohort study',
             '  N=4821 | Zephyr Biosciences',
             '  Site: Larkspur Research Center, Emeryville, California, United States',
@@ -3275,7 +3393,7 @@ describe('searchStudies', () => {
       );
       expect(text.split('\n\n')[0]).toBe(
         [
-          'Found 1 studies (1 total matching)',
+          'Found 1 study (1 total matching)',
           'Requested fields: NCTId, BriefTitle, OverallStatus, StartDate, PrimaryCompletionDate, HasResults',
           '- **NCT02000041**: Study NCT02000041 [COMPLETED]',
           '  Start Date > Date: 2016-02',
@@ -3521,7 +3639,7 @@ describe('searchStudies', () => {
       expect(structured.studies[0]).toEqual(trimmed);
       expect(text.split('\n\n')[0]).toBe(
         [
-          'Found 1 studies (1 total matching)',
+          'Found 1 study (1 total matching)',
           'Requested fields: NCTId, LocationFacility, LocationCity, LocationStatus',
           '- **NCT06590467**',
           '  Locations (2):',

@@ -589,8 +589,9 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
       lines.push('');
       lines.push('## Arms');
       for (const arm of armsInterv.armGroups) {
-        const desc2 = arm.description ? `: ${arm.description}` : '';
-        lines.push(oneLine(`- **${arm.label}** (${arm.type ?? 'unknown'})${desc2}`));
+        const type = arm.type ? ` (${arm.type})` : '';
+        const description = arm.description ? `: ${arm.description}` : '';
+        lines.push(oneLine(`- **${arm.label}**${type}${description}`));
         if (arm.interventionNames?.length)
           lines.push(oneLine(`  Interventions: ${arm.interventionNames.join(', ')}`));
       }

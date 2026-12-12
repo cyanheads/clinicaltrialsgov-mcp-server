@@ -1400,6 +1400,43 @@ describe('getStudy', () => {
       expect(text).toContain('## Arms');
       expect(text).toContain('**Treatment** (EXPERIMENTAL)');
       expect(text).toContain('Active drug');
+      expect(text.split('\n')).toContain('- **Control** (PLACEBO_COMPARATOR)');
+    });
+
+    it('omits the type on untyped cohorts and preserves the arm details (#225)', async () => {
+      const nctId = 'NCT06306261';
+      mockService.getStudy.mockResolvedValue({
+        protocolSection: {
+          identificationModule: { nctId, briefTitle: 'Cohorts' },
+          designModule: { studyType: 'OBSERVATIONAL' },
+          armsInterventionsModule: {
+            armGroups: [
+              {
+                label: 'Remission',
+                description: 'Monthly\nsurvey',
+                interventionNames: ['Other: Survey'],
+              },
+              { label: 'Relapse' },
+            ],
+          },
+        },
+      });
+      const result = await runToolContract(getStudy, { nctId });
+      expect(result.isError).toBeFalsy();
+      expect(result.structuredContent).toHaveProperty(
+        'study.protocolSection.armsInterventionsModule.armGroups',
+        [
+          {
+            label: 'Remission',
+            description: 'Monthly\nsurvey',
+            interventionNames: ['Other: Survey'],
+          },
+          { label: 'Relapse' },
+        ],
+      );
+      const text = (result.content as { text: string }[]).map((b) => b.text).join('\n');
+      expect(text).toContain('- **Remission**: Monthly survey\n  Interventions: Other: Survey');
+      expect(text.split('\n')).toContain('- **Relapse**');
     });
 
     it('renders primary and secondary outcomes', () => {

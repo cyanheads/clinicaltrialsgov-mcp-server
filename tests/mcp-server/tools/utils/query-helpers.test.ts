@@ -408,19 +408,56 @@ describe('quoteQueryTerm (#118)', () => {
     expect(quoteQueryTerm('New\tYork')).toBe('"New\tYork"');
   });
 
-  // Conditions go upstream through this helper, and only whitespace triggers
-  // quoting: a single-token condition carrying punctuation or query syntax is
-  // sent as written, so `COVID-19(SARS-CoV-2)` and `AREA[Condition]melanoma`
-  // keep the match sets they have always had.
+  // Quoting valid single-token syntax changes the studies it matches.
   it.each([
     'COVID-19',
+    'B-cell',
+    'alpha/beta',
+    'Diabetes\\Mel',
+    'Diabetes\\(',
+    'Diabetes\\]',
+    '(AREA[Condition]melanoma)',
+    'AREA[FooBar]x',
+    '(A)OR(B)',
     "Côte-d'Ivoire",
     'COVID-19(SARS-CoV-2)',
     'AREA[Condition]melanoma',
-    'a)OR(b',
     'HER2(+)',
   ])('leaves a single-token term with punctuation bare: %j', (term) => {
     expect(quoteQueryTerm(term)).toBe(term);
+  });
+
+  it.each([
+    ['Type 2 Diabetes\\', '"Type 2 Diabetes\\\\"'],
+    ['Type 2\\Diabetes', '"Type 2\\\\Diabetes"'],
+    ['Diabetes\\', '"Diabetes\\\\"'],
+    ['Diabetes\\\\', '"Diabetes\\\\\\\\"'],
+    ['Diabetes\\"', '"Diabetes\\\\"'],
+    ['Diabetes(', '"Diabetes("'],
+    ['Diabetes)', '"Diabetes)"'],
+    ['Diabetes[', '"Diabetes["'],
+    ['Diabetes]', '"Diabetes]"'],
+    ['a)OR(b', '"a)OR(b"'],
+    ['x([)]', '"x([)]"'],
+    ['x((y)', '"x((y)"'],
+    ['x(\\)', '"x(\\\\)"'],
+    ['x\\\\(', '"x\\\\\\\\("'],
+  ])('keeps %j inside one phrase (#227)', (term, expected) => {
+    expect(quoteQueryTerm(term)).toBe(expected);
+  });
+
+  describe('condition quoting stays linear (#227)', { timeout: 0 }, () => {
+    it.each([
+      ...LINE_BREAK_SHAPES,
+      ['unclosed parentheses', (n: number) => '('.repeat(n)],
+      ['nested delimiters', (n: number) => '(['.repeat(n / 4) + '])'.repeat(n / 4)],
+      ['overlapping field prefixes', (n: number) => 'AREA['.repeat(n / 5)],
+      ['unclosed bracket before digits', (n: number) => `[${'3'.repeat(n)}`],
+      ['escaped punctuation', (n: number) => '\\('.repeat(n / 2)],
+      ['trailing backslashes', (n: number) => '\\'.repeat(n)],
+    ] as const)('%s', (_name, shape) => {
+      expectLinearGrowth(quoteQueryTerm, shape);
+    });
   });
 });
 

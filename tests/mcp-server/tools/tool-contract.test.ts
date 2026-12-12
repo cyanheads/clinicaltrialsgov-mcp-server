@@ -765,11 +765,11 @@ describe('service-thrown reasons carry the declaring tool hint on the wire', () 
       reason: 'query_parse_error' as const,
       arrange: () =>
         mockService.countStudies.mockRejectedValue(
-          validationError("Query syntax error: missing ')' at '<EOF>'", {
+          validationError("Query syntax error: mismatched input '['", {
             reason: 'query_parse_error',
           }),
         ),
-      run: () => runToolContract(findEligible, { ...eligibleInput, conditions: ['(diabetes'] }),
+      run: () => runToolContract(findEligible, { ...eligibleInput, conditions: ['Diabetes[]'] }),
     },
   ];
 
@@ -925,7 +925,7 @@ describe('query_parse_error contracts name an unreadable DISTANCE[] operand', ()
     {
       name: 'find_eligible',
       definition: findEligible,
-      when: `A conditions entry uses syntax the upstream Essie parser rejects — typically an unmatched \`(\` or \`)\`, or a \`[\` or \`]\` outside an AREA[…] expression — ${operand} It is also the reason when ClinicalTrials.gov names no cause and only repeats the conditions as sent, with no SEARCH[Location](…) among them.`,
+      when: `A conditions entry uses syntax the upstream Essie parser rejects — such as \`Diabetes[]\` — ${operand} It is also the reason when ClinicalTrials.gov names no cause and only repeats the conditions as sent, with no SEARCH[Location](…) among them.`,
     },
   ])('$name', ({ definition, when }) => {
     const declared = (

@@ -236,8 +236,10 @@ export function buildAdvancedFilter(
 }
 
 /**
- * Render one structured term as an upstream query operand: quoted when it
- * carries whitespace so it matches as a literal phrase, bare otherwise.
+ * Keep valid single-token grammar bare. Quoting a field expression or even
+ * a hyphenated condition changes its match set. Unmatched delimiters and a
+ * trailing backslash cannot stand alone as an operand, so quote those terms
+ * like multi-word phrases before joining them with OR (#227).
  *
  * An embedded `"` is stripped rather than escaped. Upstream Essie has no
  * working escape for a literal quote inside a quoted phrase and does not fail
@@ -248,7 +250,18 @@ export function buildAdvancedFilter(
  */
 export function quoteQueryTerm(term: string): string {
   const sanitized = term.replaceAll('"', '');
-  return /\s/.test(sanitized) ? `"${sanitized}"` : sanitized;
+  if (/\s/.test(sanitized) || sanitized.endsWith('\\')) return quotedPhrase(sanitized);
+
+  // A backslash shields the next character, including another backslash.
+  const closers: string[] = [];
+  for (let i = 0; i < sanitized.length; i++) {
+    const ch = sanitized[i];
+    if (ch === '\\') i++;
+    else if (ch === '(') closers.push(')');
+    else if (ch === '[') closers.push(']');
+    else if ((ch === ')' || ch === ']') && closers.pop() !== ch) return quotedPhrase(sanitized);
+  }
+  return closers.length ? quotedPhrase(sanitized) : sanitized;
 }
 
 /**
@@ -263,7 +276,7 @@ export function quoteQueryTerm(term: string): string {
  */
 export function quoteLocationPart(part: string): string {
   const sanitized = part.replaceAll('"', '');
-  return /[^\p{L}\p{N}]/u.test(sanitized) ? quoteLocationLiteral(sanitized) : sanitized;
+  return /[^\p{L}\p{N}]/u.test(sanitized) ? quotedPhrase(sanitized) : sanitized;
 }
 
 /**
@@ -276,7 +289,12 @@ export function quoteLocationPart(part: string): string {
  * inside a phrase as a literal backslash.
  */
 export function quoteLocationLiteral(value: string): string {
-  return `"${value.replaceAll('"', '').replaceAll('\\', '\\\\')}"`;
+  return quotedPhrase(value.replaceAll('"', ''));
+}
+
+/** Double backslashes after stripping quotes so none escapes the closing quote. */
+function quotedPhrase(sanitized: string): string {
+  return `"${sanitized.replaceAll('\\', '\\\\')}"`;
 }
 
 /**

@@ -1,7 +1,7 @@
 /**
- * @fileoverview Match patient demographics to candidate recruiting clinical trials.
- * Candidates are matched on demographics, location, recruitment status, and a
- * fuzzy condition search; inclusion/exclusion criteria are never checked.
+ * @fileoverview Match patient demographics to candidate clinical trials.
+ * The search applies age, location and a fuzzy condition match, plus any sex,
+ * recruitment or healthy-volunteer filters. It never checks free-text criteria.
  * @module mcp-server/tools/definitions/find-eligible.tool
  */
 
@@ -10,7 +10,11 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { createCounter, escapeMarkdownInline } from '@cyanheads/mcp-ts-core/utils';
 import { unitAgeBoundsEnabled } from '@/config/server-config.js';
 import { getClinicalTrialsService } from '@/services/clinical-trials/clinical-trials-service.js';
-import type { RawStudyShape, StudyLocation } from '@/services/clinical-trials/types.js';
+import {
+  isStudyCount,
+  type RawStudyShape,
+  type StudyLocation,
+} from '@/services/clinical-trials/types.js';
 import {
   contactLine,
   formatEchoValue,
@@ -41,14 +45,6 @@ import {
   quoteQueryTerm,
 } from '../utils/query-helpers.js';
 import { RECOVERY_HINTS } from '../utils/recovery-hints.js';
-
-/**
- * The results-path caveat, set once per response (#147). The tool never reads
- * inclusion/exclusion criteria, so a returned study is a candidate to review,
- * not an eligibility determination.
- */
-const CANDIDATE_NOTICE =
-  'Candidates are matched on age, sex, location, recruitment status, and a fuzzy condition search only. Inclusion/exclusion criteria were not checked, and a candidate can exclude the requested condition. Review each with clinicaltrials_get_study_record (nctId) before treating it as a match.';
 
 /**
  * Appended to the shared blank_value message: this tool's query builder strips
@@ -638,7 +634,7 @@ const ELIGIBLE_FIELDS = [
 
 export const findEligible = tool('clinicaltrials_find_eligible', {
   description:
-    "Find candidate clinical trials for a patient profile. Provide age, sex, conditions, and location to get studies with their demographic limits, contact information, and recruiting locations. Candidates are matched on age, sex, location, recruitment status, and ClinicalTrials.gov's fuzzy condition search only — inclusion/exclusion criteria are not checked, and a candidate can exclude the requested condition, so review each one's criteria with clinicaltrials_get_study_record before treating it as a match. Results are re-ranked so studies whose own condition matches a requested condition surface above tangential matches from ClinicalTrials.gov's fuzzy condition search. Each candidate returns only the sites matching the requested location (capped by locationLimit), not the study's full registered site list — a large trial can register hundreds of sites worldwide. Give location.near (the patient's lat, lon, and a radiusMi) in place of city and state to match by travel distance: candidates then return their sites within the radius, nearest first, each with distanceMi from the patient. When none of a candidate's matched sites is recruiting, one recruiting site is added so an enrollable site is never hidden behind a closer closed one: the one nearest the matched sites (under location.near, the patient) by their published coordinates, in the requested country whenever a site there recruits, carrying distanceMi, or the first in match order when coordinates are missing. Under location.near that one site is also added when none of a candidate's listed sites is in location.country and one of its sites there recruits, so a recruiting site in the patient's country is never hidden behind sites across a border. Fetch a study's complete record with clinicaltrials_get_study_record.",
+    "Find candidate clinical trials for a patient profile. Provide age, sex, conditions, and location to get studies with their demographic limits, contact information, and recruiting locations. The search matches age, location and ClinicalTrials.gov's fuzzy condition query. It filters by sex unless sex is ALL, by recruitment status when recruitingOnly is true, and by acceptance of healthy volunteers when healthyVolunteer is true. Free-text inclusion/exclusion criteria are not checked, and a candidate can exclude the requested condition, so review each one's criteria with clinicaltrials_get_study_record before treating it as a match. Results are re-ranked so studies whose own condition matches a requested condition surface above tangential matches from ClinicalTrials.gov's fuzzy condition search. Each candidate returns only the sites matching the requested location (capped by locationLimit), not the study's full registered site list — a large trial can register hundreds of sites worldwide. Give location.near (the patient's lat, lon, and a radiusMi) in place of city and state to match by travel distance: candidates then return their sites within the radius, nearest first, each with distanceMi from the patient. When none of a candidate's matched sites is recruiting, one recruiting site is added so an enrollable site is never hidden behind a closer closed one: the one nearest the matched sites (under location.near, the patient) by their published coordinates, in the requested country whenever a site there recruits, carrying distanceMi, or the first in match order when coordinates are missing. Under location.near that one site is also added when none of a candidate's listed sites is in location.country and one of its sites there recruits, so a recruiting site in the patient's country is never hidden behind sites across a border. Fetch a study's complete record with clinicaltrials_get_study_record.",
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -676,7 +672,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
     {
       reason: 'query_parse_error',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A conditions entry uses syntax the upstream Essie parser rejects — typically an unmatched `(` or `)`, or a `[` or `]` outside an AREA[…] expression — or carries a DISTANCE[] operand it cannot read: a latitude or longitude that is not a number or is out of range, a radius under 1, past 500 mi or 805 km, or with no mi or km unit, or no radius at all. It is also the reason when ClinicalTrials.gov names no cause and only repeats the conditions as sent, with no SEARCH[Location](…) among them.',
+      when: 'A conditions entry uses syntax the upstream Essie parser rejects — such as `Diabetes[]` — or carries a DISTANCE[] operand it cannot read: a latitude or longitude that is not a number or is out of range, a radius under 1, past 500 mi or 805 km, or with no mi or km unit, or no radius at all. It is also the reason when ClinicalTrials.gov names no cause and only repeats the conditions as sent, with no SEARCH[Location](…) among them.',
       recovery: RECOVERY_HINTS.query_parse_error,
       thrownBy: 'service',
     },
@@ -698,7 +694,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
     {
       reason: 'retry_deadline_exceeded',
       code: JsonRpcErrorCode.Timeout,
-      when: 'ClinicalTrials.gov did not answer within the call’s time budget, which covers every request, retry, and wait the call makes — the search and both funnel counts share it.',
+      when: 'ClinicalTrials.gov did not answer within the call’s time budget, which covers every request, retry, and wait the call makes — the search and all funnel counts share it.',
       recovery: RECOVERY_HINTS.retry_deadline_exceeded,
       retryable: true,
       thrownBy: 'service',
@@ -714,7 +710,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
     {
       reason: 'upstream_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'Every attempt failed on ClinicalTrials.gov’s side — HTTP 500, 502, or 503, a dropped connection or one the network gave up opening, or a 200 body that is not the JSON the route serves (an HTML page, unparseable text, the wrong shape) — or it answered with another 5xx, such as 505, or the connection was refused or its host name did not resolve, none of which is retried.',
+      when: 'The eligibility search returned no valid totalCount, or every attempt failed on ClinicalTrials.gov’s side — HTTP 500, 502, or 503, a dropped connection or one the network gave up opening, or a 200 body that is not the JSON the route serves (an HTML page, unparseable text, the wrong shape) — or it answered with another 5xx, such as 505, or the connection was refused or its host name did not resolve, none of which is retried.',
       recovery: RECOVERY_HINTS.upstream_unavailable,
       retryable: true,
       thrownBy: 'service',
@@ -763,7 +759,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
       conditions: z
         .array(z.string())
         .describe(
-          'Medical conditions or diagnoses, e.g. ["Type 2 Diabetes", "Hypertension"]. Each entry is matched as a condition: an entry containing whitespace is quoted and matches as a phrase, and any other entry is sent as written, punctuation included (double quotes are stripped from every entry); multiple entries are combined with OR, so studies for any listed condition qualify. Returned studies are re-ranked so those whose own condition list names a requested condition rank above tangential matches the upstream fuzzy search pulls in via the MeSH umbrella.',
+          'Medical conditions or diagnoses, e.g. ["Type 2 Diabetes", "Hypertension"]. Entries are combined with OR. Double quotes are stripped. An entry containing whitespace, ending in a backslash or carrying unmatched unescaped parentheses or square brackets is quoted as a phrase with backslashes doubled. Other entries retain their punctuation and query syntax. Returned studies are re-ranked so those whose own condition list names a requested condition rank above tangential matches the upstream fuzzy search pulls in via the MeSH umbrella.',
         ),
       location: z
         .object({
@@ -865,7 +861,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
     studies: z
       .array(z.record(z.string(), z.unknown()))
       .describe(
-        "Candidate studies with their demographic limits (age, sex, healthy volunteers), contacts, and location fields — matched on age, sex, location, recruitment status, and the fuzzy condition search; inclusion/exclusion criteria are not checked and are not in these records, so review each candidate with clinicaltrials_get_study_record. Each candidate's protocolSection.contactsLocationsModule.locations is BOUNDED to the sites matching the requested location (capped at locationLimit) plus, when none of the sites kept is recruiting (under location.near, also when none of them is in location.country while a site there recruits), one added recruiting site — not the study's full registered site list. Each returned site keeps every contact it registers in contacts[] (name, role, phone, phoneExt, email — the keys the registry has); a site with no contacts has no contacts key. The added site is the one nearest any matched site by published coordinates, taken from the requested country whenever a site there recruits, and carries distanceMi (miles to that nearest matched site); when the matched or recruiting sites publish no coordinates it is the first in match order and carries no distanceMi. Under location.near, the returned sites are those within radiusMi of the point in any country (location.country is matched on some site of the study, not necessarily these), nearest first, each carrying distanceMi, miles from the point; when none measures inside the radius the nearest measured site stands alone, past it, and when no site publishes coordinates the sites are kept, capped, with no distanceMi. The added recruiting site is then the one nearest the point, taken from the requested country whenever a site there recruits, its distanceMi from the point, so it can lie past the radius, or within it when the cap cut it, and locationSummary.matchedLocations counts the sites within the radius, in any country, so it can be 0. A candidate whose sites were bounded also carries a top-level locationSummary object — { totalLocations, matchedLocations, locationsTruncated, nearestRecruitingSiteAdded?, retrieveFullStudyWith } — absent when nothing was dropped; nearestRecruitingSiteAdded is present only when that extra site was added (the key keeps its name in the match-order fallback). Fetch a study's complete record and site list with clinicaltrials_get_study_record.",
+        "Candidate studies with their demographic limits (age, sex, healthy volunteers), contacts, and location fields — matched on age, location, the fuzzy condition search and any active sex, recruitment or healthy-volunteer filters. Free-text inclusion/exclusion criteria are not checked and are not in these records, so review each candidate with clinicaltrials_get_study_record. Each candidate's protocolSection.contactsLocationsModule.locations is BOUNDED to the sites matching the requested location (capped at locationLimit) plus, when none of the sites kept is recruiting (under location.near, also when none of them is in location.country while a site there recruits), one added recruiting site — not the study's full registered site list. Each returned site keeps every contact it registers in contacts[] (name, role, phone, phoneExt, email — the keys the registry has); a site with no contacts has no contacts key. The added site is the one nearest any matched site by published coordinates, taken from the requested country whenever a site there recruits, and carries distanceMi (miles to that nearest matched site); when the matched or recruiting sites publish no coordinates it is the first in match order and carries no distanceMi. Under location.near, the returned sites are those within radiusMi of the point in any country (location.country is matched on some site of the study, not necessarily these), nearest first, each carrying distanceMi, miles from the point; when none measures inside the radius the nearest measured site stands alone, past it, and when no site publishes coordinates the sites are kept, capped, with no distanceMi. The added recruiting site is then the one nearest the point, taken from the requested country whenever a site there recruits, its distanceMi from the point, so it can lie past the radius, or within it when the cap cut it, and locationSummary.matchedLocations counts the sites within the radius, in any country, so it can be 0. A candidate whose sites were bounded also carries a top-level locationSummary object — { totalLocations, matchedLocations, locationsTruncated, nearestRecruitingSiteAdded?, retrieveFullStudyWith } — absent when nothing was dropped; nearestRecruitingSiteAdded is present only when that extra site was added (the key keeps its name in the match-order fallback). Fetch a study's complete record and site list with clinicaltrials_get_study_record.",
       ),
     totalCount: z.number().optional().describe('Total matching studies from the API.'),
     near: z
@@ -902,7 +898,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
           .string()
           .optional()
           .describe(
-            'The exact queryCond string sent upstream (multi-word terms quoted, OR-joined). Pass as conditionQuery to clinicaltrials_search_studies to reproduce the full match set beyond the maxResults cap.',
+            'The exact queryCond string sent upstream (OR-joined, with phrase quoting as described for conditions). Pass as conditionQuery to clinicaltrials_search_studies to reproduce the full match set beyond the maxResults cap.',
           ),
         statusFilter: z
           .array(z.string())
@@ -936,20 +932,30 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
           .describe(
             'Studies matching condition + location, the location.near radius included — diagnoses geographic narrowing.',
           ),
+        statusMatched: z
+          .number()
+          .optional()
+          .describe(
+            'Studies matching condition, location including any radius, and recruitment status. Absent when recruitingOnly is false.',
+          ),
+        healthyVolunteer: z
+          .literal(true)
+          .optional()
+          .describe('Present when the final stage also requires acceptance of healthy volunteers.'),
         demographicsMatched: z
           .number()
           .describe(
-            'Studies matching the full filter set (condition + location, radius included, + age/sex + status). Equal to totalCount.',
+            'Studies matching all filters, including age, sex and any healthy-volunteer requirement. Equal to totalCount.',
           ),
       })
       .describe(
-        'Match counts at each filter stage. Shows where the funnel collapsed — e.g., conditionMatched=298 but demographicsMatched=2 means age/sex/status are the constraint.',
+        'Cumulative study counts after condition, location, recruitment status (when filtered) and demographic criteria.',
       ),
     notice: z
       .string()
       .optional()
       .describe(
-        "When no studies matched, recovery guidance that identifies which filter stage collapsed and suggests how to broaden. When studies are returned, one caveat for the whole response: candidates were matched on demographics, location, recruitment status, and a fuzzy condition search, not on inclusion/exclusion criteria. When maxResults was above the tool's per-call cap and more studies match, a sentence follows stating the requested, served, and total counts and pointing at the searchCriteria replay. When location.near.radiusMi was past 12,451 mi, a closing sentence names it as requested and says it was sent as 12451.",
+        "When no studies matched, recovery guidance that identifies which filter stage collapsed and suggests how to broaden. When studies are returned, one caveat for the whole response names the filters applied and explains that inclusion/exclusion criteria were not checked. When maxResults was above the tool's per-call cap and more studies match, a sentence follows stating the requested, served, and total counts and pointing at the searchCriteria replay. When location.near.radiusMi was past 12,451 mi, a closing sentence names it as requested and says it was sent as 12451.",
       ),
     truncated: z
       .boolean()
@@ -1004,8 +1010,10 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
       },
     },
     funnel: {
-      render: (f) =>
-        `**Funnel:** ${f.conditionMatched} condition → ${f.locationMatched} + location → ${f.demographicsMatched} + demographics`,
+      render: (f) => {
+        const status = f.statusMatched === undefined ? '' : ` → ${f.statusMatched} + status`;
+        return `**Funnel:** ${f.conditionMatched} condition → ${f.locationMatched} + location${status} → ${f.demographicsMatched} + age/sex${f.healthyVolunteer ? '/healthy volunteer' : ''}`;
+      },
     },
     // A notice renders as authored Markdown, and the no-match notice quotes the
     // caller's conditions, so the whole notice is escaped here and quoted line
@@ -1061,7 +1069,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
     }
     // A radius past every distance on Earth reaches the same sites as the cap,
     // and upstream refuses one too large to hold in meters, so it is sent as
-    // the cap (#211). This one applied near feeds filter.geo on both requests,
+    // the cap (#211). This one applied near feeds filter.geo on each location request,
     // the site pass, and the echo, so none of them can disagree; only the
     // notice names the radius as requested.
     const near = requestedNear && {
@@ -1134,7 +1142,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
     // Seattle). quoteLocationPart quotes it unless it is a single run of letters
     // and digits: inside the wrapper a bare hyphenated part (Winston-Salem)
     // under-matches, and a bare `(`, `)`, `[`, or `]` would close the wrapper
-    // early. One string feeds the main search, the location-stage funnel count,
+    // early. One string feeds the search, the location and status counts,
     // and the searchCriteria echo, so they cannot diverge; query.locn accepts
     // it, so the echo replays as locationQuery.
     const locationParts: string[] = [];
@@ -1152,7 +1160,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
         : `(${countryArea(location.country)} OR ${countryArea(plainCountry)})`,
     );
     const locationQuery = `SEARCH[Location](${locationParts.join(' AND ')})`;
-    // The location.near radius rides beside the country on the same two
+    // The location.near radius rides beside the country on the same
     // requests the location does, and on the echo, so the funnel's location
     // stage counts it and the replay reproduces it (#205). Numbers go in plain
     // decimal: upstream rejects exponent notation (1e-7).
@@ -1209,21 +1217,20 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
       sex: input.sex,
     });
 
-    // The main search, then the two funnel-stage counts, in sequence. The
-    // service paces outbound requests at least ~1s apart, so issuing them
-    // together gains nothing, and a failure would leave the others queued to
-    // reach ClinicalTrials.gov after the error returned, delaying the next
-    // call's requests (#176). In sequence a failure sends nothing further and
-    // the caller gets that request's own error. The funnel costs a real ~2s on
-    // every call, paid deliberately: the counts turn "2 matches" into "298 match
-    // the condition, 4 of those are in this location", which is what tells a
-    // caller which constraint to relax, and getting it any other way costs two
-    // more round-trips.
+    /**
+     * Await each stage before starting the next. The service already paces
+     * requests, and a failure must leave nothing queued behind it (#176).
+     * Each stage adds only its own filter, including the radius at location.
+     */
+    const conditionParams = { queryCond: conditionQuery, includeUnknownEnrollment: true };
+    const locationParams = {
+      ...conditionParams,
+      queryLocn: locationQuery,
+      ...(geoFilter ? { filterGeo: geoFilter } : {}),
+    };
     const result = await service.searchStudies(
       {
-        queryCond: conditionQuery,
-        queryLocn: locationQuery,
-        ...(geoFilter ? { filterGeo: geoFilter } : {}),
+        ...locationParams,
         filterOverallStatus: statusFilter,
         filterAdvanced: advancedFilter,
         fields: ELIGIBLE_FIELDS,
@@ -1231,26 +1238,23 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
         fixedFields: true,
         pageSize: Math.min(input.maxResults, MAX_RESULTS_PER_CALL),
         countTotal: true,
-        // Eligibility matches are about who can enroll, not about enrollment
-        // count quality. Don't drop matches just because the sponsor didn't
-        // publish a count.
-        includeUnknownEnrollment: true,
       },
       ctx,
     );
-    const conditionMatched = await service.countStudies(
-      { queryCond: conditionQuery, includeUnknownEnrollment: true },
-      ctx,
-    );
-    const locationMatched = await service.countStudies(
-      {
-        queryCond: conditionQuery,
-        queryLocn: locationQuery,
-        ...(geoFilter ? { filterGeo: geoFilter } : {}),
-        includeUnknownEnrollment: true,
-      },
-      ctx,
-    );
+    // Unlike a continuation page, this first page always requests the full count.
+    const demographicsMatched = result.totalCount;
+    if (!isStudyCount(demographicsMatched)) {
+      throw ctx.fail(
+        'upstream_unavailable',
+        'ClinicalTrials.gov returned no valid totalCount for the eligibility search.',
+        { path: '/studies' },
+      );
+    }
+    const conditionMatched = await service.countStudies(conditionParams, ctx);
+    const locationMatched = await service.countStudies(locationParams, ctx);
+    const statusMatched = statusFilter
+      ? await service.countStudies({ ...locationParams, filterOverallStatus: statusFilter }, ctx)
+      : undefined;
 
     ctx.log.info('Eligibility search complete', {
       returned: result.studies.length,
@@ -1315,8 +1319,6 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
       };
     });
 
-    const demographicsMatched = result.totalCount ?? 0;
-
     // Always enrich with search echo and funnel diagnostics. The searchCriteria
     // echo carries the exact upstream query strings (conditionQuery/statusFilter/
     // advancedFilter) so callers can reproduce the full match set via
@@ -1334,7 +1336,13 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
         advancedFilter,
         ...(geoFilter ? { geoFilter } : {}),
       },
-      funnel: { conditionMatched, locationMatched, demographicsMatched },
+      funnel: {
+        conditionMatched,
+        locationMatched,
+        ...(statusMatched !== undefined ? { statusMatched } : {}),
+        demographicsMatched,
+        ...(input.healthyVolunteer ? { healthyVolunteer: true } : {}),
+      },
     });
 
     if (result.studies.length === 0) {
@@ -1345,6 +1353,8 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
         `No studies found for "${input.conditions.join(', ')}" matching the specified criteria.`,
       ];
 
+      const matchCount = (count: number) =>
+        count === 1 ? '1 study matches' : `${count} studies match`;
       if (conditionMatched === 0) {
         // The condition-only count applies no other filter.
         noticeParts.push(
@@ -1352,7 +1362,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
         );
       } else if (locationMatched === 0) {
         noticeParts.push(
-          `${conditionMatched} studies match the condition, but none are in the specified location.`,
+          `${matchCount(conditionMatched)} the condition, but ${conditionMatched === 1 ? 'it is not' : 'none are'} in the specified location.`,
         );
         if (near?.radiusMi === MAX_RADIUS.mi) {
           // At the cap the radius already reaches every site, so only a replay
@@ -1378,9 +1388,14 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
             "To widen the search past the country, geocode the patient's location and replay searchCriteria through clinicaltrials_search_studies with geoFilter=distance(lat,lon,radius), the radius carrying a mi or km suffix (distance(47.6,-122.3,50mi)), in place of locationQuery and with includeUnknownEnrollment=true.",
           );
         }
-      } else {
+      } else if (statusMatched === 0) {
         noticeParts.push(
-          `${locationMatched} studies match condition + location, but none pass the age/sex/status filters.`,
+          `${matchCount(locationMatched)} condition + location, but ${locationMatched === 1 ? 'it is not' : 'none are'} recruiting. Set recruitingOnly=false to include other study statuses.`,
+        );
+      } else {
+        const priorCount = statusMatched ?? locationMatched;
+        noticeParts.push(
+          `${matchCount(priorCount)} condition + location${statusMatched === undefined ? '' : ' + status'}, but ${priorCount === 1 ? 'it does not' : 'none'} pass the age/sex${input.healthyVolunteer ? '/healthy volunteer' : ''} filters.`,
         );
         // Judged in years whatever unit the age came in; a years age keeps its
         // bare number in the note.
@@ -1391,10 +1406,6 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
           );
         if (input.sex !== 'ALL')
           noticeParts.push('Try sex="ALL" to include studies not restricted by sex.');
-        if (input.recruitingOnly)
-          noticeParts.push(
-            'Set recruitingOnly=false to include completed, active, and not-yet-recruiting studies.',
-          );
         if (input.healthyVolunteer)
           noticeParts.push(
             'Many studies do not accept healthy volunteers. Set healthyVolunteer=false if the patient has a relevant condition.',
@@ -1408,17 +1419,23 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
       // studies match; its sentence follows the caveat in the one notice. An
       // empty result lost nothing to the cap, so the no-match notice never
       // carries it.
+      const filters = ['age'];
+      if (input.sex !== 'ALL') filters.push('sex');
+      filters.push('location');
+      if (statusFilter) filters.push('recruitment status');
+      if (input.healthyVolunteer) filters.push('acceptance of healthy volunteers');
+      const caveat = `Candidates are matched on ${filters.join(', ')}, and a fuzzy condition search only. Inclusion/exclusion criteria were not checked, and a candidate can exclude the requested condition. Review each with clinicaltrials_get_study_record (nctId) before treating it as a match.`;
       const shown = result.studies.length;
       if (input.maxResults > MAX_RESULTS_PER_CALL && demographicsMatched > shown) {
         ctx.enrich.truncated({
           shown,
           cap: MAX_RESULTS_PER_CALL,
           guidance: withRadiusCap(
-            `${CANDIDATE_NOTICE} Requested maxResults ${input.maxResults} is above this tool's per-call cap of ${MAX_RESULTS_PER_CALL}, so this response holds ${shown} of ${demographicsMatched} candidates. Replay searchCriteria through clinicaltrials_search_studies with includeUnknownEnrollment=true to page through the rest.`,
+            `${caveat} Requested maxResults ${input.maxResults} is above this tool's per-call cap of ${MAX_RESULTS_PER_CALL}, so this response holds ${shown} of ${demographicsMatched} candidates. Replay searchCriteria through clinicaltrials_search_studies with includeUnknownEnrollment=true to page through the rest.`,
           ),
         });
       } else {
-        ctx.enrich.notice(withRadiusCap(CANDIDATE_NOTICE));
+        ctx.enrich.notice(withRadiusCap(caveat));
       }
     }
 
@@ -1440,7 +1457,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
       lines.push(
         result.totalCount !== undefined && result.totalCount > count
           ? `Found ${result.totalCount} candidate studies (showing ${count})`
-          : `Found ${count} candidate studies`,
+          : `Found ${count} candidate ${count === 1 ? 'study' : 'studies'}`,
       );
     }
     // Under location.near every distance is from the patient's point, which

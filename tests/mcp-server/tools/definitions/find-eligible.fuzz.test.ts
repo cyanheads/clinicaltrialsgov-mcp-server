@@ -19,9 +19,7 @@ describe('findEligible fuzz', () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
-    // Handler issues the main searchStudies call and two concurrent funnel-stage
-    // countStudies calls. Empty results for all three exercise the
-    // no-match-hints branch without further mock divergence.
+    // Empty results throughout exercise the condition-stage recovery notice.
     mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 0 });
     mockService.countStudies.mockResolvedValue(0);
     mockGetService.mockReturnValue(mockService as never);

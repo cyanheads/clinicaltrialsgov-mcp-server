@@ -68,7 +68,7 @@ const AGE_SCHEMA_2_11_5 =
 
 /** The once-per-response caveat on the results path (#147), pinned verbatim. */
 const CANDIDATE_NOTICE =
-  'Candidates are matched on age, sex, location, recruitment status, and a fuzzy condition search only. Inclusion/exclusion criteria were not checked, and a candidate can exclude the requested condition. Review each with clinicaltrials_get_study_record (nctId) before treating it as a match.';
+  'Candidates are matched on age, location, recruitment status, and a fuzzy condition search only. Inclusion/exclusion criteria were not checked, and a candidate can exclude the requested condition. Review each with clinicaltrials_get_study_record (nctId) before treating it as a match.';
 
 const baseInput = {
   age: 30,
@@ -87,7 +87,7 @@ describe('findEligible', () => {
   beforeEach(() => {
     vi.clearAllMocks();
     mockGetService.mockReturnValue(mockService as never);
-    // The two funnel stages; tests that read the funnel set their own counts.
+    // Tests that read the funnel set their own counts.
     mockService.countStudies.mockResolvedValue(0);
   });
 
@@ -191,10 +191,28 @@ describe('findEligible', () => {
       );
     });
 
-    it('sends a single-token condition carrying punctuation or ( ) [ ] exactly as written', async () => {
-      // Only location parts take the punctuation-aware quoting; a condition is
-      // quoted on whitespace alone, so these keep the match sets they have
-      // always had upstream.
+    it('keeps the next OR operand separate in every query and the replay (#227)', async () => {
+      mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 0 });
+      const result = await runToolContract(findEligible, {
+        ...baseInput,
+        conditions: ['Type 2 Diabetes\\', 'ALS'],
+      });
+      const expected = '"Type 2 Diabetes\\\\" OR ALS';
+      expect(mockService.searchStudies.mock.calls[0]![0].queryCond).toBe(expected);
+      expect(mockService.countStudies.mock.calls.map(([p]) => p.queryCond)).toEqual([
+        expected,
+        expected,
+        expected,
+      ]);
+      expect(result.structuredContent).toMatchObject({
+        searchCriteria: { conditionQuery: expected },
+      });
+      expect(
+        readMarkdown((result.content as { text: string }[]).map((b) => b.text).join('\n')),
+      ).toContain(`conditionQuery=${expected}`);
+    });
+
+    it('sends a single-token condition carrying punctuation or balanced ( ) [ ] exactly as written', async () => {
       mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 0 });
       const ctx = createMockContext({ errors: findEligible.errors });
       await findEligible.handler(
@@ -214,7 +232,7 @@ describe('findEligible', () => {
         mockService.countStudies.mock.calls.map(
           (call) => (call[0] as { queryCond: string }).queryCond,
         ),
-      ).toEqual([expected, expected]);
+      ).toEqual([expected, expected, expected]);
       expect((getEnrichment(ctx).searchCriteria as { conditionQuery: string }).conditionQuery).toBe(
         expected,
       );
@@ -499,13 +517,13 @@ describe('findEligible', () => {
         expect(await noticeFor({ healthyVolunteer: true })).toContain('healthy volunteers');
       });
 
-      it('hints about recruiting-only restriction in enrichment notice', async () => {
-        expect(await noticeFor({})).toContain('recruitingOnly=false');
+      it('does not blame recruiting status when every local study recruits', async () => {
+        expect(await noticeFor({})).not.toContain('recruitingOnly=false');
       });
 
-      it('words the demographics-stage notice as it always has', async () => {
+      it('names the filters applied after status', async () => {
         expect(await noticeFor({ age: 120, sex: 'MALE', healthyVolunteer: true })).toBe(
-          'No studies found for "Type 2 Diabetes" matching the specified criteria. 5 studies match condition + location, but none pass the age/sex/status filters. Age 120 is at the extreme of typical trial ranges. Few trials enroll this age group. Try sex="ALL" to include studies not restricted by sex. Set recruitingOnly=false to include completed, active, and not-yet-recruiting studies. Many studies do not accept healthy volunteers. Set healthyVolunteer=false if the patient has a relevant condition.',
+          'No studies found for "Type 2 Diabetes" matching the specified criteria. 5 studies match condition + location + status, but none pass the age/sex/healthy volunteer filters. Age 120 is at the extreme of typical trial ranges. Few trials enroll this age group. Try sex="ALL" to include studies not restricted by sex. Many studies do not accept healthy volunteers. Set healthyVolunteer=false if the patient has a relevant condition.',
         );
       });
     });
@@ -1082,6 +1100,34 @@ describe('findEligible', () => {
     const capNotice = (requested: number, shown: number, total: number) =>
       `Requested maxResults ${requested} is above this tool's per-call cap of 50, so this response holds ${shown} of ${total} candidates. Replay searchCriteria through clinicaltrials_search_studies with includeUnknownEnrollment=true to page through the rest.`;
 
+    it.each([
+      [false, false, 'age, sex, location'],
+      [true, false, 'age, sex, location, recruitment status'],
+      [false, true, 'age, sex, location, acceptance of healthy volunteers'],
+      [true, true, 'age, sex, location, recruitment status, acceptance of healthy volunteers'],
+    ] as const)(
+      'names applied filters with recruitingOnly=%s and healthyVolunteer=%s (#223)',
+      async (recruitingOnly, healthyVolunteer, filters) => {
+        const sentence = `Candidates are matched on ${filters}, and a fuzzy condition search only.`;
+        for (const maxResults of [50, 51]) {
+          mockService.searchStudies.mockResolvedValue({ studies: candidates(50), totalCount: 51 });
+          const result = await runToolContract(findEligible, {
+            ...baseInput,
+            sex: 'FEMALE',
+            recruitingOnly,
+            healthyVolunteer,
+            maxResults,
+          });
+          expect(result.structuredContent).toMatchObject({
+            notice: expect.stringContaining(sentence),
+          });
+          expect(textOf(result)).toContain(
+            `> ${sentence} Inclusion/exclusion criteria were not checked`,
+          );
+        }
+      },
+    );
+
     it('leaves maxResults 50 untouched when more studies match', async () => {
       mockService.searchStudies.mockResolvedValue({ studies: candidates(50), totalCount: 312 });
 
@@ -1222,6 +1268,9 @@ describe('findEligible', () => {
       const text = (result.content as { text: string }[]).map((b) => b.text).join('\n');
 
       expect(structured.studies).toHaveLength(n);
+      expect(text.split('\n')[0]).toBe(
+        n === 1 ? 'Found 1 candidate study' : 'Found 3 candidate studies',
+      );
       expect(structured.notice).toBe(CANDIDATE_NOTICE);
       expect(countOf(text, CANDIDATE_NOTICE)).toBe(1);
       expect(text).toContain(`> ${CANDIDATE_NOTICE}`);
@@ -1368,7 +1417,7 @@ describe('findEligible', () => {
   // lists exactly the requested site can score zero — the tool then reports no
   // trials in a location that has them, and tells the patient to remove it.
   describe('location query composition (#118)', () => {
-    /** The queryLocn of every upstream call the handler made: the main search, then the two stage counts. */
+    /** The queryLocn of the main search and each stage count. */
     const locationArgs = () =>
       [...mockService.searchStudies.mock.calls, ...mockService.countStudies.mock.calls].map(
         (call) => (call[0] as { queryLocn?: string }).queryLocn,
@@ -1401,8 +1450,8 @@ describe('findEligible', () => {
         city: 'East Northport',
       });
       const supplied = locationArgs().filter((locn) => locn !== undefined);
-      // Main search + location-stage funnel; the condition-only stage sends none.
-      expect(supplied).toHaveLength(2);
+      // Only the condition-only stage omits the location.
+      expect(supplied).toHaveLength(3);
       expect(new Set(supplied)).toEqual(
         new Set([
           'SEARCH[Location]("East Northport" AND (AREA[LocationState]"New York" OR AREA[LocationState]MISSING) AND AREA[LocationCountry]"United States")',
@@ -1490,7 +1539,7 @@ describe('findEligible', () => {
       const ctx = await run({ city: 'London', country: 'Canada' });
       const expected = 'SEARCH[Location](London AND AREA[LocationCountry]"Canada")';
       expect(mainLocn()).toBe(expected);
-      expect(stageLocns()).toEqual([undefined, expected]);
+      expect(stageLocns()).toEqual([undefined, expected, expected]);
       expect((getEnrichment(ctx).searchCriteria as { location: string }).location).toBe(expected);
     });
 
@@ -1590,7 +1639,7 @@ describe('findEligible', () => {
       const expected =
         'SEARCH[Location](AREA[LocationState]"Washington" AND AREA[LocationCountry]"United States")';
       expect(mainLocn()).toBe(expected);
-      expect(stageLocns()).toEqual([undefined, expected]);
+      expect(stageLocns()).toEqual([undefined, expected, expected]);
       expect((getEnrichment(ctx).searchCriteria as { location: string }).location).toBe(expected);
     });
 
@@ -1690,7 +1739,7 @@ describe('findEligible', () => {
     ])('also tries the country in %j without its diacritics', async (location, expected) => {
       const ctx = await run(location);
       expect(mainLocn()).toBe(expected);
-      expect(stageLocns()).toEqual([undefined, expected]);
+      expect(stageLocns()).toEqual([undefined, expected, expected]);
       expect((getEnrichment(ctx).searchCriteria as { location: string }).location).toBe(expected);
     });
 
@@ -1712,7 +1761,7 @@ describe('findEligible', () => {
       location: { country: 'United States' },
     };
 
-    /** The queryLocn of every upstream call that sent one: the main search, then the location-stage count. */
+    /** The queryLocn of the main search and the location and status counts. */
     const sentLocations = () =>
       [...mockService.searchStudies.mock.calls, ...mockService.countStudies.mock.calls]
         .map((call) => (call[0] as { queryLocn?: string }).queryLocn)
@@ -1794,6 +1843,7 @@ describe('findEligible', () => {
         expect(sentLocations()).toEqual([
           'SEARCH[Location](AREA[LocationCountry]"United States")',
           'SEARCH[Location](AREA[LocationCountry]"United States")',
+          'SEARCH[Location](AREA[LocationCountry]"United States")',
         ]);
         const sc = getEnrichment(ctx).searchCriteria as Record<string, unknown>;
         expect(sc.location).toBe('SEARCH[Location](AREA[LocationCountry]"United States")');
@@ -1804,8 +1854,8 @@ describe('findEligible', () => {
       'unsets a city of %j, sending exactly what an omitted city sends',
       async (city) => {
         const ctx = await run({ location: { country: 'United States', city } });
-        // Main search + location-stage funnel both carry the same string.
         expect(sentLocations()).toEqual([
+          'SEARCH[Location](AREA[LocationCountry]"United States")',
           'SEARCH[Location](AREA[LocationCountry]"United States")',
           'SEARCH[Location](AREA[LocationCountry]"United States")',
         ]);
@@ -1819,6 +1869,7 @@ describe('findEligible', () => {
         location: { city: 'Seattle', state: '""', country: 'United States' },
       });
       expect(sentLocations()).toEqual([
+        'SEARCH[Location](Seattle AND AREA[LocationCountry]"United States")',
         'SEARCH[Location](Seattle AND AREA[LocationCountry]"United States")',
         'SEARCH[Location](Seattle AND AREA[LocationCountry]"United States")',
       ]);
@@ -1866,6 +1917,7 @@ describe('findEligible', () => {
       expect(sentLocations()).toEqual([
         'SEARCH[Location](AREA[LocationCountry]"United States")',
         'SEARCH[Location](AREA[LocationCountry]"United States")',
+        'SEARCH[Location](AREA[LocationCountry]"United States")',
       ]);
     });
   });
@@ -1890,7 +1942,7 @@ describe('findEligible', () => {
         totalCount: 1,
       });
       const text = (blocks[0] as { text: string }).text;
-      expect(text).toContain('Found 1 candidate studies');
+      expect(text.split('\n')[0]).toBe('Found 1 candidate study');
       expect(text).toContain(
         'Demographic criteria: Age: 18 Years–65 Years | Sex: ALL | Healthy Volunteers: No',
       );
@@ -2385,13 +2437,107 @@ describe('findEligible', () => {
   });
 
   describe('handler — funnel + location sort', () => {
-    it('populates funnel enrichment from condition + location + main-search counts (regression for #37)', async () => {
-      // The main search returns studies; the two stages are count-only, told
-      // apart by whether they carry the location.
-      mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 2 });
-      mockService.countStudies.mockImplementation(async (params: { queryLocn?: string }) =>
-        params.queryLocn ? 47 : 298,
+    it.each([
+      [1, 0, 0, '1 study matches the condition, but it is not in the specified location.'],
+      [10, 1, 0, '1 study matches condition + location, but it is not recruiting.'],
+      [
+        10,
+        4,
+        1,
+        '1 study matches condition + location + status, but it does not pass the age/sex filters.',
+      ],
+    ] as const)(
+      'names a single study before a collapse (%i → %i → %i)',
+      async (condition, location, status, phrase) => {
+        mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 0 });
+        mockService.countStudies
+          .mockResolvedValueOnce(condition)
+          .mockResolvedValueOnce(location)
+          .mockResolvedValueOnce(status);
+        const result = await runToolContract(findEligible, baseInput);
+        expect(result.structuredContent).toMatchObject({ notice: expect.stringContaining(phrase) });
+      },
+    );
+
+    it.each([undefined, null, '1', -1, 0.5])(
+      'fails before counting when the main total is %j (#223)',
+      async (totalCount) => {
+        mockService.searchStudies.mockResolvedValue({ studies: [{}], totalCount });
+        const result = await runToolContract(findEligible, baseInput);
+        expect(result.isError).toBe(true);
+        expect(result.structuredContent).toMatchObject({
+          error: {
+            code: JsonRpcErrorCode.ServiceUnavailable,
+            data: {
+              reason: 'upstream_unavailable',
+              recovery: { hint: expect.stringMatching(/^Retry the same call unchanged/) },
+            },
+          },
+        });
+        const text = readMarkdown((result.content as { text: string }[])[0]!.text);
+        expect(text).toContain('totalCount');
+        expect(text).toContain('Recovery: Retry the same call unchanged');
+        expect(mockService.countStudies).not.toHaveBeenCalled();
+      },
+    );
+
+    it('identifies a status collapse before any demographic advice (#223)', async () => {
+      mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 0 });
+      mockService.countStudies
+        .mockResolvedValueOnce(298)
+        .mockResolvedValueOnce(47)
+        .mockResolvedValueOnce(0);
+      const result = await runToolContract(findEligible, {
+        ...baseInput,
+        age: 120,
+        sex: 'MALE',
+        healthyVolunteer: true,
+      });
+      const sc = result.structuredContent as { funnel: unknown; notice: string };
+      expect(sc.funnel).toStrictEqual({
+        conditionMatched: 298,
+        locationMatched: 47,
+        statusMatched: 0,
+        demographicsMatched: 0,
+        healthyVolunteer: true,
+      });
+      expect(sc.notice).toContain('recruitingOnly=false');
+      expect(sc.notice).not.toMatch(/extreme|sex="ALL"|healthyVolunteer=false/);
+      const text = readMarkdown(
+        (result.content as { text: string }[]).map((b) => b.text).join('\n'),
       );
+      expect(text).toContain('47 + location → 0 + status → 0 + age/sex/healthy volunteer');
+      expect(text).toContain('recruitingOnly=false');
+    });
+
+    it('does not request or report a status count for unrestricted searches', async () => {
+      mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 0 });
+      mockService.countStudies.mockResolvedValueOnce(298).mockResolvedValueOnce(47);
+      const result = await runToolContract(findEligible, { ...baseInput, recruitingOnly: false });
+      expect(mockService.countStudies).toHaveBeenCalledTimes(2);
+      const sc = result.structuredContent as { funnel: unknown; notice: string };
+      expect(sc.funnel).toStrictEqual({
+        conditionMatched: 298,
+        locationMatched: 47,
+        demographicsMatched: 0,
+      });
+      expect(sc.notice).toContain(
+        '47 studies match condition + location, but none pass the age/sex filters.',
+      );
+      expect(sc.notice).not.toContain('recruitingOnly=false');
+      const text = readMarkdown(
+        (result.content as { text: string }[]).map((b) => b.text).join('\n'),
+      );
+      expect(text).toContain('47 + location → 0 + age/sex');
+      expect(text).not.toContain('+ status');
+    });
+
+    it('populates funnel enrichment from condition + location + main-search counts (regression for #37)', async () => {
+      mockService.searchStudies.mockResolvedValue({ studies: [{}], totalCount: 2 });
+      mockService.countStudies
+        .mockResolvedValueOnce(298)
+        .mockResolvedValueOnce(47)
+        .mockResolvedValueOnce(13);
 
       const ctx = createMockContext({ errors: findEligible.errors });
       await findEligible.handler(findEligible.input!.parse(baseInput), ctx);
@@ -2400,11 +2546,12 @@ describe('findEligible', () => {
       expect(enrichment.funnel).toEqual({
         conditionMatched: 298,
         locationMatched: 47,
+        statusMatched: 13,
         demographicsMatched: 2,
       });
     });
 
-    it('requests both funnel stages through the service count path, never a study search (#160)', async () => {
+    it('requests every funnel stage through the service count path, never a study search (#160)', async () => {
       mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 2 });
       mockService.countStudies.mockImplementation(async (params: { queryLocn?: string }) =>
         params.queryLocn ? 47 : 298,
@@ -2413,7 +2560,7 @@ describe('findEligible', () => {
       const ctx = createMockContext({ errors: findEligible.errors });
       await findEligible.handler(findEligible.input!.parse(baseInput), ctx);
 
-      // One study search — the main one — and exactly the two stage counts.
+      // The status count omits every demographic predicate.
       expect(mockService.searchStudies).toHaveBeenCalledTimes(1);
       expect(mockService.countStudies.mock.calls.map((call) => call[0])).toEqual([
         { queryCond: '"Type 2 Diabetes"', includeUnknownEnrollment: true },
@@ -2422,12 +2569,20 @@ describe('findEligible', () => {
           queryLocn: BASE_LOCATION_QUERY,
           includeUnknownEnrollment: true,
         },
+        {
+          queryCond: '"Type 2 Diabetes"',
+          queryLocn: BASE_LOCATION_QUERY,
+          filterOverallStatus: ['RECRUITING'],
+          includeUnknownEnrollment: true,
+        },
       ]);
 
       // Funnel values render unchanged on content[].
       const result = await runToolContract(findEligible, baseInput);
       const text = (result.content as { text: string }[]).map((b) => b.text).join('\n');
-      expect(text).toContain('**Funnel:** 298 condition → 47 + location → 2 + demographics');
+      expect(text).toContain(
+        '**Funnel:** 298 condition → 47 + location → 47 + status → 2 + age/sex',
+      );
     });
 
     it('ranks on-condition studies above tangential MeSH-umbrella matches (regression for #72)', async () => {
@@ -2627,7 +2782,7 @@ describe('findEligible', () => {
     });
   });
 
-  // The main search and the two funnel counts go upstream one after another,
+  // The main search and funnel counts go upstream one after another,
   // main search first, so once one fails the call sends nothing further and
   // fails with that request's error (#176). The counts stay mandatory.
   describe('upstream request sequence (#176)', () => {
@@ -2687,6 +2842,18 @@ describe('findEligible', () => {
           mockService.countStudies.mockResolvedValueOnce(298).mockRejectedValueOnce(limited());
         },
       },
+      {
+        failing: 'the status count',
+        reason: 'rate_limited',
+        counts: 3,
+        arrange: () => {
+          mockService.searchStudies.mockResolvedValue({ studies: [{}], totalCount: 1 });
+          mockService.countStudies
+            .mockResolvedValueOnce(298)
+            .mockResolvedValueOnce(47)
+            .mockRejectedValueOnce(limited());
+        },
+      },
     ])(
       'fails with the error of $failing and asks for nothing after it',
       async ({ arrange, reason, counts }) => {
@@ -2717,7 +2884,8 @@ describe('findEligible', () => {
       );
       mockService.countStudies
         .mockImplementationOnce(answer('condition', 298))
-        .mockImplementationOnce(answer('location', 47));
+        .mockImplementationOnce(answer('location', 47))
+        .mockImplementationOnce(answer('status', 9));
 
       const ctx = createMockContext({ errors: findEligible.errors });
       await findEligible.handler(findEligible.input!.parse(baseInput), ctx);
@@ -2729,20 +2897,23 @@ describe('findEligible', () => {
         'answer condition',
         'ask location',
         'answer location',
+        'ask status',
+        'answer status',
       ]);
       expect(getEnrichment(ctx).funnel).toEqual({
         conditionMatched: 298,
         locationMatched: 47,
+        statusMatched: 9,
         demographicsMatched: 2,
       });
     });
 
     // A real service over a fetch fake: the main search answers, then the caller
-    // aborts during the first funnel count.
+    // aborts during a funnel count.
     describe('caller cancellation mid-call', () => {
       const study = { protocolSection: { identificationModule: { nctId: 'NCT12345678' } } };
 
-      async function cancelDuringFirstCount() {
+      async function cancelDuringCount(stage: 'condition' | 'status') {
         const { ClinicalTrialsService } = await vi.importActual<
           typeof import('@/services/clinical-trials/clinical-trials-service.js')
         >('@/services/clinical-trials/clinical-trials-service.js');
@@ -2753,7 +2924,10 @@ describe('findEligible', () => {
             throw new Error('unmocked fetch');
           }
           // A funnel count asks for one study; the main search for a page of them.
-          if (url.searchParams.get('pageSize') !== '1') {
+          if (
+            url.searchParams.get('pageSize') !== '1' ||
+            (stage === 'status' && !url.searchParams.has('filter.overallStatus'))
+          ) {
             return Response.json({ studies: [study], totalCount: 1 });
           }
           controller.abort();
@@ -2770,7 +2944,7 @@ describe('findEligible', () => {
       }
 
       it('rejects the handler with RequestCancelled and sends no request after the aborted one', async () => {
-        const { fetchFake, signal } = await cancelDuringFirstCount();
+        const { fetchFake, signal } = await cancelDuringCount('condition');
         const ctx = createMockContext({ errors: findEligible.errors, signal });
 
         const outcome = await throttled(async () =>
@@ -2788,25 +2962,29 @@ describe('findEligible', () => {
         expect(fetchFake).toHaveBeenCalledTimes(2);
       });
 
-      it('answers RequestCancelled on both surfaces', async () => {
-        const { signal } = await cancelDuringFirstCount();
+      it.each(['condition', 'status'] as const)(
+        'answers RequestCancelled on both surfaces during %s count',
+        async (stage) => {
+          const { signal, fetchFake } = await cancelDuringCount(stage);
 
-        const outcome = await throttled(() =>
-          runToolContract(findEligible, baseInput, { context: { signal } }),
-        );
+          const outcome = await throttled(() =>
+            runToolContract(findEligible, baseInput, { context: { signal } }),
+          );
 
-        const result = (outcome as { value: Awaited<ReturnType<typeof runToolContract>> }).value;
-        expect(result.isError).toBe(true);
-        expect(result.structuredContent).toMatchObject({
-          error: {
-            code: JsonRpcErrorCode.RequestCancelled,
-            message: 'Request cancelled by caller',
-          },
-        });
-        expect(readMarkdown((result.content as { text: string }[])[0]!.text)).toContain(
-          'Request cancelled by caller',
-        );
-      });
+          const result = (outcome as { value: Awaited<ReturnType<typeof runToolContract>> }).value;
+          expect(fetchFake).toHaveBeenCalledTimes(stage === 'condition' ? 2 : 4);
+          expect(result.isError).toBe(true);
+          expect(result.structuredContent).toMatchObject({
+            error: {
+              code: JsonRpcErrorCode.RequestCancelled,
+              message: 'Request cancelled by caller',
+            },
+          });
+          expect(readMarkdown((result.content as { text: string }[])[0]!.text)).toContain(
+            'Request cancelled by caller',
+          );
+        },
+      );
     });
 
     // The issue's own observable, read at the fetch boundary of a real service:
@@ -2891,7 +3069,7 @@ describe('findEligible', () => {
   // fetch boundary of a real service, since the mechanism is the service
   // skipping that check.
   describe('the eligibility search reads no field metadata (#192)', () => {
-    it('sends the search and both counts alone, with /studies/metadata hung', async () => {
+    it('sends the search and three counts alone, with /studies/metadata hung', async () => {
       const { ClinicalTrialsService } = await vi.importActual<
         typeof import('@/services/clinical-trials/clinical-trials-service.js')
       >('@/services/clinical-trials/clinical-trials-service.js');
@@ -2934,8 +3112,7 @@ describe('findEligible', () => {
         const done = await outcome;
         if ('error' in done) throw done.error;
 
-        // The main search, then the two funnel counts — never the metadata.
-        expect(paths).toEqual(['/v2/studies', '/v2/studies', '/v2/studies']);
+        expect(paths).toEqual(['/v2/studies', '/v2/studies', '/v2/studies', '/v2/studies']);
         expect(done.value.studies).toEqual([]);
       } finally {
         vi.useRealTimers();
@@ -2945,7 +3122,7 @@ describe('findEligible', () => {
   });
 
   // A main search answered with a body that is not a search page ends the call
-  // once its retries are spent, before either funnel count goes out (#196).
+  // once its retries are spent, before any funnel count goes out (#196).
   // Read at the fetch boundary of a real service, since the mechanism is the
   // service's envelope check.
   describe('a malformed main-search body ends the call (#196)', () => {
@@ -4840,7 +5017,7 @@ describe('findEligible', () => {
       });
 
       describe('upstream requests and the echo', () => {
-        it('sends filter.geo beside the country on the main search and the location count only', async () => {
+        it('sends filter.geo beside the country on the main search, location and status counts', async () => {
           mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 0 });
           const ctx = createMockContext({ errors: findEligible.errors });
           await findEligible.handler(findEligible.input!.parse(nearInput()), ctx);
@@ -4855,6 +5032,13 @@ describe('findEligible', () => {
               queryCond: '"Type 2 Diabetes"',
               queryLocn: COUNTRY_QUERY,
               filterGeo: GEO_15,
+              includeUnknownEnrollment: true,
+            },
+            {
+              queryCond: '"Type 2 Diabetes"',
+              queryLocn: COUNTRY_QUERY,
+              filterGeo: GEO_15,
+              filterOverallStatus: ['RECRUITING'],
               includeUnknownEnrollment: true,
             },
           ]);
@@ -4909,8 +5093,8 @@ describe('findEligible', () => {
           }
 
           const geo = 'distance(0.0000001,-0.0000002,1.5mi)';
-          // The main search, the condition count, then the location count.
-          expect(sent.map((u) => u.searchParams.get('filter.geo'))).toEqual([geo, null, geo]);
+          // The main search, then the condition, location and status counts.
+          expect(sent.map((u) => u.searchParams.get('filter.geo'))).toEqual([geo, null, geo, geo]);
           for (const url of sent) expect(url.href).not.toMatch(/e-7|e-0/i);
         });
 
@@ -4933,6 +5117,7 @@ describe('findEligible', () => {
           expect(sc.funnel).toEqual({
             conditionMatched: 9000,
             locationMatched: 120,
+            statusMatched: 120,
             demographicsMatched: 78,
           });
           const text = readMarkdown(textOf(result));
@@ -5646,7 +5831,7 @@ describe('findEligible', () => {
             );
             const geo = `distance(47.6062,-122.3321,${radiusMi}mi)`;
 
-            expect(sentGeo()).toEqual([geo, undefined, geo]);
+            expect(sentGeo()).toEqual([geo, undefined, geo, geo]);
             expect(sc.near).toEqual({ ...SEATTLE, radiusMi });
             expect(sc.searchCriteria.geoFilter).toBe(geo);
             expect(noticeOf(sc)).toBe(CANDIDATE_NOTICE);
@@ -5664,14 +5849,14 @@ describe('findEligible', () => {
           [Number.MAX_VALUE, '1.7976931348623157e+308'],
           [12451.5, '12451.5'],
         ])(
-          'sends radiusMi %s as 12451 on both requests, the echoes, and every line, and says so after the caveat',
+          'sends radiusMi %s as 12451 on every location request, the echoes, and every line, and says so after the caveat',
           async (radiusMi, written) => {
             const { sc, text } = await surfaces(
               [studyWith('NCT1', sites())],
               nearInput({ radiusMi }),
             );
 
-            expect(sentGeo()).toEqual([GEO_CAP, undefined, GEO_CAP]);
+            expect(sentGeo()).toEqual([GEO_CAP, undefined, GEO_CAP, GEO_CAP]);
             expect(sc.near).toEqual({ ...SEATTLE, radiusMi: 12451 });
             expect(sc.searchCriteria.geoFilter).toBe(GEO_CAP);
             const notice = `${CANDIDATE_NOTICE} ${capSentence(written)}`;

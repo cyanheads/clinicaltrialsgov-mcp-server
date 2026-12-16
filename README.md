@@ -7,7 +7,7 @@
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-2.12.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/clinicaltrialsgov-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.4.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/clinicaltrialsgov-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/clinicaltrialsgov-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-2.12.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/clinicaltrialsgov-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/clinicaltrialsgov-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/clinicaltrialsgov-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.0.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -67,28 +67,28 @@ Plugin installs load it from `skills/`; MCP clients that support the Skills exte
 
 ### `clinicaltrials_search_studies` <sub>tool</sub>
 
-- Free-text `query` plus field-specific `conditionQuery` / `interventionQuery` / `locationQuery` / `sponsorQuery` / `titleQuery` / `outcomeQuery`, `statusFilter` / `phaseFilter` enums (case and spacing variants accepted), `advancedFilter` (`AREA[FieldName]value` / `RANGE[min, max]`), and `geoFilter` (`distance(lat,lon,radius)` with a `mi`/`km` suffix, numbers in plain decimal digits; a radius past 12,451 mi / 20,039 km is sent at that cap, which reaches the same sites); `pageSize` (default 10, no upper bound; above the server's per-page cap, 200 by default, a page is served at the cap with `truncated` / `shown` / `cap`), `pageToken` cursor, `sort` on up to 2 date or numeric fields (or `@relevance`)
+- Free-text `query` plus field-specific `conditionQuery` / `interventionQuery` / `locationQuery` / `sponsorQuery` / `titleQuery` / `outcomeQuery`, `statusFilter` / `phaseFilter` enums (case and spacing variants, registry labels, and comma- or pipe-joined lists accepted), `advancedFilter` (`AREA[FieldName]value` / `RANGE[min, max]`), and `geoFilter` (`distance(lat,lon,radius)` with a `mi`/`km` suffix, numbers in plain decimal digits; a radius past 12,451 mi / 20,039 km is sent at that cap, which reaches the same sites); `pageSize` (default 10, no upper bound; above the server's per-page cap, 200 by default, a page is served at the cap with `truncated` / `shown` / `cap`), `pageToken` cursor, `sort` on up to 2 date or numeric fields (or `@relevance`)
 - A `fields` list naming `ResultsSection`, or a module or group under it (`OutcomeMeasuresModule`, `AdverseEventsModule`), or one the field metadata cannot check, caps the page at 10 studies (the server's cap when lower), since one record with posted results can run past 1 MB; the same `truncated` / `shown` / `cap` and a `notice` disclose it. A leaf under results (`OutcomeMeasureTitle`) keeps the server's cap
 - A list naming `ProtocolSection` caps the page at 75 studies (the server's cap when lower), since a page of 200 protocol sections runs past 2 MB, with the same disclosure. A module or leaf under it (`StatusModule`, `BriefTitle`) keeps the server's cap, and a list takes the lowest cap any of its names earns
 - Each query and filter parameter also accepts its ClinicalTrials.gov REST name (`query.cond` or `query_cond`, `filter.overallStatus`, `filter.geo`, …), and `condition`, `intervention`, `sponsor`, `phase`, `limit`, and `max_results` work as aliases too
 - Returns a compact index by default (`nctId`, `briefTitle`, `overallStatus`, `phases`, `enrollmentCount`, `hasResults`, …). Use `fields` with PascalCase pieces or full metadata paths for full values. Requested ZIP codes and contacts appear under their own site
 - `nctIds` (up to 1000 entries, repeats collapsed) is served up to what fits one ClinicalTrials.gov request beside the other parameters — about 560 IDs on their own — with the rest returned unqueried in `deferredNctIds`, the same on every page of a walk
 - Pass `nextPageToken` back as `pageToken` with the same criteria. If the next request would exceed 8,177 bytes, `notice` explains how to restart with shorter criteria and the page omits the token
-- Typed errors: `blank_value`, `ids_not_found`, `field_invalid`, `enum_invalid`, `query_parse_error`, `geo_invalid`, `sort_invalid`, `page_token_invalid`, `request_too_long`, `rate_limited`, `retry_deadline_exceeded`, `upstream_timeout`, `upstream_unavailable`, `upstream_rejected`
+- Typed errors: `blank_value`, `ids_not_found`, `field_invalid`, `enum_invalid`, `query_parse_error`, `geo_invalid`, `sort_invalid`, `page_token_invalid`, `request_too_long`, `rate_limited`, `request_queue_full`, `retry_deadline_exceeded`, `upstream_timeout`, `upstream_unavailable`, `upstream_rejected`
 
 ---
 
 ### `clinicaltrials_get_study_record` <sub>tool</sub>
 
 - Full protocol record by `nctId`, with optional `locationLimit`, `outcomeLimit` / `referenceLimit`, and `nearLocation` (`lat`, `lon`, `radiusMi`) to bound and sort locations — none has an upper bound; a value past the list returns all of it, and `0` leaves that list out
-- `filtersApplied` reports upstream totals when a cap trims a list; `resultsSection` is replaced by `resultsSummary` counts. Typed errors: `study_not_found`, `rate_limited`, `retry_deadline_exceeded`, `upstream_timeout`, `upstream_unavailable`, `upstream_rejected`
+- `filtersApplied` reports upstream totals when a cap trims a list; `resultsSection` is replaced by `resultsSummary` counts. Typed errors: `study_not_found`, `rate_limited`, `request_queue_full`, `retry_deadline_exceeded`, `upstream_timeout`, `upstream_unavailable`, `upstream_rejected`
 
 ---
 
 ### `clinicaltrials_get_study_count` <sub>tool</sub>
 
 - Same query and filter surface as `clinicaltrials_search_studies`, returning only `totalCount` — no study data fetched
-- Typed errors: `blank_value`, `field_invalid`, `enum_invalid`, `query_parse_error`, `geo_invalid`, `request_too_long`, `rate_limited`, `retry_deadline_exceeded`, `upstream_timeout`, `upstream_unavailable`, `upstream_rejected`
+- Typed errors: `blank_value`, `field_invalid`, `enum_invalid`, `query_parse_error`, `geo_invalid`, `request_too_long`, `rate_limited`, `request_queue_full`, `retry_deadline_exceeded`, `upstream_timeout`, `upstream_unavailable`, `upstream_rejected`
 
 ---
 
@@ -96,14 +96,14 @@ Plugin installs load it from `skills/`; MCP clients that support the Skills exte
 
 - One or more PascalCase leaf `fields` (e.g. `OverallStatus`, `Phase`; index-only pieces such as `NumLocations` and `StudyFirstPostYear` count too, and so do record alt names such as `OVERALL-STATUS`; a group such as `LeadSponsor` is refused with its leaf pieces named, and so is a search area such as `ConditionSearch`) — returns each field's type and top values with study counts (capped at 250 by the API), or `min` / `max` / `avg` for numeric and date fields and `trueCount` / `falseCount` for booleans
 - STRING fields add their `longest` value; past 2,000 characters it is a preview flagged `truncated`, with the full `length` and a notice naming the `clinicaltrials_search_studies` call that returns the whole text. Free-text fields the API does not count distinct values on carry `uniqueValuesCounted: false`, marking their `uniqueValuesCount` of 0 as no count
-- `multiValued` flags fields whose per-value counts can sum above the study total, index-only pieces under a repeated node included (`LocationCountryCode`). When the field metadata is unavailable or does not list a field, the flag is absent and a `notice` names the field as not determined, to be treated as possibly repeated. Typed errors: `blank_value`, `field_invalid`, `request_too_long`, `rate_limited`, `retry_deadline_exceeded`, `upstream_timeout`, `upstream_unavailable`, `upstream_rejected`
+- `multiValued` flags fields whose per-value counts can sum above the study total, index-only pieces under a repeated node included (`LocationCountryCode`). When the field metadata is unavailable or does not list a field, the flag is absent and a `notice` names the field as not determined, to be treated as possibly repeated. Typed errors: `blank_value`, `field_invalid`, `request_too_long`, `rate_limited`, `request_queue_full`, `retry_deadline_exceeded`, `upstream_timeout`, `upstream_unavailable`, `upstream_rejected`
 
 ---
 
 ### `clinicaltrials_get_field_definitions` <sub>tool</sub>
 
-- Use `mode` to find PascalCase pieces by `query` (`search`, `limit` defaults to 20 with no upper bound), by dot-notation `path` (`drill`), or by section (`overview`). Use record pieces in `fields`, leaves in `advancedFilter` and `clinicaltrials_get_field_values`, and date or numeric leaves in `sort`. Drilling with `includeIndexedOnly` marks pieces such as `NumLocations` with `indexedOnly: true`. These work like other leaves except in search `fields`
-- Typed errors: `blank_value`, `mode_mismatch`, `mode_requires`, `path_not_found`, `rate_limited`, `retry_deadline_exceeded`, `upstream_timeout`, `upstream_unavailable`, `upstream_rejected`
+- Use `mode` to find PascalCase pieces by `query` (`search`, `limit` defaults to 20 with no upper bound), by `path` (`drill`, a dot-notation path or one piece name, case ignored), or by section (`overview`). Use record pieces in `fields`, leaves in `advancedFilter` and `clinicaltrials_get_field_values`, and date or numeric leaves in `sort`. Drilling with `includeIndexedOnly` marks pieces such as `NumLocations` with `indexedOnly: true`. These work like other leaves except in search `fields`
+- Typed errors: `blank_value`, `mode_mismatch`, `mode_requires`, `path_not_found`, `rate_limited`, `request_queue_full`, `retry_deadline_exceeded`, `upstream_timeout`, `upstream_unavailable`, `upstream_rejected`
 
 ---
 
@@ -113,7 +113,7 @@ Plugin installs load it from `skills/`; MCP clients that support the Skills exte
 - `summary` keeps every adverse-event group's totals in `eventGroups` (`deathsNumAffected` / `deathsNumAtRisk`, `seriousNumAffected` / `seriousNumAtRisk`, `otherNumAffected` / `otherNumAtRisk`, each absent when the study publishes none) and the participant-flow `groups` roster with every period's `milestones` (`type`, and per-group `achievements` of `groupId` and `numSubjects`); milestone comments, drop/withdraw reasons, and recruitment details stay in full mode
 - In `topEvents[].byGroup`, check `numAffected` and `numAtRisk` independently. A missing count renders as `?` and a reported zero as `0`
 - A study without posted results gets an entry with `hasResults: false` and, when its record lists RESULT-type references, `resultPublications` (`pmid`, `citation`, `retractions` of `pmid` and `source`) in registry order, the same in summary and full mode; BACKGROUND and DERIVED references are not included. `studiesWithoutResults` lists these studies, and each still has its entry in `results`
-- Per-study `fetchErrors` for requested IDs with no study on ClinicalTrials.gov, while any other failure — a failed batch request, a per-ID fetch that fails for another reason, a rate limit, the call's time budget, or a cancellation — ends the call with its own error; `canonicalNctId` when an alias ID resolves to another study. Typed errors: `blank_value`, `offset_not_applicable`, `rate_limited`, `retry_deadline_exceeded`, `upstream_timeout`, `upstream_unavailable`, `upstream_rejected`
+- Per-study `fetchErrors` for requested IDs with no study on ClinicalTrials.gov, while any other failure — a failed batch request, a per-ID fetch that fails for another reason, a rate limit, a full request queue, the call's time budget, or a cancellation — ends the call with its own error; `canonicalNctId` when an alias ID resolves to another study. Typed errors: `blank_value`, `offset_not_applicable`, `rate_limited`, `request_queue_full`, `retry_deadline_exceeded`, `upstream_timeout`, `upstream_unavailable`, `upstream_rejected`
 
 ---
 
@@ -123,7 +123,7 @@ Plugin installs load it from `skills/`; MCP clients that support the Skills exte
 - Each returned site keeps every contact it registers in `contacts[]` (`name`, `role`, `phone`, `phoneExt`, `email`, whichever the registry has), beside the study's central contacts (which carry the same keys, `role` and `phoneExt` among them)
 - `funnel` shows how a fuzzy condition match narrows by location, recruitment status (`statusMatched` only when `recruitingOnly` is true), then age, sex and any healthy-volunteer requirement. Review inclusion and exclusion criteria separately with `clinicaltrials_get_study_record`
 - With `location.near`, a study qualifies when one of its sites lies within `radiusMi` of the point, and each candidate returns its sites within the radius in any country, nearest first, each with `distanceMi` from the patient (the nearest measured site alone when none measures inside; the sites unmeasured when none publishes coordinates; one recruiting site is added when none of the sites listed recruits, or none is in `country` while a site there recruits, and it can lie past the radius). A `radiusMi` past 12,451 mi is sent as 12451, which reaches the same sites, and the notice says so. `near` echoes in the output, and `searchCriteria.geoFilter` carries the `distance(lat,lon,radiusMi)` value sent, so `clinicaltrials_search_studies` can replay the radius. `country` stays required and is still sent, but ClinicalTrials.gov matches it on any one site of the study, separately from the radius, so a candidate's sites in range can all lie across a border; `near` replaces `city` and `state`, which fail as `location_conflict` beside it
-- Typed errors: `blank_value`, `location_conflict`, `field_invalid`, `enum_invalid`, `query_parse_error`, `request_too_long`, `rate_limited`, `retry_deadline_exceeded`, `upstream_timeout`, `upstream_unavailable`, `upstream_rejected`
+- Typed errors: `blank_value`, `location_conflict`, `field_invalid`, `enum_invalid`, `query_parse_error`, `request_too_long`, `rate_limited`, `request_queue_full`, `retry_deadline_exceeded`, `upstream_timeout`, `upstream_unavailable`, `upstream_rejected`
 
 ---
 
@@ -131,7 +131,7 @@ Plugin installs load it from `skills/`; MCP clients that support the Skills exte
 
 - Full protocol record as `application/json`, with locations, secondary/other outcomes, and references each capped at 50 — fixed server-side, no arguments
 - Results data is replaced by `resultsSummary` counts; `truncated` and `filtersApplied` disclose what was capped, with `retrieval` naming the tools that fetch the full data
-- Typed errors: `study_not_found`, `rate_limited`, `retry_deadline_exceeded`, `upstream_timeout`, `upstream_unavailable`, `upstream_rejected`
+- Typed errors: `study_not_found`, `rate_limited`, `request_queue_full`, `retry_deadline_exceeded`, `upstream_timeout`, `upstream_unavailable`, `upstream_rejected`
 
 ---
 
@@ -147,7 +147,7 @@ Built on [`@cyanheads/mcp-ts-core`](https://github.com/cyanheads/mcp-ts-core): s
 ClinicalTrials.gov-specific:
 
 - Type-safe client for the [ClinicalTrials.gov REST API v2](https://clinicaltrials.gov/data-api/api) — public, no authentication or API keys required
-- Serialized request queue enforcing ClinicalTrials.gov's ~1 req/sec rate limit, with retry and exponential backoff on 408, 429, 500, 502, 503, and 504 responses, dropped or timed-out connections, an attempt's own timeout, and 200 bodies that are not the JSON the route serves (an HTML page, unparseable text, the wrong shape), all inside one 50-second budget per tool call or resource read — a hung upstream ends the call with a typed `retry_deadline_exceeded` error before an MCP client's 60-second request timeout. Any other status (the 400, 404, and 414 it translates itself aside), and a refused or unresolvable connection, is sent once and ends as `upstream_unavailable` (5xx other than 501, connection failures) or `upstream_rejected` (501, 3xx, other 4xx, an HTML page in place of the API's own 404), each with a reason code and no upstream body
+- Serialized request queue enforcing ClinicalTrials.gov's ~1 req/sec rate limit, with retry and exponential backoff on 408, 429, 500, 502, 503, and 504 responses, dropped or timed-out connections, an attempt's own timeout, and 200 bodies that are not the JSON the route serves (an HTML page, unparseable text, the wrong shape), all inside one 50-second budget per tool call or resource read — a hung upstream ends the call with a typed `retry_deadline_exceeded` error before an MCP client's 60-second request timeout. A request whose turn cannot come within its call's budget is refused at once, unsent, as `request_queue_full` with the seconds to wait in `retryAfter`; a retry refused that way ends with the reason of the attempt before it. Any other status (the 400, 404, and 414 it translates itself aside), and a refused or unresolvable connection, is sent once and ends as `upstream_unavailable` (5xx other than 501, connection failures) or `upstream_rejected` (501, 3xx, other 4xx, an HTML page in place of the API's own 404), each with a reason code and no upstream body
 - Auto-corrects field names passed to `fields`/`sort` (case, whitespace, legacy aliases like `RecruitmentStatus` → `OverallStatus`, a full path such as `protocolSection.statusModule.overallStatus` → `OverallStatus` in `fields`, a bare `relevance` → `@relevance` in `sort`) and the case of `AREA[…]` field names in `advancedFilter` and the query parameters (`AREA[overallstatus]` → `AREA[OverallStatus]`), index-only pieces and search areas included (`AREA[numlocations]`, `AREA[conditionsearch]`; `sort` takes the index-only counts such as `NumLocations` too; `clinicaltrials_get_field_values` also folds record alt names and index-only pieces, `overall-status` → `OverallStatus` and `numlocations` → `NumLocations`), and logs each correction
 - Geographic proximity search (`geoFilter` on search and count, `location.near` on eligibility) and nearest-site re-ranking, with no geocoding dependency
 - Excludes the "unknown" enrollment sentinel (`99999999`) from searches and counts by default; `includeUnknownEnrollment` brings it back

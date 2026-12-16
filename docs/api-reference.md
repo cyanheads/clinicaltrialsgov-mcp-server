@@ -37,7 +37,7 @@
 
 ### 3.1 Query Parameters (Essie search expressions)
 
-Each `query.*` parameter maps to a named **search area** -- a weighted set of fields searched using the Essie engine.
+Each `query.*` parameter maps to a named **search area** -- a weighted set of fields searched using the Essie engine. Every one takes the operators in section 15, `AREA[]` and `SEARCH[Location](…)` included: `SEARCH[Location](AREA[LocationCity]Seattle)` matches 11,449 studies in `query.cond` and in `query.spons` (2026-12-16).
 
 | Parameter       | Search Area        | Description                                     |
 | :-------------- | :----------------- | :---------------------------------------------- |
@@ -496,7 +496,7 @@ Direction: `:asc` (ascending) or `:desc` (descending). Default varies by field.
 
 ## 15. Filter Syntax -- `filter.advanced` and AREA[]
 
-The `filter.advanced` parameter accepts **Essie expressions** using the `AREA[]` operator to target specific fields.
+The `filter.advanced` parameter accepts **Essie expressions** using the `AREA[]` operator to target specific fields. The `query.*` parameters take the same expressions.
 
 ### Basic AREA Syntax
 
@@ -510,7 +510,7 @@ Example: `AREA[StudyType]INTERVENTIONAL`
 
 | Operator | Usage                          |
 | :------- | :----------------------------- |
-| `AND`    | Both conditions must match     |
+| `AND`    | Both conditions must match; binds before `OR` |
 | `OR`     | Either condition must match    |
 | `NOT`    | Negate the following condition |
 | `()`     | Grouping for precedence        |
@@ -520,6 +520,39 @@ Example:
 ```
 AREA[Phase]PHASE3 AND AREA[StudyType]INTERVENTIONAL AND AREA[OverallStatus]RECRUITING
 ```
+
+### Other Operators
+
+| Operator | Usage |
+| :------- | :---- |
+| `AREA[PieceName]` | Searches one field or search area |
+| `SEARCH[Location](…)` | Every term inside holds for one site. The scope is `Study` or `Location`; any other answers HTTP 400 |
+| `RANGE[min, max]` | Inclusive range on one date, numeric, or age field, so it follows an `AREA[]` |
+| `DISTANCE[lat,lon,radius]` | Radius around a point, after `AREA[LocationGeoPoint]` |
+| `MISSING` | After `AREA[]`, the studies that publish no value; alone, no study |
+| `ALL` | Every study, alone or after `AREA[]` |
+| `EXPANSION[…]`, short form `EXPAND[…]` | How far a term is widened by synonyms: `None` (1,027 studies for `melanoma` in `query.cond`), `Term` (3,757), or `Concept`, `Relaxation`, and `Lossy` (3,798 each, as with no operator). Another value answers HTTP 400 `Invalid expansion` |
+| `COVERAGE[…]`, short form `COVER[…]` | How much of the field a term must cover: `Contains`, `StartsWith`, `EndsWith`, `FullMatch` |
+| `TILT[PieceName]` | Biases ranking by a field. `TILT[StudyFirstPostDate]melanoma` matches 3,798 studies in `query.cond`, as `COVERAGE[Contains]melanoma` does |
+
+Operators are uppercase only: `all`, `Missing`, and `Expansion` are plain words, and `area[Condition]melanoma` is a parse error. `MIN` and `MAX` are plain words outside `RANGE[]`.
+
+### Terms and Quoting
+
+Counts are `query.cond` totals of 2026-12-16 unless another parameter is named.
+
+| Expression | Studies | Reading |
+| :--------- | ------: | :------ |
+| `asthma copd`, `asthma,copd`, `asthma AND copd` | 520 | A space or a comma joins words that must all match |
+| `heart attack`, `heart,attack` | 4,007 | Words joined by a space or a comma also match synonyms of the concept they name together |
+| `heart AND attack` | 306 | `AND` matches each word on its own |
+| `(asthma OR copd) AND children` | 916 | |
+| `asthma OR copd AND children`, `asthma OR copd children`, `asthma OR copd,children` | 5,340 | `AND`, written or implied, binds before `OR` |
+| `asthma or copd` | 60 | Lowercase `or` is a word |
+| `ALL` / `"ALL"` | 616,331 / 4,624 | Double quotes keep an operator word a term; `\ALL` does the same |
+| `HER2(+)` / `"HER2(+)"` | 0 / 4,104 | A `( )` group holding only symbols matches nothing |
+| `AREA[Condition]ALL` / `AREA[Condition]"ALL"` (`filter.advanced`) | 616,331 / 2,567 | The same after `AREA[]` |
+| `HER2[2+]` / `"HER2[2+]"` | HTTP 400 / 3 | A bracket that opens no operator's argument is a parse error unless quoted or backslash-escaped |
 
 ### RANGE Operator (dates and numbers)
 

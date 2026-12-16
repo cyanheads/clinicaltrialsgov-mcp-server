@@ -4,7 +4,7 @@ description: Gates and query syntax for the clinicaltrials_* tools over Clinical
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.4"
+  version: "1.5"
 ---
 
 ## Scope
@@ -57,7 +57,8 @@ The ClinicalTrials.gov registry as sponsors and investigators submit it: protoco
 
 | Expression | Matches |
 |:--|:--|
-| `AREA[Condition]breast cancer` | every word within that field, each widened by the registry's synonyms; quoting (`AREA[Condition]"breast cancer"`) keeps the words together but still matches synonyms such as Breast Neoplasms, and `AREA[Condition]EXPANSION[Term]"breast cancer"` drops them |
+| `AREA[Condition]breast cancer` | every word within that field, or a registry synonym of the concept the words name together (`heart attack` also matches Acute Myocardial Infarction); quoting (`AREA[Condition]"breast cancer"`) keeps the words together but still matches synonyms such as Breast Neoplasms, and `AREA[Condition]EXPANSION[Term]"breast cancer"` drops them |
+| `AREA[Condition]"ALL"`, `AREA[Condition]"HER2(+)"` | the term itself. Quote one that reads as syntax, here and in the free-text parameters: bare, `ALL` matches every study and `HER2(+)` none, with no error either way |
 | `AREA[StartDate]RANGE[2020-01-01, MAX]` | an inclusive range; `MIN` and `MAX` leave an end open; dates are yyyy-MM-dd. RANGE takes date, numeric, and age fields only (`StartDate`, `EnrollmentCount`, `MinimumAge`), and every other field a value. NCT IDs follow first-posting order, so bound an ID range as a `StudyFirstPostDate` window |
 | `AREA[MaximumAge]RANGE[MIN, 2 years]` | ages compared across units on a 7-day week, a 30-day month, and a 360-day year: `24 months` matches the same studies, and `6480 days` the same as `18 years`, while `6570 days` (18 calendar years) reads as 18.25 years |
 | `AREA[MaximumAge]MISSING` | studies that do not publish the field |

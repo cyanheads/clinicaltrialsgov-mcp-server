@@ -578,13 +578,6 @@ describe('comma- or pipe-joined fields reach upstream as separate names (#152)',
   });
 });
 
-/**
- * Every `nctIds` form get_study_results accepts, driven through the production
- * argument path — alias resolution, parse, and the representation repair that
- * decodes a JSON-stringified list — and read back from the batch request the
- * handler sends upstream (#154). `input.parse()` skips the alias stage, so the
- * `nctId` alias (#151) is only reachable here.
- */
 /** Form-driven clients send `""` for every field left empty. */
 describe('an exact empty string on an optional parameter reads as omitted (#233)', () => {
   /** One call on a service of its own, so a test comparing two never waits on the pacer. */
@@ -742,6 +735,13 @@ describe('an exact empty string on an optional parameter reads as omitted (#233)
   });
 });
 
+/**
+ * Every `nctIds` form get_study_results accepts, driven through the production
+ * argument path — alias resolution, parse, and the representation repair that
+ * decodes a JSON-stringified list — and read back from the batch request the
+ * handler sends upstream (#154). `input.parse()` skips the alias stage, so the
+ * `nctId` alias (#151) is only reachable here.
+ */
 describe('get_study_results nctIds forms reach upstream canonicalized (#154, #151)', () => {
   const forms = [
     ['a single ID', 'NCT03722472', 'NCT03722472'],

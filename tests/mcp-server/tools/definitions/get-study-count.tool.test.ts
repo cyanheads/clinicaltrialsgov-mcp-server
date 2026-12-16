@@ -370,13 +370,29 @@ describe('getStudyCount', () => {
       mockService.countStudies.mockResolvedValue(0);
     });
 
-    it.each(QUERY_PARAMS)('rejects an empty %s instead of counting the whole registry', (param) => {
-      const ctx = createMockContext({ errors: getStudyCount.errors });
-      return expectBlankValue(
-        getStudyCount.handler(getStudyCount.input!.parse({ [param]: '' }), ctx),
-        param,
-      );
-    });
+    // Form-driven clients send '' for a field left empty (#233).
+    it.each([...QUERY_PARAMS, 'advancedFilter', 'geoFilter', 'statusFilter', 'phaseFilter'])(
+      'reads an empty %s as omitted beside the filter that was set',
+      async (param) => {
+        const other = param === 'conditionQuery' ? 'titleQuery' : 'conditionQuery';
+        const ctx = createMockContext({ errors: getStudyCount.errors });
+        const omittedCtx = createMockContext({ errors: getStudyCount.errors });
+        await getStudyCount.handler(
+          getStudyCount.input!.parse({ [other]: 'obesity', [param]: '' }),
+          ctx,
+        );
+        await getStudyCount.handler(getStudyCount.input!.parse({ [other]: 'obesity' }), omittedCtx);
+
+        const [blankCall, omittedCall] = mockService.countStudies.mock.calls;
+        expect(blankCall![0]).toEqual(omittedCall![0]);
+        expect(Object.values(blankCall![0])).toContain('obesity');
+        expect(getEnrichment(ctx)).toEqual(getEnrichment(omittedCtx));
+        expect(getEnrichment(ctx).searchCriteria).toEqual({
+          [other]: 'obesity',
+          sentinelFilterActive: true,
+        });
+      },
+    );
 
     it.each(QUERY_PARAMS)('rejects a whitespace-only %s', (param) => {
       const ctx = createMockContext({ errors: getStudyCount.errors });
@@ -386,17 +402,14 @@ describe('getStudyCount', () => {
       );
     });
 
-    it.each(['', '   '])(
-      'rejects a blank advancedFilter (%j) instead of dropping the constraint',
-      async (advancedFilter) => {
-        const ctx = createMockContext({ errors: getStudyCount.errors });
-        await expectBlankValue(
-          getStudyCount.handler(getStudyCount.input!.parse({ advancedFilter }), ctx),
-          'advancedFilter',
-        );
-        expect(mockService.countStudies).not.toHaveBeenCalled();
-      },
-    );
+    it('rejects a whitespace-only advancedFilter instead of splicing it into the filter', async () => {
+      const ctx = createMockContext({ errors: getStudyCount.errors });
+      await expectBlankValue(
+        getStudyCount.handler(getStudyCount.input!.parse({ advancedFilter: '   ' }), ctx),
+        'advancedFilter',
+      );
+      expect(mockService.countStudies).not.toHaveBeenCalled();
+    });
 
     it('leaves a non-blank advancedFilter untouched', async () => {
       const ctx = createMockContext({ errors: getStudyCount.errors });
@@ -415,7 +428,7 @@ describe('getStudyCount', () => {
     it('never reaches the service when a query value is blank', async () => {
       const ctx = createMockContext({ errors: getStudyCount.errors });
       await expectBlankValue(
-        getStudyCount.handler(getStudyCount.input!.parse({ query: '' }), ctx),
+        getStudyCount.handler(getStudyCount.input!.parse({ query: ' ' }), ctx),
         'query',
       );
       expect(mockService.countStudies).not.toHaveBeenCalled();
@@ -534,6 +547,24 @@ describe('getStudyCount', () => {
       const shape = getStudyCount.input!.shape as Record<string, { description?: string }>;
       expect(shape.conditionQuery?.description).toContain('ConditionAncestorTerm');
       expect(shape.conditionQuery?.description).toMatch(/broader than/i);
+    });
+
+    // Every clause was checked against the live parser on 2026-12-16 (#235).
+    it.each([
+      ['search_studies', searchStudies],
+      ['get_study_count', getStudyCount],
+    ] as const)('%s states the query syntax once, in its own description (#235)', (_name, tool) => {
+      const rule =
+        'Query syntax, in query, the *Query parameters, and advancedFilter: words separated by spaces or `,` must all match, themselves or as a synonym of the concept they name together (heart attack also finds myocardial infarction); uppercase AND, OR, and NOT combine terms, AND binding before OR, and `( )` group them; `[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value, AREA[FieldName]RANGE[min, max], or SEARCH[Location](…), and a bracket anywhere else fails unless quoted or backslash-escaped. Double quotes keep a term from being read as syntax, so quote one that would be: "ALL" (bare, it matches every study) or "HER2(+)" (bare, it matches none).';
+      const shape = tool.input!.shape as Record<string, { description?: string }>;
+
+      expect(tool.description.split(rule)).toHaveLength(2);
+      for (const param of QUERY_PARAMS) {
+        expect(shape[param]?.description, param).not.toMatch(
+          /plain words|`\[ \]`|`\( \)`|`,`|stray bracket|RANGE\[|double quotes/i,
+        );
+      }
+      expect(shape.query?.description).toContain('AREA[Phase]PHASE2 is accepted in this parameter');
     });
   });
 
@@ -801,16 +832,13 @@ describe('getStudyCount', () => {
       expect(mockService.countStudies).not.toHaveBeenCalled();
     });
 
-    it.each(['', '   '])(
-      'answers a blank geoFilter (%j) with blank_value, not geo_invalid',
-      async (geoFilter) => {
-        const ctx = createMockContext({ errors: getStudyCount.errors });
-        await expect(
-          getStudyCount.handler(getStudyCount.input!.parse({ geoFilter }), ctx),
-        ).rejects.toMatchObject({ data: { reason: 'blank_value', param: 'geoFilter' } });
-        expect(mockService.countStudies).not.toHaveBeenCalled();
-      },
-    );
+    it('answers a whitespace-only geoFilter with blank_value, not geo_invalid', async () => {
+      const ctx = createMockContext({ errors: getStudyCount.errors });
+      await expect(
+        getStudyCount.handler(getStudyCount.input!.parse({ geoFilter: '   ' }), ctx),
+      ).rejects.toMatchObject({ data: { reason: 'blank_value', param: 'geoFilter' } });
+      expect(mockService.countStudies).not.toHaveBeenCalled();
+    });
 
     it('sends a radius at the cap as written, with no notice', async () => {
       const { sc } = await run({ geoFilter: CAPPED }, 5);

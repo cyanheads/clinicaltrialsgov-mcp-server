@@ -5,12 +5,22 @@
 
 import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
+import { runToolContract } from '@cyanheads/mcp-ts-core/testing/vitest';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ServerConfig } from '@/config/server-config.js';
+import { findEligible } from '@/mcp-server/tools/definitions/find-eligible.tool.js';
+import { getFieldDefinitions } from '@/mcp-server/tools/definitions/get-field-definitions.tool.js';
+import { getFieldValues } from '@/mcp-server/tools/definitions/get-field-values.tool.js';
+import { getStudy } from '@/mcp-server/tools/definitions/get-study.tool.js';
+import { getStudyCount } from '@/mcp-server/tools/definitions/get-study-count.tool.js';
+import { getStudyResults } from '@/mcp-server/tools/definitions/get-study-results.tool.js';
+import { searchStudies } from '@/mcp-server/tools/definitions/search-studies.tool.js';
+import { RECOVERY_HINTS } from '@/mcp-server/tools/utils/recovery-hints.js';
 import {
   type AreaRejection,
   ClinicalTrialsService,
   getClinicalTrialsService,
+  initClinicalTrialsService,
   isDistanceOperandRejection,
   parseAreaRejection,
   parseEnumRejection,
@@ -28,6 +38,7 @@ import {
   SEARCH_AREAS,
   STRUCT_PIECES,
 } from '../../helpers/area-metadata.js';
+import { readMarkdown } from '../../helpers/commonmark.js';
 import { expectLinearGrowth, LINE_BREAK_SHAPES } from '../../helpers/cpu-timing.js';
 import { nctIds as ids } from '../../helpers/nct-ids.js';
 
@@ -1711,6 +1722,59 @@ describe('ClinicalTrialsService', () => {
       }
     });
 
+    // Live-API bodies of 2026-12-16, each for the query beside it. The token set
+    // after `expecting` is what tells a missing term from an unclosed delimiter:
+    // `)` is in it only while a `(` is open.
+    it.each([
+      [
+        '(asthma "copd',
+        "token recognition error at: '\"copd'\nmissing ')' at '<EOF>'",
+        'Query syntax error: a double quote is opened and never closed.',
+      ],
+      [
+        'AREA[Condition]',
+        "mismatched input '<EOF>' expecting {'(', ',', 'NOT', 'SEARCH', 'AREA', StringLiteral, Term}",
+        'Query syntax error: the query ends where a term is still due, such as the value in AREA[FieldName]value.',
+      ],
+      [
+        '(a OR (b',
+        "mismatched input '<EOF>' expecting {'(', ')', ',', 'NOT', 'AND', 'OR', 'SEARCH', 'AREA', StringLiteral, Term}",
+        "Query syntax error: the query ends mid-expression, leaving a '(' unclosed.",
+      ],
+      [
+        'AND',
+        "extraneous input 'AND' expecting {<EOF>, '(', ',', 'NOT', 'SEARCH', 'AREA', StringLiteral, Term}",
+        "Query syntax error near 'AND'. AND and OR need a term on each side, and NOT one after it.",
+      ],
+      [
+        'asthma AND OR copd',
+        "extraneous input 'OR' expecting {'(', ',', 'NOT', 'SEARCH', 'AREA', StringLiteral, Term}",
+        "Query syntax error near 'OR'. AND and OR need a term on each side, and NOT one after it.",
+      ],
+      [
+        'asthma OR',
+        'inner bool query clause cannot be null',
+        "Query syntax error: inner bool query clause cannot be null, as when nothing follows an AND, OR, NOT, or '(', or an AREA[FieldName]value has no value.",
+      ],
+      [
+        // What `advancedFilter: "AREA[Phase]"` draws once wrapped in the service's own parentheses.
+        '(AREA[Phase]) AND (NOT AREA[EnrollmentCount]99999999)',
+        'inner bool query clause cannot be null',
+        "Query syntax error: inner bool query clause cannot be null, as when nothing follows an AND, OR, NOT, or '(', or an AREA[FieldName]value has no value.",
+      ],
+    ])('names what %j lacks, not an unrelated delimiter', async (queryCond, refusal, lead) => {
+      mockFetch.mockResolvedValue(
+        textResponse(`Error parsing query in Conditions or disease: ${refusal}`),
+      );
+      const err = (await service
+        .searchStudies({ queryCond }, queryParseErrorCtx())
+        .catch((e: unknown) => e)) as McpError;
+
+      expect(err.message.startsWith(`${lead} `), err.message).toBe(true);
+      expect(err.message).not.toContain('StringLiteral');
+      expect(err.data).toMatchObject({ reason: 'query_parse_error' });
+    });
+
     it('preserves an unrecognized upstream explanation instead of replacing it', async () => {
       // Live-API string for `SEARCH[Foo](…)` in query.cond. It matches no ANTLR
       // shape but says something specific — discarding it for a generic sentence
@@ -1742,13 +1806,19 @@ describe('ClinicalTrialsService', () => {
         .searchStudies({ queryCond: 'diabetes [bracket]' }, queryParseErrorCtx())
         .catch((e: unknown) => e)) as McpError;
 
-      expect(err.message).toContain('AREA[FieldName]value or RANGE[min, max] expression');
+      expect(err.message).toBe(
+        "Query syntax error near '['. `[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value, AREA[FieldName]RANGE[min, max], or SEARCH[Location](…), which the free-text params accept as well as advancedFilter; a bracket anywhere else fails unless quoted or backslash-escaped. Free-text fields otherwise take plain words plus AND, OR, NOT.",
+      );
       expect(err.literals).toEqual([
         'AREA[FieldName]value',
-        'RANGE[min, max]',
-        'AREA[…]',
-        'RANGE[…]',
+        'AREA[FieldName]RANGE[min, max]',
+        'SEARCH[Location](…)',
+        '"HER2[2+]"',
       ]);
+      // Each literal is quoted by the message or by the hint the tools declare.
+      for (const literal of err.literals ?? []) {
+        expect(`${err.message} ${RECOVERY_HINTS.query_parse_error}`).toContain(literal);
+      }
     });
 
     it('applies the same parse-error shaping to an alternate free-text param (conditionQuery parity, #83)', async () => {
@@ -2307,9 +2377,9 @@ describe('ClinicalTrialsService', () => {
     it.each([
       [0, [1500, 3000, 3750]],
       [0.5, [2000, 4000, 5000]],
-      [1, [2500, 5000, 6250]],
+      [1, [2500, 5000, 5000]],
     ])(
-      'backs off base × 2^(n−1), capped at maxBackoffMs, with ±25% jitter: Math.random() = %s',
+      'backs off base × 2^(n−1) with ±25% jitter, never past maxBackoffMs: Math.random() = %s',
       async (random, expected) => {
         const backingOff = new ClinicalTrialsService(testConfig, {
           ...fastOptions,
@@ -2374,15 +2444,17 @@ describe('ClinicalTrialsService', () => {
         manyRetries.searchStudies({}, createMockContext()),
       ).catch((e: unknown) => e)) as McpError;
 
-      expect(Date.now() - t0).toBe(50_000);
-      expect(err.code).toBe(JsonRpcErrorCode.Timeout);
-      expect(err.data).toEqual({
-        reason: 'retry_deadline_exceeded',
-        deadlineMs: 50_000,
-        path: '/studies',
-      });
-      // One attempt per 1 s request slot, until the budget runs out.
+      // One attempt per 1 s request slot. The 50th fails at 49 s, and the slot
+      // after it opens too late for another, so the request ends on that failure.
       expect(mockFetch).toHaveBeenCalledTimes(50);
+      expect(Date.now() - t0).toBeGreaterThanOrEqual(49_000);
+      expect(Date.now() - t0).toBeLessThan(49_100);
+      expect(err.code).toBe(JsonRpcErrorCode.ServiceUnavailable);
+      expect(err.data).toEqual({
+        path: '/studies',
+        lastError: 'Error: API returned JSON of an unexpected shape',
+        reason: 'upstream_unavailable',
+      });
     });
 
     it('does not retry an AbortError raised by the caller going away', async () => {
@@ -6408,7 +6480,7 @@ describe('ClinicalTrialsService', () => {
           );
 
           expect(err.message).toBe(
-            "Query syntax error: the query ends mid-expression, leaving a '(' or '[' unclosed. Every '(' needs a matching ')', and an AREA[…] or RANGE[…] expression needs its ']'. Free-text fields otherwise take plain words plus AND, OR, NOT.",
+            'Query syntax error: a double quote is opened and never closed. Free-text fields otherwise take plain words plus AND, OR, NOT.',
           );
           expect(err.data).toEqual({ reason: 'query_parse_error' });
           expect(reads()).toEqual([]);
@@ -8687,7 +8759,7 @@ describe('ClinicalTrialsService', () => {
         mockFetch.mockImplementation((url: string | URL, init?: RequestInit) => {
           const { pathname, searchParams } = new URL(String(url));
           if (pathname === '/v2/studies') {
-            return answerAfter(48_000, jsonResponse({ studies: [], totalCount: 3 }))();
+            return answerAfter(46_000, jsonResponse({ studies: [], totalCount: 3 }))();
           }
           if (pathname === '/v2/studies/metadata' && !searchParams.has('includeIndexedOnly')) {
             return Promise.resolve(jsonResponse(RECORD_METADATA));
@@ -8732,7 +8804,7 @@ describe('ClinicalTrialsService', () => {
           const { pathname, searchParams } = new URL(String(url));
           if (pathname === '/v2/studies') {
             return answerAfter(
-              48_000,
+              46_000,
               textResponse(
                 'Error parsing query in advanced filter: Unknown area name: `numlocation`',
               ),
@@ -8749,7 +8821,7 @@ describe('ClinicalTrialsService', () => {
           });
         });
 
-        // The 400 lands at 48 s; its did-you-mean waits on an index-only read
+        // The 400 lands at 46 s; its did-you-mean waits on an index-only read
         // that hangs past the call's budget, so the rejection is built at 50 s.
         const { err, at } = await failure(
           validating.countStudies({ filterAdvanced: 'AREA[numlocation]x' }, createMockContext()),
@@ -9381,6 +9453,882 @@ describe('ClinicalTrialsService', () => {
 
         expect(await call).toMatchObject({ code: JsonRpcErrorCode.RequestCancelled });
         expect(vi.getTimerCount()).toBe(0);
+      });
+    });
+
+    /**
+     * Every request waits its turn in this server's own queue, one start a
+     * second. A request whose turn cannot come in time for its call is refused
+     * when it asks for a place, and the refusal blames the queue, never
+     * ClinicalTrials.gov (#236). Requests are asserted by what went out and when.
+     */
+    describe('a place in the request queue (#236)', () => {
+      type Route = 'areas' | 'index' | 'index-only' | 'stats' | 'studies' | 'study';
+      interface Request {
+        /** Milliseconds from `serve` to the request's start. */
+        at: number;
+        init: RequestInit | undefined;
+        params: URLSearchParams;
+        route: Route;
+        term: string | null;
+      }
+      interface Outcome {
+        /** Milliseconds from the call to its end. */
+        at: number;
+        err?: McpError;
+        value?: unknown;
+      }
+
+      const page = () => jsonResponse({ studies: [], totalCount: 0 });
+
+      function routeOf({ pathname, searchParams }: URL): Route {
+        if (pathname.endsWith('/studies/search-areas')) return 'areas';
+        if (pathname.endsWith('/stats/field/values')) return 'stats';
+        if (pathname.endsWith('/studies/metadata')) {
+          return searchParams.has('includeIndexedOnly') ? 'index-only' : 'index';
+        }
+        return pathname.endsWith('/studies') ? 'studies' : 'study';
+      }
+
+      /** Every route answering at once, but where `rule` gives an answer of its own: an Error rejects. */
+      function serve(rule: (request: Request) => unknown = () => undefined): Request[] {
+        const sent: Request[] = [];
+        const origin = Date.now();
+        const answers: Record<Route, (url: URL) => unknown> = {
+          areas: () => jsonResponse(SEARCH_AREAS),
+          index: () => jsonResponse(RECORD_METADATA),
+          'index-only': () => jsonResponse(INDEXED_METADATA),
+          stats: () => jsonResponse([{ piece: 'OverallStatus', field: 'x', type: 'ENUM' }]),
+          studies: page,
+          study: ({ pathname }) =>
+            jsonResponse({
+              protocolSection: { identificationModule: { nctId: pathname.slice(-11) } },
+            }),
+        };
+        mockFetch.mockImplementation((target: string | URL, init?: RequestInit) => {
+          const url = new URL(String(target));
+          const request: Request = {
+            at: Date.now() - origin,
+            init,
+            params: url.searchParams,
+            route: routeOf(url),
+            term: url.searchParams.get('query.term'),
+          };
+          sent.push(request);
+          const answer = rule(request) ?? answers[request.route](url);
+          return answer instanceof Error ? Promise.reject(answer) : Promise.resolve(answer);
+        });
+        return sent;
+      }
+
+      /** No answer: the request fails only when its signal aborts. */
+      const hang = ({ init }: Request) =>
+        new Promise((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+            once: true,
+          });
+        });
+
+      function track(call: Promise<unknown>): Promise<Outcome> {
+        const origin = Date.now();
+        return call.then(
+          (value) => ({ at: Date.now() - origin, value }),
+          (err: McpError) => ({ at: Date.now() - origin, err }),
+        );
+      }
+
+      const count = (s: ClinicalTrialsService, queryTerm: string, ctx = createMockContext()) =>
+        track(s.countStudies({ queryTerm }, ctx));
+
+      /** `n` calls of one request each, asking in this order. */
+      const queue = (s: ClinicalTrialsService, n: number, name = 'ahead') =>
+        Array.from({ length: n }, (_, i) => count(s, `${name}${i}`));
+
+      /** `n` calls queued at once and one more every second, so whoever joins last always finds `n` ahead. */
+      function standing(s: ClinicalTrialsService, n: number): void {
+        queue(s, n);
+        for (let second = 1; second <= 60; second++) {
+          setTimeout(() => void count(s, `behind${second}`), second * 1000);
+        }
+      }
+
+      /** Each wait for a gap between two starts ends `lateMs` late, as on a busy event loop. */
+      function gapsRunLate(lateMs: number): () => void {
+        const onTime = globalThis.setTimeout;
+        const late = vi
+          .spyOn(globalThis, 'setTimeout')
+          .mockImplementation(((run: () => void, ms = 0) =>
+            onTime(run, ms > 100 && ms <= 1000 ? ms + lateMs : ms)) as typeof setTimeout);
+        return () => late.mockRestore();
+      }
+
+      const refused = (retryAfter: number, path = '/studies') => ({
+        code: JsonRpcErrorCode.RateLimited,
+        data: { path, reason: 'request_queue_full', retryAfter },
+      });
+
+      const make = (requestTimeoutMs = 120_000) =>
+        new ClinicalTrialsService(
+          { ...testConfig, requestTimeoutMs },
+          { ...fastOptions, validateFieldsLocally: true },
+        );
+
+      /** A service whose field index is loaded, its next slot open and the clock at a fresh origin. */
+      async function warm(): Promise<ClinicalTrialsService> {
+        const s = make();
+        serve();
+        await advanceUntilSettled(s.searchFieldDefinitions('status', 1, createMockContext()));
+        await vi.advanceTimersByTimeAsync(1000);
+        return s;
+      }
+
+      const terms = (n: number, name = 'ahead') =>
+        Array.from({ length: n }, (_, i) => `${name}${i}`);
+      const everySecond = (n: number) => Array.from({ length: n }, (_, i) => i * 1000);
+
+      describe('calls that fit', () => {
+        it('serves 50 calls made together, in arrival order, 1 s apart', async () => {
+          const sent = serve();
+
+          const outcomes = await advanceUntilSettled(Promise.all(queue(make(), 50)));
+
+          expect(outcomes.map((o) => o.at)).toEqual(everySecond(50));
+          expect(outcomes.every((o) => o.value === 0)).toBe(true);
+          expect(sent.map((r) => r.term)).toEqual(terms(50));
+          expect(vi.getTimerCount()).toBe(0);
+        });
+
+        it('sends a request whose slot is open however little of the budget is left', async () => {
+          const sent = serve((request) =>
+            request.term === 'slow' ? answerAfter(49_700, page())() : hang(request),
+          );
+          const s = make();
+          const ctx = createMockContext();
+
+          const slow = await advanceUntilSettled(count(s, 'slow', ctx));
+          const last = await advanceUntilSettled(count(s, 'last', ctx));
+
+          expect(slow.value).toBe(0);
+          expect(sent.map((r) => [r.term, r.at])).toEqual([
+            ['slow', 0],
+            ['last', 49_700],
+          ]);
+          expect(last).toMatchObject({
+            at: 300,
+            err: { code: JsonRpcErrorCode.Timeout, data: { ...deadline, path: '/studies' } },
+          });
+        });
+
+        it('sends a retry that still has its place, and answers with it', async () => {
+          let tries = 0;
+          const sent = serve((request) =>
+            request.term === 'subject' && ++tries === 1 ? jsonResponse(null, 503) : undefined,
+          );
+          const s = make();
+
+          const subject = count(s, 'subject');
+          const others = queue(s, 40);
+          const outcome = await advanceUntilSettled(subject);
+          await advanceUntilSettled(Promise.all(others));
+
+          expect(outcome).toMatchObject({ at: 41_000, value: 0 });
+          expect(sent.filter((r) => r.term === 'subject').map((r) => r.at)).toEqual([0, 41_000]);
+        });
+
+        it('ends a cancelled wait behind a full queue as RequestCancelled, spending no gap', async () => {
+          const sent = serve();
+          const s = make();
+          const controller = new AbortController();
+
+          const ahead = queue(s, 48);
+          const leaving = count(s, 'leaving', createMockContext({ signal: controller.signal }));
+          const last = count(s, 'last');
+          await vi.advanceTimersByTimeAsync(500);
+          controller.abort();
+
+          expect(await leaving).toMatchObject({
+            at: 500,
+            err: { code: JsonRpcErrorCode.RequestCancelled },
+          });
+          await advanceUntilSettled(Promise.all([...ahead, last]));
+          expect(sent.map((r) => r.term)).toEqual([...terms(48), 'last']);
+          expect(sent.map((r) => r.at)).toEqual(everySecond(49));
+        });
+      });
+
+      describe('a request that cannot be served in time', () => {
+        it.each([60, 200])('is each one past the 50 that fit, of %i at once', async (calls) => {
+          const sent = serve();
+          // The server's own settings, retries and backoff included.
+          const s = new ClinicalTrialsService({ ...testConfig, requestTimeoutMs: 30_000 });
+
+          const outcomes = await advanceUntilSettled(Promise.all(queue(s, calls)));
+
+          expect(sent.map((r) => r.term)).toEqual(terms(50));
+          expect(sent.map((r) => r.at)).toEqual(everySecond(50));
+          expect(outcomes.slice(0, 50).every((o) => o.value === 0)).toBe(true);
+          for (const { at, err } of outcomes.slice(50)) {
+            expect(at).toBe(0);
+            expect(err).toMatchObject(refused(50));
+            // Nothing else: the pacer's own reason and queue figures stay off the wire.
+            expect(err?.data).toEqual(refused(50).data);
+            expect(err?.message).toContain("This server's own request queue is full");
+            expect(err?.message).toContain('this request was not sent');
+            expect(err?.message).not.toContain('ClinicalTrials.gov');
+          }
+        });
+
+        it('succeeds when every refused call waits retryAfter and asks again', async () => {
+          serve();
+          const s = make();
+          const first = queue(s, 60);
+          const turnedAway = await advanceUntilSettled(Promise.all(first.slice(50)));
+
+          const waits = turnedAway.map((o) => Number(o.err?.data?.retryAfter) * 1000);
+          expect(waits).toEqual(Array(10).fill(50_000));
+          await vi.advanceTimersByTimeAsync(50_000);
+          const again = await advanceUntilSettled(Promise.all(queue(s, 10, 'again')));
+
+          expect(again.map((o) => [o.at, o.value])).toEqual(everySecond(10).map((at) => [at, 0]));
+        });
+
+        it('is one whose wait would leave under 500 ms of the budget for the answer', async () => {
+          const sent = serve();
+          const s = make();
+
+          // The 51st place opens at 50 s: 499 ms before the first call's budget
+          // ends, 500 ms before the second's.
+          const ahead = queue(s, 50);
+          await vi.advanceTimersByTimeAsync(499);
+          const tooLate = count(s, 'too late');
+          await vi.advanceTimersByTimeAsync(1);
+          const inTime = count(s, 'in time');
+          const outcomes = await advanceUntilSettled(Promise.all([tooLate, inTime]));
+          await advanceUntilSettled(Promise.all(ahead));
+
+          expect(outcomes).toMatchObject([
+            { at: 0, err: refused(50) },
+            { at: 49_500, value: 0 },
+          ]);
+          expect(sent.slice(50).map((r) => [r.term, r.at])).toEqual([['in time', 50_000]]);
+        });
+
+        it('keeps serving one call a second when calls arrive faster, refusing the rest on arrival', async () => {
+          const sent = serve();
+          const s = new ClinicalTrialsService({ ...testConfig, requestTimeoutMs: 30_000 });
+          const arriving: Promise<Outcome>[] = [];
+          for (let i = 0; i < 300; i++) {
+            setTimeout(() => arriving.push(count(s, `${i}`)), i * 400);
+          }
+          await vi.advanceTimersByTimeAsync(300 * 400);
+          const outcomes = await advanceUntilSettled(Promise.all(arriving));
+
+          const served = outcomes.filter((o) => o.value === 0);
+          const turnedAway = outcomes.filter((o) => o.err !== undefined);
+          expect(outcomes).toHaveLength(300);
+          expect(served).toHaveLength(sent.length);
+          expect(sent.map((r) => r.at)).toEqual(everySecond(sent.length));
+          const order = sent.map((r) => Number(r.term));
+          expect(order).toEqual([...order].sort((a, b) => a - b));
+          expect(Math.max(...served.map((o) => o.at))).toBeLessThanOrEqual(BUDGET_MS - 500);
+          expect(turnedAway.length).toBeGreaterThan(100);
+          for (const { at, err } of turnedAway) {
+            expect(at).toBe(0);
+            expect(err?.data).toEqual(refused(50).data);
+          }
+        });
+
+        it('is still refused, never blamed on ClinicalTrials.gov, when late timers push its place past its call', async () => {
+          const sent = serve();
+          const restore = gapsRunLate(1);
+          try {
+            const s = make();
+            const ahead = queue(s, 50);
+            await vi.advanceTimersByTimeAsync(500);
+            const late = count(s, 'late');
+            // The refusal and the end of the budget fall due in one stalled turn
+            // of the event loop, before either is read.
+            await vi.advanceTimersByTimeAsync(49_499);
+            vi.advanceTimersByTime(1000);
+
+            expect(await late).toMatchObject({ err: refused(1) });
+            await advanceUntilSettled(Promise.all(ahead));
+          } finally {
+            restore();
+          }
+          expect(sent.map((r) => r.term)).toEqual(terms(50));
+        });
+      });
+
+      describe('a retry that cannot be served in time', () => {
+        const outage = (lastError: string, lastStatus?: number) => ({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          data: {
+            path: '/studies',
+            lastError,
+            ...(lastStatus === undefined ? {} : { lastStatus }),
+            reason: 'upstream_unavailable',
+          },
+        });
+        const gateway = (status: number) => ({
+          code: JsonRpcErrorCode.Timeout,
+          data: {
+            path: '/studies',
+            lastError: `Error: HTTP ${status}`,
+            lastStatus: status,
+            reason: 'upstream_timeout',
+          },
+        });
+        const limited = {
+          code: JsonRpcErrorCode.RateLimited,
+          data: { path: '/studies', lastError: 'Error: HTTP 429', reason: 'rate_limited' },
+        };
+        /** What the attempt met, its answer, the code and data it earns, and the words that name it. */
+        type Ended = [
+          string,
+          (request: Request) => unknown,
+          { code: JsonRpcErrorCode; data: Record<string, unknown> },
+          string,
+        ];
+        const dropped = [
+          'ECONNRESET',
+          'ETIMEDOUT',
+          'UND_ERR_SOCKET',
+          'UND_ERR_CONNECT_TIMEOUT',
+        ].flatMap((code): Ended[] => [
+          [`Bun's ${code}`, () => bunFetchError(code), outage(code), code],
+          [`Node's ${code}`, () => nodeFetchError(code), outage(code), code],
+        ]);
+
+        it.each<Ended>([
+          ['a 408', () => jsonResponse(null, 408), gateway(408), 'HTTP 408'],
+          ['a 429', () => jsonResponse(null, 429), limited, 'HTTP 429'],
+          ['a 500', () => jsonResponse(null, 500), outage('Error: HTTP 500', 500), 'HTTP 500'],
+          ['a 502', () => jsonResponse(null, 502), outage('Error: HTTP 502', 502), 'HTTP 502'],
+          ['a 503', () => jsonResponse(null, 503), outage('Error: HTTP 503', 503), 'HTTP 503'],
+          ['a 504', () => jsonResponse(null, 504), gateway(504), 'HTTP 504'],
+          [
+            'an HTML page in a 200',
+            () => htmlResponse('<html></html>'),
+            outage('Error: API returned HTML instead of JSON'),
+            'HTML instead of JSON',
+          ],
+          [
+            'a 200 that does not parse',
+            () => ({ ...textResponse('{"studies":[', 200), ok: true }),
+            outage('Error: API returned a body that is not JSON'),
+            'a body that is not JSON',
+          ],
+          [
+            'a 200 of the wrong shape',
+            () => jsonResponse({}),
+            outage('Error: API returned JSON of an unexpected shape'),
+            'JSON of an unexpected shape',
+          ],
+          [
+            'its own timeout',
+            hang,
+            {
+              code: JsonRpcErrorCode.Timeout,
+              data: {
+                path: '/studies',
+                lastError: 'TimeoutError',
+                timeoutMs: 2000,
+                reason: 'upstream_timeout',
+              },
+            },
+            '2000 ms',
+          ],
+          ...dropped,
+        ])('ends at once for the reason of %s', async (_label, answer, ending, named) => {
+          const sent = serve((request) =>
+            request.term === 'subject' ? answer(request) : undefined,
+          );
+          const s = make(2000);
+
+          const subject = count(s, 'subject');
+          const others = queue(s, 49);
+          const { at, err } = await advanceUntilSettled(subject);
+          await advanceUntilSettled(Promise.all(others));
+
+          expect(sent.filter((r) => r.term === 'subject')).toHaveLength(1);
+          // The attempt's own time, then the one backoff of at most 62.5 ms.
+          expect(at).toBeLessThanOrEqual((answer === hang ? 2000 : 0) + 63);
+          expect(err?.code).toBe(ending.code);
+          expect(err?.data).toEqual(ending.data);
+          expect(err?.message).toContain(named);
+          expect(err?.message).toContain("this server's own request queue");
+          expect(err?.message).not.toMatch(/retries|every attempt|\b[03] retr/);
+        });
+
+        it('takes the reason of the last attempt that ran, not the first', async () => {
+          const statuses = [503, 429];
+          const sent = serve((request) =>
+            request.term === 'subject' ? jsonResponse(null, statuses.shift()) : undefined,
+          );
+          const s = make();
+
+          const subject = count(s, 'subject');
+          const first = queue(s, 3);
+          await vi.advanceTimersByTimeAsync(100);
+          const rest = queue(s, 45, 'later');
+          const { at, err } = await advanceUntilSettled(subject);
+          await advanceUntilSettled(Promise.all([...first, ...rest]));
+
+          expect(sent.filter((r) => r.term === 'subject').map((r) => r.at)).toEqual([0, 4000]);
+          expect(at).toBeLessThanOrEqual(4063);
+          expect(err).toMatchObject(limited);
+          expect(err?.message).not.toMatch(/retries/);
+        });
+
+        it('keeps that reason when late timers push its place past its call', async () => {
+          const jitter = vi.spyOn(Math, 'random').mockReturnValue(0.5);
+          const restore = gapsRunLate(11);
+          try {
+            const sent = serve((request) =>
+              request.term === 'subject' ? jsonResponse(null, 503) : undefined,
+            );
+            const s = make();
+            const subject = count(s, 'subject');
+            const others = queue(s, 48);
+            await vi.advanceTimersByTimeAsync(49_499);
+            vi.advanceTimersByTime(1000);
+
+            expect(await subject).toMatchObject({ err: outage('Error: HTTP 503', 503) });
+            await advanceUntilSettled(Promise.all(others));
+            expect(sent.filter((r) => r.term === 'subject')).toHaveLength(1);
+          } finally {
+            restore();
+            jitter.mockRestore();
+          }
+        });
+      });
+
+      describe('a reference read behind the queue', () => {
+        it('checks the names of a search that joins a field-index read queued before it', async () => {
+          const sent = serve();
+          const s = make();
+
+          const ahead = queue(s, 55);
+          const opener = track(
+            s.searchStudies({ queryTerm: 'opener', fields: ['NCTId'] }, createMockContext()),
+          );
+          await vi.advanceTimersByTimeAsync(15_000);
+          const joiner = await advanceUntilSettled(
+            track(
+              s.searchStudies(
+                { queryTerm: 'joiner', fields: ['overallstatus'] },
+                createMockContext(),
+              ),
+            ),
+          );
+          await advanceUntilSettled(Promise.all(ahead));
+
+          expect(await opener).toMatchObject({ at: 0, err: refused(50, '/studies/metadata') });
+          expect(joiner.err).toBeUndefined();
+          expect(
+            sent.filter((r) => r.term === 'joiner').map((r) => [r.at, r.params.get('fields')]),
+          ).toEqual([[51_000, 'OverallStatus']]);
+        });
+
+        /** Every call that reads the index first, its names in a spelling the index corrects. */
+        const indexed: [string, (s: ClinicalTrialsService) => Promise<unknown>][] = [
+          [
+            'fields',
+            (s) =>
+              s.searchStudies(
+                { queryTerm: 'subject', fields: ['overallstatus'] },
+                createMockContext(),
+              ),
+          ],
+          [
+            'sort',
+            (s) =>
+              s.searchStudies(
+                { queryTerm: 'subject', sort: 'lastupdatepostdate:desc' },
+                createMockContext(),
+              ),
+          ],
+          ['value statistics', (s) => s.getFieldValues(['overallstatus'], createMockContext())],
+          ['a field search', (s) => s.searchFieldDefinitions('status', 5, createMockContext())],
+          ['AREA[] names', (s) => s.getAreaIndex(createMockContext())],
+          ['the page cap', (s) => s.classifyProjection(['protocolsection'], createMockContext())],
+        ];
+
+        it.each(indexed)('ends the call when the queue refuses it: %s', async (_label, call) => {
+          const sent = serve();
+          const s = make();
+          const ahead = queue(s, 50);
+
+          const outcome = await advanceUntilSettled(track(call(s)));
+          await advanceUntilSettled(Promise.all(ahead));
+
+          expect(outcome).toMatchObject({ at: 0, err: refused(50, '/studies/metadata') });
+          expect(sent.map((r) => r.term)).toEqual(terms(50));
+        });
+
+        it.each(indexed)(
+          'answers a joined call with budget left when its opener is refused: %s',
+          async (_label, call) => {
+            const sent = serve();
+            const restore = gapsRunLate(1);
+            try {
+              const s = make();
+              const ahead = queue(s, 50);
+              await vi.advanceTimersByTimeAsync(500);
+              const opener = track(
+                s.searchStudies({ queryTerm: 'opener', fields: ['NCTId'] }, createMockContext()),
+              );
+              await vi.advanceTimersByTimeAsync(15_000);
+              const joiner = track(call(s));
+              await advanceUntilSettled(Promise.all([...ahead, opener, joiner]));
+
+              expect(await opener).toMatchObject({ err: refused(1, '/studies/metadata') });
+              expect((await joiner).err).toBeUndefined();
+            } finally {
+              restore();
+            }
+            expect(sent.slice(0, 50).map((r) => r.term)).toEqual(terms(50));
+            // One read for the joiner, asked for after the opener's was refused.
+            expect(sent.filter((r) => r.route === 'index')).toHaveLength(1);
+            expect(sent[50]?.route).toBe('index');
+          },
+        );
+
+        it('reads the index afresh for the next call after a refusal', async () => {
+          const sent = serve();
+          const s = make();
+          await Promise.all([
+            advanceUntilSettled(Promise.all(queue(s, 50))),
+            track(s.searchStudies({ fields: ['overallstatus'] }, createMockContext())),
+          ]);
+          await vi.advanceTimersByTimeAsync(1000);
+
+          await advanceUntilSettled(
+            s.searchStudies({ queryTerm: 'next', fields: ['overallstatus'] }, createMockContext()),
+          );
+
+          expect(sent.slice(50).map((r) => [r.route, r.params.get('fields')])).toEqual([
+            ['index', null],
+            ['studies', 'OverallStatus'],
+          ]);
+        });
+
+        /** A second-tier read is the second request of a call that first waited for the index. */
+        it.each([
+          [
+            'a sort',
+            (s: ClinicalTrialsService) =>
+              s.searchStudies(
+                { queryTerm: 'subject', sort: 'numlocations:desc' },
+                createMockContext(),
+              ),
+          ],
+          [
+            'value statistics',
+            (s: ClinicalTrialsService) => s.getFieldValues(['numlocations'], createMockContext()),
+          ],
+          [
+            'AREA[] names',
+            async (s: ClinicalTrialsService) =>
+              (await s.getAreaIndex(createMockContext()))?.extended?.(),
+          ],
+        ])('waits only as long as the call that starts it: %s', async (_label, call) => {
+          const sent = serve();
+          const s = make();
+          standing(s, 30);
+
+          const outcome = await advanceUntilSettled(track(call(s)));
+
+          // The index arrives at 30 s, with 30 more ahead and 20 s of budget left.
+          expect(outcome).toMatchObject({ at: 30_000, err: refused(31, '/studies/metadata') });
+          expect(sent.filter((r) => r.route !== 'studies').map((r) => r.route)).toEqual(['index']);
+          expect(sent.some((r) => r.term === 'subject')).toBe(false);
+        });
+
+        it('asks again on a joined call’s own budget for a read refused on its opener’s', async () => {
+          const sent = serve();
+          const s = make();
+          const ahead = queue(s, 36);
+          const search = (queryTerm: string) =>
+            track(s.searchStudies({ queryTerm, sort: 'numlocations:desc' }, createMockContext()));
+          const opener = search('opener');
+          await vi.advanceTimersByTimeAsync(1000);
+          const behind = queue(s, 14, 'behind');
+          await vi.advanceTimersByTimeAsync(24_000);
+          const joiner = search('joiner');
+
+          await advanceUntilSettled(Promise.all([...ahead, ...behind, opener, joiner]));
+
+          // Both hold the index at 36 s, with 14 requests ahead: 14 s of the
+          // opener's budget is left and 39 s of the joiner's.
+          expect(await opener).toMatchObject({
+            at: 36_000,
+            err: refused(15, '/studies/metadata'),
+          });
+          expect(await joiner).toMatchObject({ at: 28_000, value: { studies: [] } });
+          expect(sent.slice(-3).map((r) => [r.at, r.route, r.term, r.params.get('sort')])).toEqual([
+            [51_000, 'index-only', null, null],
+            [52_000, 'areas', null, null],
+            [53_000, 'studies', 'joiner', 'NumLocations:desc'],
+          ]);
+        });
+
+        it('refuses only the opener of a second-tier read that calls with budget left share', async () => {
+          initClinicalTrialsService();
+          const s = getClinicalTrialsService();
+          serve();
+          await advanceUntilSettled(s.searchFieldDefinitions('status', 1, createMockContext()));
+          await vi.advanceTimersByTimeAsync(1000);
+          const sent = serve();
+          const restore = gapsRunLate(1);
+          try {
+            const ahead = queue(s, 50);
+            await vi.advanceTimersByTimeAsync(500);
+            const opener = runToolContract(getFieldValues, { fields: ['numlocations'] });
+            await vi.advanceTimersByTimeAsync(15_000);
+            const [values, search, raw, again] = await advanceUntilSettled(
+              Promise.all([
+                opener,
+                runToolContract(searchStudies, { query: 'subject', sort: 'numlocations:desc' }),
+                track(s.getFieldValues(['numlocations'], createMockContext())),
+                track(s.getFieldValues(['numlocations'], createMockContext())),
+              ]),
+            );
+            await advanceUntilSettled(Promise.all(ahead));
+
+            // 2 s: the search's other second-tier read is still in the queue.
+            expect(values.structuredContent).toMatchObject({
+              error: {
+                code: JsonRpcErrorCode.RateLimited,
+                data: {
+                  ...refused(2, '/studies/metadata').data,
+                  recovery: { hint: RECOVERY_HINTS.request_queue_full },
+                  retryable: true,
+                },
+              },
+            });
+            expect(search.isError).toBeFalsy();
+            expect([raw.err, again.err]).toEqual([undefined, undefined]);
+            expect(sent.filter((r) => r.route === 'index-only')).toHaveLength(1);
+            expect(
+              sent.filter((r) => r.route === 'studies').map((r) => [r.term, r.params.get('sort')]),
+            ).toEqual([...terms(50).map((t) => [t, null]), ['subject', 'NumLocations:desc']]);
+          } finally {
+            restore();
+          }
+        });
+
+        it('still fails open when the read was sent and failed', async () => {
+          const sent = serve((request) =>
+            request.route === 'index' ? jsonResponse(null, 503) : undefined,
+          );
+          const s = make();
+          const ahead = queue(s, 10);
+
+          const outcome = await advanceUntilSettled(
+            track(
+              s.searchStudies(
+                { queryTerm: 'subject', fields: ['overallstatus'] },
+                createMockContext(),
+              ),
+            ),
+          );
+          await Promise.all(ahead);
+
+          expect(outcome.err).toBeUndefined();
+          expect(sent.slice(10).map((r) => [r.at, r.route, r.params.get('fields')])).toEqual([
+            [10_000, 'index', null],
+            [11_000, 'studies', 'overallstatus'],
+          ]);
+        });
+
+        it('refuses a field search whose own read, after the shared one failed, has no place', async () => {
+          const sent = serve((request) =>
+            request.route === 'index' ? jsonResponse(null, 503) : undefined,
+          );
+          const s = make();
+          standing(s, 40);
+
+          const outcome = await advanceUntilSettled(
+            track(s.searchFieldDefinitions('status', 5, createMockContext())),
+          );
+
+          expect(outcome).toMatchObject({ at: 40_000, err: refused(41, '/studies/metadata') });
+          expect(sent.filter((r) => r.route === 'index')).toHaveLength(1);
+        });
+      });
+
+      describe('a lookup that only words a suggestion', () => {
+        const parseError = (cause: string) => `Error parsing query in advanced filter: ${cause}`;
+        const PHASES = '`protocolSection.designModule.phases`';
+        const NCT_ID = 'protocolSection.identificationModule.nctId';
+
+        it.each([
+          ['an unknown name', 'Unknown area name: `numlocation`', 'field_invalid'],
+          ['an enum value', `Allowed values for enum field ${PHASES} are \`NA\``, 'enum_invalid'],
+          ['a RANGE[]', `RANGE is not supported for nct field ${NCT_ID}`, 'field_invalid'],
+          ['a DISTANCE[]', `DISTANCE is not supported for nct field ${NCT_ID}`, 'field_invalid'],
+        ])('refused, leaves the rejection of %s standing', async (_label, cause, reason) => {
+          const sent = serve((request) =>
+            request.term === 'subject' ? textResponse(parseError(cause)) : undefined,
+          );
+          const s = make();
+
+          const subject = count(s, 'subject');
+          const others = queue(s, 49);
+          const outcome = await advanceUntilSettled(subject);
+          await advanceUntilSettled(Promise.all(others));
+
+          expect(outcome).toMatchObject({
+            at: 0,
+            err: { code: JsonRpcErrorCode.ValidationError, data: { reason } },
+          });
+          expect(sent.map((r) => r.route)).toEqual(Array(50).fill('studies'));
+        });
+
+        it('keeps the suggestions of the tier it could read when the queue refuses the next', async () => {
+          const s = await warm();
+          serve((request) =>
+            request.term === 'subject'
+              ? textResponse(parseError('Unknown area name: `OverallStatuses`'))
+              : undefined,
+          );
+
+          const subject = count(s, 'subject');
+          const others = queue(s, 49);
+          const outcome = await advanceUntilSettled(subject);
+          await advanceUntilSettled(Promise.all(others));
+
+          expect(outcome).toMatchObject({
+            at: 0,
+            err: {
+              data: {
+                reason: 'field_invalid',
+                suggestions: { OverallStatuses: expect.arrayContaining(['OverallStatus']) },
+              },
+            },
+          });
+        });
+      });
+
+      describe('through the tools, at the default settings', () => {
+        const eligible = {
+          age: 55,
+          sex: 'ALL' as const,
+          conditions: ['diabetes'],
+          location: { country: 'United States' },
+        };
+        /** One call of each tool, every name in a spelling the field index corrects. */
+        const tools: ((i: number) => ReturnType<typeof runToolContract>)[] = [
+          (i) => runToolContract(getStudyCount, { query: `q${i}` }),
+          (i) => runToolContract(searchStudies, { query: `q${i}`, fields: ['overallstatus'] }),
+          () => runToolContract(getStudy, { nctId: 'NCT03722472' }),
+          () => runToolContract(getStudyResults, { nctIds: ['NCT03722472', 'NCT05956821'] }),
+          () => runToolContract(getFieldValues, { fields: ['overallstatus'] }),
+          () => runToolContract(getFieldDefinitions, { mode: 'search', query: 'status' }),
+          () => runToolContract(findEligible, eligible),
+        ];
+
+        interface Failure {
+          code: number;
+          data: Record<string, unknown>;
+          message: string;
+        }
+        const failureOf = (result: Awaited<ReturnType<typeof runToolContract>>) =>
+          result.isError ? (result.structuredContent as { error: Failure }).error : undefined;
+
+        it.each([
+          ['a cold process', false],
+          ['a process with its field index loaded', true],
+        ])('answers or refuses each of 200 calls at once, on %s', async (_label, loaded) => {
+          initClinicalTrialsService();
+          if (loaded) {
+            serve();
+            await advanceUntilSettled(
+              getClinicalTrialsService().searchFieldDefinitions('status', 1, createMockContext()),
+            );
+            await vi.advanceTimersByTimeAsync(1000);
+          }
+          const sent = serve();
+          const origin = Date.now();
+
+          const outcomes = await advanceUntilSettled(
+            Promise.all(
+              Array.from({ length: 200 }, async (_, i) => {
+                const result = await tools[i % tools.length]!(i);
+                return { at: Date.now() - origin, result };
+              }),
+            ),
+          );
+
+          expect(sent.map((r) => r.at)).toEqual(everySecond(sent.length));
+          expect(sent).toHaveLength(50);
+          // No name leaves unchecked, whatever the queue did to the read behind it.
+          expect(sent.map((r) => r.params.get('fields'))).not.toContain('overallstatus');
+          const answered = outcomes.filter((o) => !o.result.isError);
+          const turnedAway = outcomes.filter((o) => o.result.isError);
+          expect(answered.length).toBeGreaterThan(30);
+          expect(turnedAway.length).toBeGreaterThan(100);
+          const asked = new Set([0, ...sent.map((r) => r.at)]);
+          for (const { at, result } of turnedAway) {
+            const { code, data, message } = failureOf(result)!;
+            // Refused as it asked — on arrival, or as the request before it was
+            // answered — and told the seconds until the queue of 50 has drained.
+            expect(asked.has(at)).toBe(true);
+            expect(code).toBe(JsonRpcErrorCode.RateLimited);
+            expect(data).toEqual({
+              path: expect.stringMatching(/^\/st/),
+              reason: 'request_queue_full',
+              recovery: { hint: RECOVERY_HINTS.request_queue_full },
+              retryAfter: 50 - at / 1000,
+              retryable: true,
+            });
+            const text = readMarkdown((result.content as { text: string }[])[0]!.text);
+            expect(text).toContain(message);
+            expect(text).toContain(`Recovery: ${RECOVERY_HINTS.request_queue_full}`);
+            expect(text).toContain(
+              `(reason request_queue_full · retryable · retry after ${data.retryAfter})`,
+            );
+          }
+        });
+
+        /** Calls of several requests, the first of which is served. */
+        const chains: [string, Route, () => ReturnType<typeof runToolContract>][] = [
+          [
+            'the first count of clinicaltrials_find_eligible',
+            'studies',
+            () => runToolContract(findEligible, eligible),
+          ],
+          [
+            'the batch clinicaltrials_get_study_results re-sends without a refused ID',
+            'studies',
+            () => runToolContract(getStudyResults, { nctIds: ['NCT00000000', 'NCT03722472'] }),
+          ],
+          [
+            'the search behind a field index',
+            'index',
+            () => runToolContract(searchStudies, { query: 'subject', fields: ['overallstatus'] }),
+          ],
+        ];
+
+        it.each(chains)('ends the call at %s when it has no place', async (_label, first, run) => {
+          const sent = serve((request) =>
+            request.params.get('filter.ids')?.includes('NCT00000000')
+              ? textResponse('Item 1 in parameter `filter.ids` has incorrect format')
+              : undefined,
+          );
+          initClinicalTrialsService();
+          standing(getClinicalTrialsService(), 40);
+          const origin = Date.now();
+
+          const result = await advanceUntilSettled(run());
+
+          expect(Date.now() - origin).toBe(40_000);
+          expect(failureOf(result)).toMatchObject(refused(41));
+          const own = sent.filter((r) => !/^(ahead|behind)/.test(r.term ?? ''));
+          expect(own.map((r) => [r.at, r.route])).toEqual([[40_000, first]]);
+        });
       });
     });
   });

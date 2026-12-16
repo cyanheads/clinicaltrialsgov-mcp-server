@@ -11,7 +11,11 @@ import {
   formatRemainingStudyFields,
   UNCAPPED_FIELDS,
 } from '@/mcp-server/tools/utils/format-helpers.js';
-import { blankValueMessage, firstBlankParam } from '@/mcp-server/tools/utils/query-helpers.js';
+import {
+  blankValueMessage,
+  firstBlankParam,
+  omitEmptyStrings,
+} from '@/mcp-server/tools/utils/query-helpers.js';
 import { RECOVERY_HINTS } from '@/mcp-server/tools/utils/recovery-hints.js';
 import { getClinicalTrialsService } from '@/services/clinical-trials/clinical-trials-service.js';
 import type { FieldIndexEntry } from '@/services/clinical-trials/field-search.js';
@@ -66,7 +70,8 @@ function indexEntryToResult(entry: FieldIndexEntry): FieldDefResult {
  * `limit` is absent. It carries a schema default, so Zod resolves it before the
  * handler runs and an explicit `limit: 20` is indistinguishable from an omitted
  * one; gating on it would reject every default call. `overview` and `drill` go
- * on ignoring it silently.
+ * on ignoring it silently. `includeIndexedOnly: false` is its documented
+ * default, so it is not gated either; a form sends it for an unticked box.
  */
 const GATED_ARGS = [
   ['query', 'search'],
@@ -87,7 +92,7 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
     {
       reason: 'blank_value',
       code: JsonRpcErrorCode.ValidationError,
-      when: "The selected mode's required argument was supplied with a whitespace-only value.",
+      when: "The selected mode's required argument was supplied with a whitespace-only value. An empty string is read as that argument omitted.",
       recovery: RECOVERY_HINTS.blank_value,
     },
     {
@@ -99,20 +104,28 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
     {
       reason: 'mode_requires',
       code: JsonRpcErrorCode.ValidationError,
-      when: "The selected mode's required argument was omitted.",
+      when: "The selected mode's required argument was omitted or sent as an empty string.",
       recovery: RECOVERY_HINTS.mode_requires,
     },
     {
       reason: 'path_not_found',
       code: JsonRpcErrorCode.NotFound,
-      when: 'The dot-notation path does not match any node in the field tree.',
+      when: 'The path matches no node in the field tree, read as a dot-notation path from a top-level section or, when it is a single name, as a piece name. An index-only piece matches only with includeIndexedOnly.',
       recovery: RECOVERY_HINTS.path_not_found,
     },
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: 'ClinicalTrials.gov answered HTTP 429 on every attempt, or the call’s time budget ran out after a 429.',
+      when: 'ClinicalTrials.gov answered the last attempt with HTTP 429, and no other could follow: the retries were spent, the call’s time budget ran out, or this server’s own request queue had no place in time.',
       recovery: RECOVERY_HINTS.rate_limited,
+      retryable: true,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'request_queue_full',
+      code: JsonRpcErrorCode.RateLimited,
+      when: 'This server’s own request queue had no place within the call’s time budget for the field-metadata read, so it was not sent.',
+      recovery: RECOVERY_HINTS.request_queue_full,
       retryable: true,
       thrownBy: 'service',
     },
@@ -166,7 +179,7 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
       .string()
       .optional()
       .describe(
-        'drill mode only. Dot-notation path to drill into — e.g., "protocolSection.designModule", "protocolSection.eligibilityModule", "resultsSection". Returns the section\'s individual fields; a leaf path (e.g., "protocolSection.statusModule.overallStatus") returns that field\'s own definition.',
+        'drill mode only. Dot-notation path to drill into — e.g., "protocolSection.designModule", "protocolSection.eligibilityModule", "resultsSection" — or one piece name, such as "DesignModule". Case and surrounding whitespace are ignored. Returns the section\'s individual fields; a leaf (e.g., "protocolSection.statusModule.overallStatus" or "OverallStatus") returns that field\'s own definition.',
       ),
     limit: z
       .number()
@@ -219,7 +232,12 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
       )
       .describe('Field definitions, ordered by relevance when mode is "search".'),
     totalFields: z.number().describe('Total fields returned.'),
-    resolvedPath: z.string().optional().describe('Resolved path when mode is "drill".'),
+    resolvedPath: z
+      .string()
+      .optional()
+      .describe(
+        'Full dot-notation path of the node drilled into, in the data model\'s own spelling, when mode is "drill".',
+      ),
   }),
 
   // Agent-facing context — query echo, truncation disclosure, and no-match guidance for search mode.
@@ -248,15 +266,18 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
       ),
   },
 
-  async handler(input, ctx) {
+  async handler(rawInput, ctx) {
     const service = getClinicalTrialsService();
+    // An exact '' is a form field left empty, read as omitted by every line below.
+    const input = omitEmptyStrings(rawInput);
 
     // Reject a cross-mode argument instead of dropping it silently. A caller who
     // passed `query` under mode="overview" asked to narrow the result; answering
     // with the full overview reads as if that narrowing had been applied. Only an
-    // explicitly supplied value is judged — omission keeps its meaning.
+    // explicitly supplied value is judged — omission, and the default `false`,
+    // keep their meaning.
     for (const [arg, owner] of GATED_ARGS) {
-      if (owner === input.mode || input[arg] === undefined) continue;
+      if (owner === input.mode || !input[arg]) continue;
       throw ctx.fail(
         'mode_mismatch',
         `Parameter '${arg}' does not apply to mode="${input.mode}" and would be ignored.`,
@@ -332,20 +353,22 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
           );
         }
         const tree = await service.getMetadata(input.includeIndexedOnly ?? false, ctx);
-        const node = navigateToPath(tree, input.path);
-        if (!node) {
+        const located = resolvePath(tree, input.path);
+        if (!located) {
           throw ctx.fail(
             'path_not_found',
             `Path '${input.path}' not found. Top-level sections: ${tree.map((n) => n.name).join(', ')}.`,
           );
         }
-        // A leaf has nothing to flatten, so drilling to one answers with its own
-        // definition, the same entry a group drill lists for it.
-        const fields = node.children?.length
-          ? flattenChildren(node, input.path)
-          : [toFieldResult(node, input.path)];
-        ctx.log.info('Field path resolved', { path: input.path, fieldCount: fields.length });
-        return { fields, totalFields: fields.length, resolvedPath: input.path };
+        // Every path below is the tree's own spelling, never the caller's: upstream
+        // and a replayed drill both take it as printed. A leaf has nothing to
+        // flatten, so drilling to one answers with its own definition, the same
+        // entry a group drill lists for it.
+        const { node, path } = located;
+        const listed = node.children?.length ? locateAll(node.children, path) : [located];
+        const fields = listed.map((entry) => toFieldResult(entry.node, entry.path));
+        ctx.log.info('Field path resolved', { path, fieldCount: fields.length });
+        return { fields, totalFields: fields.length, resolvedPath: path };
       }
 
       case 'overview': {
@@ -419,35 +442,57 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
   },
 });
 
-/** Navigate the field tree to a dot-notation path. */
-function navigateToPath(nodes: FieldNode[], path: string): FieldNode | null {
-  const segments = path.split('.');
-  let current: FieldNode[] = nodes;
-
-  for (let i = 0; i < segments.length; i++) {
-    const match = current.find((n) => n.name === segments[i]);
-    if (!match) return null;
-    if (i === segments.length - 1) return match;
-    if (!match.children) return null;
-    current = match.children;
-  }
-
-  return null;
+/** A field-tree node beside its dot-notation path, spelled with the tree's own names. */
+interface LocatedNode {
+  node: FieldNode;
+  path: string;
 }
 
-/** Flatten a node's children into a field list. */
-function flattenChildren(node: FieldNode, basePath: string): FieldDefResult[] {
-  const results: FieldDefResult[] = [];
+/** Every node under `nodes`, depth-first, with paths continuing `parentPath`. */
+function locateAll(nodes: FieldNode[], parentPath?: string): LocatedNode[] {
+  return nodes.flatMap((node) => {
+    const path = parentPath ? `${parentPath}.${node.name}` : node.name;
+    return [{ node, path }, ...locateAll(node.children ?? [], path)];
+  });
+}
 
-  if (node.children) {
-    for (const child of node.children) {
-      const childPath = `${basePath}.${child.name}`;
-      results.push(toFieldResult(child, childPath));
-      if (child.children) {
-        results.push(...flattenChildren(child, childPath));
-      }
-    }
+/**
+ * The one entry `name` names: an exact match, else a match with case ignored.
+ * Undefined when nothing matches, and when several entries do — choosing one
+ * would answer for a field the caller may not have meant.
+ */
+function matchOne<T>(
+  entries: T[],
+  nameOf: (entry: T) => string | undefined,
+  name: string,
+): T | undefined {
+  const folded = name.toLowerCase();
+  const exact = entries.filter((entry) => nameOf(entry) === name);
+  const matches = exact.length
+    ? exact
+    : entries.filter((entry) => nameOf(entry)?.toLowerCase() === folded);
+  return matches.length === 1 ? matches[0] : undefined;
+}
+
+/**
+ * Resolve a drill path, surrounding whitespace and case ignored. A path of one
+ * segment that names no top-level section is read as a piece name, the
+ * identifier every other tool takes; a longer path must name every level.
+ */
+function resolvePath(tree: FieldNode[], rawPath: string): LocatedNode | undefined {
+  const path = rawPath.trim();
+  const folded = path.toLowerCase();
+  if (!path.includes('.') && !tree.some((section) => section.name.toLowerCase() === folded)) {
+    return matchOne(locateAll(tree), ({ node }) => node.piece, path);
   }
 
-  return results;
+  let located: LocatedNode | undefined;
+  let level = tree;
+  for (const segment of path.split('.')) {
+    const node = matchOne(level, ({ name }) => name, segment);
+    if (!node) return;
+    located = { node, path: located ? `${located.path}.${node.name}` : node.name };
+    level = node.children ?? [];
+  }
+  return located;
 }

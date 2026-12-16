@@ -10,6 +10,7 @@
  * @module tests/mcp-server/tools/tool-contract
  */
 
+import { z } from '@cyanheads/mcp-ts-core';
 import {
   JsonRpcErrorCode,
   notFound,
@@ -765,11 +766,11 @@ describe('service-thrown reasons carry the declaring tool hint on the wire', () 
       reason: 'query_parse_error' as const,
       arrange: () =>
         mockService.countStudies.mockRejectedValue(
-          validationError("Query syntax error: mismatched input '['", {
+          validationError('Query syntax error: inner bool query clause cannot be null.', {
             reason: 'query_parse_error',
           }),
         ),
-      run: () => runToolContract(findEligible, { ...eligibleInput, conditions: ['Diabetes[]'] }),
+      run: () => runToolContract(findEligible, { ...eligibleInput, conditions: ['(asthma)OR'] }),
     },
   ];
 
@@ -917,7 +918,7 @@ describe('query_parse_error contracts name an unreadable DISTANCE[] operand', ()
   // A 400 naming no cause for an expression holding no SEARCH[Location](…) (#208).
   const noCause =
     'It is also the reason when ClinicalTrials.gov names no cause and only repeats an expression that holds no SEARCH[Location](…).';
-  const freeText = `A free-text query or advancedFilter expression uses syntax the upstream Essie parser rejects — typically a \`[\` or \`]\` outside an AREA[…] / RANGE[…] expression, an unmatched \`(\` / \`)\`, or an unterminated quote in a query/conditionQuery/etc. value — ${operand} ${noCause}`;
+  const freeText = `A free-text query or advancedFilter expression uses syntax the upstream Essie parser rejects — typically a \`[\` or \`]\` that is not the argument of an operator such as AREA[…], RANGE[…], or SEARCH[Location](…), an unmatched \`(\` / \`)\`, or an unterminated quote in a query/conditionQuery/etc. value — ${operand} ${noCause}`;
 
   it.each([
     { name: 'search_studies', definition: searchStudies, when: freeText },
@@ -925,7 +926,7 @@ describe('query_parse_error contracts name an unreadable DISTANCE[] operand', ()
     {
       name: 'find_eligible',
       definition: findEligible,
-      when: `A conditions entry uses syntax the upstream Essie parser rejects — such as \`Diabetes[]\` — ${operand} It is also the reason when ClinicalTrials.gov names no cause and only repeats the conditions as sent, with no SEARCH[Location](…) among them.`,
+      when: `A conditions entry uses syntax the upstream Essie parser rejects — such as \`(asthma)OR\`, whose OR has no second term — ${operand} It is also the reason when ClinicalTrials.gov names no cause and only repeats the conditions as sent, with no SEARCH[Location](…) among them.`,
     },
   ])('$name', ({ definition, when }) => {
     const declared = (
@@ -1328,6 +1329,134 @@ describe('upstream failure contracts (#196)', () => {
 });
 
 /**
+ * Every request of every tool waits in this server's one queue, so each tool
+ * declares the refusal of a place in it. The fault is this server's, and more
+ * calls or other arguments would not help: the hint is to wait and repeat (#236).
+ */
+describe('a full request queue (#236)', () => {
+  const refusal = (path: string) =>
+    rateLimited(
+      "This server's own request queue is full, and this request was not sent: no place in it opens in time for the call's 50000 ms budget.",
+      { path, reason: 'request_queue_full', retryAfter: 50 },
+    );
+  const cases = [
+    {
+      name: searchStudies.name,
+      definition: searchStudies,
+      refuse: (err: Error) => mockService.searchStudies.mockRejectedValue(err),
+      run: () => runToolContract(searchStudies, { query: 'asthma' }),
+    },
+    {
+      name: getStudy.name,
+      definition: getStudy,
+      refuse: (err: Error) => mockService.getStudy.mockRejectedValue(err),
+      run: () => runToolContract(getStudy, { nctId: 'NCT03722472' }),
+    },
+    {
+      name: getStudyResults.name,
+      definition: getStudyResults,
+      refuse: (err: Error) => mockService.getStudiesBatch.mockRejectedValue(err),
+      run: () => runToolContract(getStudyResults, { nctIds: ['NCT03722472', 'NCT05956821'] }),
+    },
+    {
+      name: getFieldValues.name,
+      definition: getFieldValues,
+      refuse: (err: Error) => mockService.getFieldValues.mockRejectedValue(err),
+      run: () => runToolContract(getFieldValues, { fields: 'OverallStatus' }),
+    },
+    {
+      name: getFieldDefinitions.name,
+      definition: getFieldDefinitions,
+      refuse: (err: Error) => mockService.getMetadata.mockRejectedValue(err),
+      run: () => runToolContract(getFieldDefinitions, { mode: 'overview' }),
+    },
+    {
+      name: getStudyCount.name,
+      definition: getStudyCount,
+      refuse: (err: Error) => mockService.countStudies.mockRejectedValue(err),
+      run: () => runToolContract(getStudyCount, { conditionQuery: 'diabetes' }),
+    },
+    {
+      name: `${findEligible.name}, on a funnel count`,
+      definition: findEligible,
+      refuse: (err: Error) => mockService.countStudies.mockRejectedValue(err),
+      run: () => runToolContract(findEligible, eligibleInput),
+    },
+  ];
+
+  const errorOf = (result: { structuredContent?: unknown }) =>
+    (
+      result.structuredContent as {
+        error: { code: number; data: Record<string, unknown>; message: string };
+      }
+    ).error;
+
+  it.each(cases)('$name declares it and answers it on both surfaces', async (c) => {
+    const declared = (c.definition.errors as readonly { reason: string }[]).filter(
+      (e) => e.reason === 'request_queue_full',
+    );
+    expect(declared).toEqual([
+      {
+        reason: 'request_queue_full',
+        code: JsonRpcErrorCode.RateLimited,
+        when: expect.stringMatching(/^This server’s own request queue had no place .* not sent\.$/),
+        recovery: RECOVERY_HINTS.request_queue_full,
+        retryable: true,
+        thrownBy: 'service',
+      },
+    ]);
+
+    const thrown = refusal('/studies');
+    c.refuse(thrown);
+    const result = await c.run();
+    const text = readMarkdown((result.content as { text: string }[])[0]!.text);
+    const error = errorOf(result);
+
+    expect(result.isError).toBe(true);
+    expect(error.code).toBe(JsonRpcErrorCode.RateLimited);
+    expect(error.message).toBe(thrown.message);
+    expect(error.data).toEqual({
+      path: '/studies',
+      reason: 'request_queue_full',
+      recovery: { hint: 'Wait retryAfter seconds, then repeat the same call unchanged.' },
+      retryAfter: 50,
+      retryable: true,
+    });
+    expect(text).toContain(thrown.message);
+    expect(text).toContain(
+      'Recovery: Wait retryAfter seconds, then repeat the same call unchanged.',
+    );
+    expect(text).toContain('(reason request_queue_full · retryable · retry after 50)');
+  });
+
+  it('ends a clinicaltrials_get_study_results call at the first per-ID fetch refused a place', async () => {
+    mockService.getStudiesBatch.mockRejectedValue(
+      notFound('Study ID(s) not found or rejected by API.', { reason: 'ids_not_found' }),
+    );
+    mockService.getStudy.mockResolvedValueOnce(completedStudy);
+    mockService.getStudy.mockRejectedValue(refusal('/studies/NCT05956821'));
+
+    const result = await runToolContract(getStudyResults, {
+      nctIds: ['NCT03722472', 'NCT05956821', 'NCT02130466'],
+    });
+
+    expect(errorOf(result)).toMatchObject({
+      code: JsonRpcErrorCode.RateLimited,
+      data: { path: '/studies/NCT05956821', reason: 'request_queue_full', retryAfter: 50 },
+    });
+    expect(mockService.getStudy).toHaveBeenCalledTimes(2);
+  });
+
+  it('gives no hint that a busy queue would make wrong: no more calls, no retries claimed', () => {
+    const { rate_limited, request_queue_full, retry_deadline_exceeded } = RECOVERY_HINTS;
+
+    expect(request_queue_full).not.toMatch(/split|several|fewer|less|smaller|narrow/i);
+    expect(retry_deadline_exceeded).not.toMatch(/split|several calls/i);
+    expect(rate_limited).not.toMatch(/retries|several/i);
+  });
+});
+
+/**
  * Root-level tool inputs are strict: `tool()` stores `input` with `.strict()`
  * and advertises `additionalProperties: false`, so an undeclared argument key
  * is rejected by name rather than silently stripped. Stripping turned a
@@ -1438,5 +1567,41 @@ describe('advertised required inputs (#154)', () => {
   it('get_study_results requires nctIds as get_study_record requires nctId', () => {
     expect(advertisedRequired(getStudyResults.input)).toEqual(['nctIds']);
     expect(advertisedRequired(getStudy.input)).toEqual(['nctId']);
+  });
+});
+
+/**
+ * Advertised text names this server's own inputs and states facts: a caller can
+ * pass `geoFilter`, never ClinicalTrials.gov's `filter.geo` (#235). The REST
+ * names the server accepts as input aliases are not advertised.
+ */
+describe('advertised text (#235)', () => {
+  it.each([
+    searchStudies,
+    getStudy,
+    getStudyResults,
+    getFieldValues,
+    getFieldDefinitions,
+    getStudyCount,
+    findEligible,
+  ])('$name names no upstream parameter and coaches nothing', (definition) => {
+    const advertised = JSON.stringify([
+      definition.description,
+      z.toJSONSchema(definition.input, { io: 'input' }),
+      z.toJSONSchema(definition.output),
+      z.toJSONSchema(z.object((definition as { enrichment?: z.ZodRawShape }).enrichment ?? {})),
+      definition.errors,
+    ]);
+
+    expect(advertised).toContain(definition.description.slice(0, 20));
+    for (const barred of [
+      'queryLocn',
+      'queryCond',
+      'filter.geo',
+      'strongly recommended',
+      'Use to avoid',
+    ]) {
+      expect(advertised).not.toContain(barred);
+    }
   });
 });

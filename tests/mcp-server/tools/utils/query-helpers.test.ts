@@ -12,6 +12,7 @@ import {
   invalidPhaseRejection,
   normalizePhaseFilter,
   normalizeStatusFilter,
+  omitEmptyStrings,
   PHASE_VALUES,
   queryTermContent,
   quoteLocationLiteral,
@@ -149,6 +150,19 @@ describe('normalizePhaseFilter (#144)', () => {
       'RANGE[PHASE1,PHASE3]',
     );
   });
+
+  describe('stays linear on caller-sized text', { timeout: 0 }, () => {
+    it.each([
+      ...LINE_BREAK_SHAPES,
+      [
+        'an entry of many pieces',
+        (n: number) =>
+          ' '.repeat(n / 2) + Array.from({ length: n / 12 }, (_, i) => `a${i}`).join(','),
+      ],
+    ] as const)('%s', (_name, shape) => {
+      expectLinearGrowth(normalizePhaseFilter, shape);
+    });
+  });
 });
 
 describe('firstInvalidPhase (#144)', () => {
@@ -210,22 +224,56 @@ describe('normalizeStatusFilter (#140)', () => {
     ]);
   });
 
-  it('leaves a delimiter-joined canonical value intact', () => {
-    // Upstream splits filter.overallStatus on `|` and `,`; neither is a separator run here.
-    expect(normalizeStatusFilter('RECRUITING|COMPLETED')).toEqual(['RECRUITING|COMPLETED']);
-    expect(normalizeStatusFilter('recruiting,completed')).toEqual(['RECRUITING,COMPLETED']);
+  it('splits a delimiter-joined value into its statuses (#232)', () => {
+    // Upstream splits filter.overallStatus on `|` and `,`.
+    expect(normalizeStatusFilter('RECRUITING|COMPLETED')).toEqual(['RECRUITING', 'COMPLETED']);
+    expect(normalizeStatusFilter('recruiting,completed')).toEqual(['RECRUITING', 'COMPLETED']);
   });
 
   it('drops whitespace around a delimiter instead of turning it into an underscore', () => {
     // Upstream rejects ` COMPLETED` and `RECRUITING ` alike, and `_COMPLETED` would
     // name a value the caller never sent.
-    expect(normalizeStatusFilter('recruiting, completed')).toEqual(['RECRUITING,COMPLETED']);
+    expect(normalizeStatusFilter('recruiting, completed')).toEqual(['RECRUITING', 'COMPLETED']);
     expect(normalizeStatusFilter('Recruiting | Not Yet Recruiting')).toEqual([
-      'RECRUITING|NOT_YET_RECRUITING',
+      'RECRUITING',
+      'NOT_YET_RECRUITING',
     ]);
     expect(normalizeStatusFilter(['active not recruiting ,withdrawn'])).toEqual([
-      'ACTIVE_NOT_RECRUITING,WITHDRAWN',
+      'ACTIVE_NOT_RECRUITING',
+      'WITHDRAWN',
     ]);
+  });
+
+  it.each([
+    ['RECRUITING,', ['RECRUITING']],
+    [',RECRUITING', ['RECRUITING']],
+    ['RECRUITING|', ['RECRUITING']],
+    ['RECRUITING,,COMPLETED', ['RECRUITING', 'COMPLETED']],
+    ['RECRUITING, | ,COMPLETED', ['RECRUITING', 'COMPLETED']],
+    ['RECRUITING,RECRUITING', ['RECRUITING']],
+    [
+      ['Recruiting', 'RECRUITING,completed'],
+      ['RECRUITING', 'COMPLETED'],
+    ],
+    ['Active , not recruiting,', ['ACTIVE_NOT_RECRUITING']],
+    ['Active, not recruiting, Completed', ['ACTIVE_NOT_RECRUITING', 'COMPLETED']],
+    ['ACTIVE,NOT_RECRUITING|RECRUITING', ['ACTIVE_NOT_RECRUITING', 'RECRUITING']],
+    ['Unknown status,', ['UNKNOWN']],
+    // The label's own comma is the only delimiter that joins its halves.
+    ['Active|not recruiting', ['ACTIVE', 'NOT_RECRUITING']],
+    ['Active,,not recruiting', ['ACTIVE', 'NOT_RECRUITING']],
+  ])('resolves %j to %j (#232)', (raw, statuses) => {
+    expect(normalizeStatusFilter(raw)).toEqual(statuses);
+  });
+
+  it.each([
+    { raw: ',' },
+    { raw: ' , | ' },
+    { raw: '​' },
+    { raw: ['RECRUITING', ','] },
+    { raw: ['RECRUITING', '​'] },
+  ])('leaves $raw with a blank entry the blank-value check names (#232)', ({ raw }) => {
+    expect(firstBlankListParam({ statusFilter: normalizeStatusFilter(raw) })).toBe('statusFilter');
   });
 
   it('maps the registry display labels that differ from their API value', () => {
@@ -236,10 +284,15 @@ describe('normalizeStatusFilter (#140)', () => {
       'ACTIVE_NOT_RECRUITING',
     ]);
     expect(normalizeStatusFilter('Recruiting, Active, not recruiting | Unknown status')).toEqual([
-      'RECRUITING,ACTIVE_NOT_RECRUITING|UNKNOWN',
+      'RECRUITING',
+      'ACTIVE_NOT_RECRUITING',
+      'UNKNOWN',
     ]);
     // Only a whole list token is aliased.
-    expect(normalizeStatusFilter('INACTIVE,NOT_RECRUITING')).toEqual(['INACTIVE,NOT_RECRUITING']);
+    expect(normalizeStatusFilter('INACTIVE,NOT_RECRUITING')).toEqual([
+      'INACTIVE',
+      'NOT_RECRUITING',
+    ]);
   });
 
   it('reduces a blank entry to an empty string, which the blank-value check still catches', () => {
@@ -249,6 +302,71 @@ describe('normalizeStatusFilter (#140)', () => {
 
   it('maps a value with no canonical match to its normalized form, never to a different status', () => {
     expect(normalizeStatusFilter('open to enrollment')).toEqual(['OPEN_TO_ENROLLMENT']);
+  });
+
+  // Every value and display label `/studies/enums` publishes for OverallStatus.
+  it.each([
+    ['ACTIVE_NOT_RECRUITING', 'Active, not recruiting'],
+    ['COMPLETED', 'Completed'],
+    ['ENROLLING_BY_INVITATION', 'Enrolling by invitation'],
+    ['NOT_YET_RECRUITING', 'Not yet recruiting'],
+    ['RECRUITING', 'Recruiting'],
+    ['SUSPENDED', 'Suspended'],
+    ['TERMINATED', 'Terminated'],
+    ['WITHDRAWN', 'Withdrawn'],
+    ['AVAILABLE', 'Available'],
+    ['NO_LONGER_AVAILABLE', 'No longer available'],
+    ['TEMPORARILY_NOT_AVAILABLE', 'Temporarily not available'],
+    ['APPROVED_FOR_MARKETING', 'Approved for marketing'],
+    ['WITHHELD', 'Withheld'],
+    ['UNKNOWN', 'Unknown status'],
+  ])('resolves %s and its registry label %j to the one value', (value, label) => {
+    expect(normalizeStatusFilter(value)).toEqual([value]);
+    expect(normalizeStatusFilter(label)).toEqual([value]);
+  });
+
+  it('never joins separate list entries into one status', () => {
+    expect(normalizeStatusFilter(['Active', 'not recruiting'])).toEqual([
+      'ACTIVE',
+      'NOT_RECRUITING',
+    ]);
+    expect(normalizeStatusFilter(['Unknown', 'status'])).toEqual(['UNKNOWN', 'STATUS']);
+  });
+
+  describe('stays linear on caller-sized text', { timeout: 0 }, () => {
+    it.each([
+      ...LINE_BREAK_SHAPES,
+      ['one long entry', (n: number) => `a${' '.repeat(n)}b`],
+      ['one entry of many words', (n: number) => `a${' _-'.repeat(n / 3)}b`],
+      ['delimiters alone', (n: number) => ', '.repeat(n / 2)],
+      ['the first half of a label', (n: number) => 'Active, '.repeat(n / 8)],
+      ['a whole label', (n: number) => 'Active, not recruiting,'.repeat(n / 23)],
+    ] as const)('%s', (_name, shape) => {
+      expectLinearGrowth(normalizeStatusFilter, shape);
+    });
+  });
+});
+
+describe('omitEmptyStrings (#233)', () => {
+  it('drops every key holding an exact empty string and keeps every other value', () => {
+    const kept = {
+      blank: ' ',
+      zeroWidth: '​',
+      emptyList: [],
+      blankList: [''],
+      nested: { city: '' },
+      zero: 0,
+      off: false,
+      unset: undefined,
+      word: 'x',
+    };
+    expect(omitEmptyStrings({ query: '', ...kept, pageToken: '' })).toStrictEqual(kept);
+  });
+
+  it('leaves the caller’s object as it was', () => {
+    const input = { query: '', word: 'x' };
+    omitEmptyStrings(input);
+    expect(input).toEqual({ query: '', word: 'x' });
   });
 });
 
@@ -385,6 +503,24 @@ describe('buildAdvancedFilter', () => {
   });
 });
 
+/** Every word ClinicalTrials.gov reads as an operator when it stands alone (probed 2026-12-16). */
+const OPERATOR_WORDS = [
+  'ALL',
+  'AND',
+  'OR',
+  'NOT',
+  'MISSING',
+  'TILT',
+  'AREA',
+  'SEARCH',
+  'RANGE',
+  'DISTANCE',
+  'EXPANSION',
+  'EXPAND',
+  'COVERAGE',
+  'COVER',
+];
+
 describe('quoteQueryTerm (#118)', () => {
   it('quotes a multiword term so it matches as a literal phrase', () => {
     expect(quoteQueryTerm('East Northport')).toBe('"East Northport"');
@@ -418,14 +554,57 @@ describe('quoteQueryTerm (#118)', () => {
     'Diabetes\\]',
     '(AREA[Condition]melanoma)',
     'AREA[FooBar]x',
+    'AREA[]x',
     '(A)OR(B)',
     "Côte-d'Ivoire",
     'COVID-19(SARS-CoV-2)',
     'AREA[Condition]melanoma',
-    'HER2(+)',
+    // A group holding a letter or digit, at any depth and in any script.
+    'HER2(3+)',
+    'HER2((3+))',
+    'HER2(3+,-)',
+    'IFN(α)',
+    'x(𝛼)',
+    'Hodgkin(classical)',
+    'ALL(relapsed)',
+    'HER2\\(+\\)',
+    // A bracket after each operator that takes one, as upstream reads it.
+    'TILT[StudyFirstPostDate]melanoma',
+    'EXPANSION[None]melanoma',
+    'EXPAND[None]melanoma',
+    'COVERAGE[Contains]melanoma',
+    'COVER[FullMatch]melanoma',
+    'SEARCH[Location](AREA[LocationCity]Seattle)',
+    'AREA[EnrollmentCount]RANGE[100,MAX]',
+    'AREA[LocationGeoPoint]DISTANCE[47.6,-122.3,25mi]',
+    '(AREA[Phase]PHASE2,AREA[Condition]melanoma)',
+    'NOT(AREA[Condition]melanoma)',
+    // In another case it fails upstream with an error that says why; quoted, it
+    // would match nothing without one.
+    'area[Condition]melanoma',
+    'Expand[None]melanoma',
+    // Punctuation upstream reads as part of the word, or as a space.
+    'asthma,copd',
+    'asthma,',
+    'HER2/neu',
+    'HER2+',
+    'HER2,+',
+    'B-ALL',
+    'AND-1',
+    'ALL+',
+    'ALL/LBL',
+    '\\ALL',
   ])('leaves a single-token term with punctuation bare: %j', (term) => {
     expect(quoteQueryTerm(term)).toBe(term);
   });
+
+  // Matched case-sensitively upstream; MIN and MAX are operators only in RANGE[].
+  it.each(['all', 'All', 'or', 'Not', 'Missing', 'Expansion', 'MIN', 'MAX', 'ALLERGY', '(all)'])(
+    'leaves %j, which is not an operator word, bare',
+    (term) => {
+      expect(quoteQueryTerm(term)).toBe(term);
+    },
+  );
 
   it.each([
     ['Type 2 Diabetes\\', '"Type 2 Diabetes\\\\"'],
@@ -446,12 +625,100 @@ describe('quoteQueryTerm (#118)', () => {
     expect(quoteQueryTerm(term)).toBe(expected);
   });
 
+  // Upstream matches no study for a group of symbols alone, and refuses `()`.
+  it.each([
+    'HER2(+)',
+    'HER2(-)',
+    'HER2(±)',
+    'HER2(++)',
+    'HER2(*)',
+    'HER2(+/-)',
+    'HER2()',
+    'HER2(+,-)',
+    'HER2((+))',
+    'HER2(+)(-)',
+    'HER2(3+)(+)',
+    'HER2((+)3)',
+    '(+)HER2',
+    '(+)',
+    'ER(+)/PR(+)',
+    'ER(+)/HER2(-)',
+  ])('quotes %j, which has a group of symbols alone (#230)', (term) => {
+    expect(quoteQueryTerm(term)).toBe(`"${term}"`);
+  });
+
+  // Quoted whole, `(asthma)OR(HER2(+))` falls from 5,337 studies to 0, and an
+  // unknown field name goes unreported (live, 2026-12-16).
+  it.each([
+    '(asthma)OR(HER2(+))',
+    '(HER2(+))OR(asthma)',
+    '(asthma)NOT(HER2(+))',
+    'NOT(HER2(+))',
+    '(AREA[Condition]melanoma)OR(AREA[Condition]HER2(+))',
+    'AREA[Condition]HER2(+)',
+    'AREA[FooBar]HER2(+)',
+    'area[Condition]HER2(+)',
+    'HER2(+),AREA[Condition]melanoma',
+    '(asthma)OR(HER2[2+])',
+    'AREA[[Condition]]x',
+    'AREA[Condition][x]',
+  ])('leaves %j, an expression with a part read as syntax, bare (#230)', (term) => {
+    expect(quoteQueryTerm(term)).toBe(term);
+  });
+
+  it.each(['(asthma)OR(HER2(+)', 'AREA[Condition]HER2(+))', 'AREA[Condition]x['])(
+    'quotes %j, an expression with an unmatched delimiter (#227)',
+    (term) => {
+      expect(quoteQueryTerm(term)).toBe(`"${term}"`);
+    },
+  );
+
+  it('counts an escaped character in a group by what it is (#230)', () => {
+    expect(quoteQueryTerm('HER2(\\+)')).toBe('"HER2(\\\\+)"');
+    expect(quoteQueryTerm('HER2(\\x)')).toBe('HER2(\\x)');
+  });
+
+  // A bracket that opens no operator's argument is a parse error upstream.
+  it.each([
+    'HER2[2+]',
+    'Diabetes[]',
+    '[diabetes]',
+    'AREA(x)[y]',
+    'XAREA[Condition]melanoma',
+    'x-AREA[Condition]melanoma',
+    'ALL[x]',
+    'MISSING[x]',
+    'MIN[x]',
+  ])('quotes %j, whose bracket follows no operator name (#230)', (term) => {
+    expect(quoteQueryTerm(term)).toBe(`"${term}"`);
+  });
+
+  it('reads a backslash before an operator name as part of the word before the bracket (#230)', () => {
+    expect(quoteQueryTerm('\\AREA[Condition]melanoma')).toBe('"\\\\AREA[Condition]melanoma"');
+  });
+
+  it.each(OPERATOR_WORDS)('quotes the operator word %s alone (#230)', (word) => {
+    for (const term of [word, `(${word})`, `((${word}))`, `${word},`, `,${word}`, `(${word},),`]) {
+      expect(quoteQueryTerm(term)).toBe(`"${term}"`);
+    }
+    expect(quoteQueryTerm(`"${word}"`)).toBe(`"${word}"`);
+  });
+
   describe('condition quoting stays linear (#227)', { timeout: 0 }, () => {
     it.each([
       ...LINE_BREAK_SHAPES,
       ['unclosed parentheses', (n: number) => '('.repeat(n)],
       ['nested delimiters', (n: number) => '(['.repeat(n / 4) + '])'.repeat(n / 4)],
       ['overlapping field prefixes', (n: number) => 'AREA['.repeat(n / 5)],
+      [
+        'nested groups and operators',
+        (n: number) => `${'(AREA['.repeat(n / 14)}x${'x])'.repeat(n / 14)}`,
+      ],
+      ['nested groups around text', (n: number) => `${'('.repeat(n / 2)}x${')'.repeat(n / 2)}`],
+      ['adjacent groups of text', (n: number) => '(x)'.repeat(n / 3)],
+      ['uppercase run', (n: number) => `${'A'.repeat(n)}b`],
+      ['commas before an operator word', (n: number) => `${','.repeat(n)}ALL${','.repeat(n)}x`],
+      ['escapes before a bracket', (n: number) => `${'\\x'.repeat(n / 2)}[y]`],
       ['unclosed bracket before digits', (n: number) => `[${'3'.repeat(n)}`],
       ['escaped punctuation', (n: number) => '\\('.repeat(n / 2)],
       ['trailing backslashes', (n: number) => '\\'.repeat(n)],
@@ -470,10 +737,25 @@ describe('quoteLocationPart (#159)', () => {
 
   it('leaves a single run of letters and digits bare, in any script', () => {
     expect(quoteLocationPart('Toronto')).toBe('Toronto');
+    expect(quoteLocationPart('Seattle')).toBe('Seattle');
     expect(quoteLocationPart('Zürich')).toBe('Zürich');
     expect(quoteLocationPart('東京')).toBe('東京');
     expect(quoteLocationPart('District9')).toBe('District9');
   });
+
+  // Inside the wrapper a bare `ALL` drops the city filter, and all but `ALL` and
+  // `MISSING` are refused.
+  it.each(OPERATOR_WORDS)('quotes the operator word %s (#230)', (word) => {
+    expect(quoteLocationPart(word)).toBe(`"${word}"`);
+    expect(quoteLocationPart(`"${word}"`)).toBe(`"${word}"`);
+  });
+
+  it.each(['All', 'all', 'Cover', 'Missing', 'MAX', 'MIN', 'ORLANDO'])(
+    'leaves %j, which is not an operator word, bare',
+    (part) => {
+      expect(quoteLocationPart(part)).toBe(part);
+    },
+  );
 
   // Inside SEARCH[Location](…) a bare hyphenated, apostrophized, or dotted part
   // under-matches: `Winston-Salem` finds 4 cancer studies where its quoted
@@ -531,8 +813,8 @@ describe('quoteLocationPart (#159)', () => {
   });
 });
 
-// An AREA[…] operand left bare is read as syntax: a state of `Missing` would
-// reach upstream as the MISSING operator, matching every site with no state.
+// An AREA[…] operand left bare can be read as syntax: a state of `MISSING` would
+// match every site with no state.
 describe('quoteLocationLiteral (#164)', () => {
   it('quotes a single run of letters, the MISSING spelling included', () => {
     expect(quoteLocationLiteral('Washington')).toBe('"Washington"');

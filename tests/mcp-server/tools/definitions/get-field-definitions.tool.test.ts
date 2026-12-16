@@ -4,7 +4,11 @@
  */
 
 import { z } from '@cyanheads/mcp-ts-core';
-import { createMockContext, getEnrichment } from '@cyanheads/mcp-ts-core/testing';
+import {
+  createMockContext,
+  getEnrichment,
+  type MockContextLogger,
+} from '@cyanheads/mcp-ts-core/testing';
 import { runToolContract } from '@cyanheads/mcp-ts-core/testing/vitest';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 
@@ -18,6 +22,7 @@ vi.mock('@/services/clinical-trials/clinical-trials-service.js', () => ({
 
 import { getFieldDefinitions } from '@/mcp-server/tools/definitions/get-field-definitions.tool.js';
 import type { FieldNode } from '@/services/clinical-trials/types.js';
+import { INDEXED_METADATA, RECORD_METADATA } from '../../../helpers/area-metadata.js';
 
 const sampleTree: FieldNode[] = [
   {
@@ -720,6 +725,185 @@ describe('getFieldDefinitions', () => {
     });
   });
 
+  describe('drill path spellings (#234)', () => {
+    const drill = (path: string, includeIndexedOnly?: boolean) =>
+      runToolContract(getFieldDefinitions, {
+        mode: 'drill',
+        path,
+        ...(includeIndexedOnly === undefined ? {} : { includeIndexedOnly }),
+      });
+
+    beforeEach(() => {
+      mockService.getMetadata.mockImplementation(async (includeIndexedOnly: boolean) =>
+        includeIndexedOnly ? INDEXED_METADATA : RECORD_METADATA,
+      );
+    });
+
+    it.each([
+      'protocolSection.noSuchModule',
+      'protocolSection.statusModule.',
+      '.protocolSection',
+      'study.protocolSection.statusModule',
+      'statusModule.overallStatus',
+      'protocolSection . statusModule',
+    ])('answers %j as path_not_found, quoting it as sent', async (path) => {
+      const result = await drill(path);
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          message: `Path '${path}' not found. Top-level sections: protocolSection, resultsSection.`,
+          data: { reason: 'path_not_found' },
+        },
+      });
+      expect(mockService.getMetadata).toHaveBeenCalledOnce();
+    });
+
+    it.each([
+      ' protocolSection.statusModule ',
+      '\tprotocolSection.statusModule\n',
+      'protocolSection.StatusModule',
+      'PROTOCOLSECTION.STATUSMODULE',
+      'StatusModule',
+      'statusModule',
+      ' STATUSMODULE ',
+    ])('reads %j as protocolSection.statusModule on both surfaces', async (path) => {
+      const result = await drill(path);
+
+      expect(result.structuredContent).toMatchObject({
+        resolvedPath: 'protocolSection.statusModule',
+        fields: [
+          { path: 'protocolSection.statusModule.overallStatus' },
+          { path: 'protocolSection.statusModule.studyFirstSubmitQcDate' },
+          { path: 'protocolSection.statusModule.lastUpdatePostDateStruct' },
+          { path: 'protocolSection.statusModule.lastUpdatePostDateStruct.date' },
+        ],
+      });
+      const { text } = result.content[0] as { text: string };
+      expect(text.split('\n')[0]).toBe('**protocolSection.statusModule** (4 fields):');
+      expect(text).toContain(
+        'date [LastUpdatePostDate] (DATE, NormalizedDate) — protocolSection.statusModule.lastUpdatePostDateStruct.date',
+      );
+      expect(result).toEqual(await drill('protocolSection.statusModule'));
+    });
+
+    /** Every node of a tree beside its full path, depth-first. */
+    const nodesOf = (nodes: FieldNode[], prefix = ''): Array<{ node: FieldNode; path: string }> =>
+      nodes.flatMap((node) => {
+        const path = `${prefix}${node.name}`;
+        return [{ node, path }, ...nodesOf(node.children ?? [], `${path}.`)];
+      });
+
+    it.each([
+      ['record', RECORD_METADATA, false],
+      ['index-only', INDEXED_METADATA, true],
+    ])(
+      'resolves every node of the %s tree from its path and its piece in any case',
+      async (_label, tree, includeIndexedOnly) => {
+        const nodes = nodesOf(tree);
+        expect(nodes.length).toBeGreaterThan(20);
+        for (const { node, path } of nodes) {
+          const exact = await drill(path, includeIndexedOnly);
+          expect(exact.structuredContent).toMatchObject({ resolvedPath: path });
+          const { piece } = node as { piece: string };
+          for (const spelling of [
+            path.toUpperCase(),
+            path.toLowerCase(),
+            ` ${path} `,
+            piece,
+            piece.toLowerCase(),
+          ])
+            expect(await drill(spelling, includeIndexedOnly), spelling).toEqual(exact);
+        }
+      },
+    );
+
+    it.each(['NumLocations', 'protocolSection.contactsLocationsModule.NUMLOCATIONS'])(
+      'resolves the index-only %s only with includeIndexedOnly',
+      async (path) => {
+        expect((await drill(path, true)).structuredContent).toEqual({
+          fields: [
+            {
+              name: 'numLocations',
+              piece: 'NumLocations',
+              indexedOnly: true,
+              sourceType: 'FUNC NOccrs(Location)',
+              type: 'short',
+              path: 'protocolSection.contactsLocationsModule.numLocations',
+            },
+          ],
+          totalFields: 1,
+          resolvedPath: 'protocolSection.contactsLocationsModule.numLocations',
+        });
+        const missed = await drill(path);
+        expect(missed.structuredContent).toMatchObject({
+          error: { data: { reason: 'path_not_found' } },
+        });
+        // mode="search" and mode="overview" never list one, so the hint names the flag.
+        expect(missed.content.map((block) => ('text' in block ? block.text : '')).join()).toContain(
+          'includeIndexedOnly: true',
+        );
+      },
+    );
+
+    it('logs the canonical path', async () => {
+      const ctx = createMockContext({ errors: getFieldDefinitions.errors });
+      await getFieldDefinitions.handler(
+        getFieldDefinitions.input!.parse({ mode: 'drill', path: 'overallstatus' }),
+        ctx,
+      );
+      expect((ctx.log as MockContextLogger).calls).toContainEqual(
+        expect.objectContaining({
+          msg: 'Field path resolved',
+          data: { path: 'protocolSection.statusModule.overallStatus', fieldCount: 1 },
+        }),
+      );
+    });
+
+    // No two names collide this way in the live tree; a later one could.
+    describe('names that differ only by case', () => {
+      const leaf = (name: string, piece: string) => ({ name, piece });
+
+      beforeEach(() => {
+        mockService.getMetadata.mockResolvedValue([
+          {
+            name: 'outer',
+            piece: 'Outer',
+            children: [
+              { name: 'fooBar', piece: 'FirstFoo', children: [leaf('x', 'Twin')] },
+              { name: 'FooBar', piece: 'SecondFoo', children: [leaf('x', 'TWIN')] },
+              leaf('nested', 'OTHER'),
+              leaf('shadow', 'SECTION'),
+            ],
+          },
+          { name: 'other', piece: 'OtherSection' },
+          { name: 'section', piece: 'LowerSection' },
+          { name: 'Section', piece: 'UpperSection' },
+        ] satisfies FieldNode[]);
+      });
+
+      it.each([
+        ['outer.fooBar.x', 'outer.fooBar.x'],
+        ['outer.FooBar.x', 'outer.FooBar.x'],
+        ['OUTER.FooBar.X', 'outer.FooBar.x'],
+        ['Twin', 'outer.fooBar.x'],
+        ['TWIN', 'outer.FooBar.x'],
+        ['Section', 'Section'],
+        // A section by case fold comes before a piece matching exactly.
+        ['OTHER', 'other'],
+      ])('takes the exact match of %j, at %s', async (path, resolvedPath) => {
+        expect((await drill(path)).structuredContent).toMatchObject({ resolvedPath });
+      });
+
+      it.each(['outer.FOOBAR.x', 'twin', 'SECTION'])(
+        'resolves %j, which names two, to neither',
+        async (path) => {
+          expect((await drill(path)).structuredContent).toMatchObject({
+            error: { data: { reason: 'path_not_found' } },
+          });
+        },
+      );
+    });
+  });
+
   // Arguments that belong to another mode were accepted and silently dropped,
   // and a whitespace-only required value answered with an empty result set
   // instead of naming the malformed input (#49).
@@ -799,6 +983,16 @@ describe('getFieldDefinitions', () => {
       expect(hintOf(data)).toContain('non-whitespace');
     });
 
+    it.each(['query', 'path'])(
+      'rejects a whitespace-only cross-mode %s with mode_mismatch',
+      async (param) => {
+        const data = await failure({ mode: 'overview', [param]: ' ' });
+        expect(data.reason).toBe('mode_mismatch');
+        expect(data.param).toBe(param);
+        expect(mockService.getMetadata).not.toHaveBeenCalled();
+      },
+    );
+
     it('names the cross-mode argument first when both checks would fire', async () => {
       const data = await failure({ mode: 'search', query: ' ', path: 'protocolSection' });
       expect(data.reason).toBe('mode_mismatch');
@@ -810,6 +1004,47 @@ describe('getFieldDefinitions', () => {
       expect(reasons).toContain('mode_mismatch');
       expect(reasons).toContain('blank_value');
     });
+
+    // Form-driven clients send '' for an empty field and false for an unticked
+    // box, so neither counts as an argument supplied to the wrong mode (#233).
+    it.each([
+      [{ mode: 'overview' }, { query: '', path: '', includeIndexedOnly: false }],
+      [
+        { mode: 'search', query: 'enrollment' },
+        { path: '', includeIndexedOnly: false },
+      ],
+      [{ mode: 'drill', path: 'protocolSection.statusModule' }, { query: '' }],
+    ] as const)('answers %j the same with %j beside it (#233)', async (args, blank) => {
+      mockService.searchFieldDefinitions.mockResolvedValue({
+        entries: [{ name: 'a', piece: 'A', path: 'x.a', type: 'STRING' }],
+        total: 1,
+      });
+      const run = (input: object) =>
+        runToolContract(
+          getFieldDefinitions,
+          input as Parameters<typeof runToolContract<typeof getFieldDefinitions>>[1],
+        );
+      const alone = await run(args);
+      const form = await run({ ...args, ...blank });
+
+      expect(form.isError).toBeFalsy();
+      expect((form.structuredContent as { totalFields: number }).totalFields).toBeGreaterThan(0);
+      expect(form.structuredContent).toEqual(alone.structuredContent);
+      expect(form.content).toEqual(alone.content);
+    });
+
+    it.each([
+      ['search', 'query'],
+      ['drill', 'path'],
+    ])(
+      'answers an empty required argument under mode="%s" as an omitted one (#233)',
+      async (mode, param) => {
+        const data = await failure({ mode, [param]: '' });
+        expect(data).toMatchObject({ reason: 'mode_requires', param, mode });
+        expect(mockService.searchFieldDefinitions).not.toHaveBeenCalled();
+        expect(mockService.getMetadata).not.toHaveBeenCalled();
+      },
+    );
 
     // limit carries a schema default, so the handler cannot tell an explicit
     // `limit: 20` from an omitted one — it stays out of the gate, and overview

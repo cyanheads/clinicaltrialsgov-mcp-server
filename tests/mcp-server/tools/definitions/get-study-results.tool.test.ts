@@ -2516,6 +2516,7 @@ describe('getStudyResults', () => {
         'blank_value',
         'offset_not_applicable',
         'rate_limited',
+        'request_queue_full',
         'retry_deadline_exceeded',
         'upstream_rejected',
         'upstream_timeout',

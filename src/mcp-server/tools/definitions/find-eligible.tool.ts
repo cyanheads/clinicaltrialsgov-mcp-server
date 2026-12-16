@@ -672,7 +672,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
     {
       reason: 'query_parse_error',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A conditions entry uses syntax the upstream Essie parser rejects — such as `Diabetes[]` — or carries a DISTANCE[] operand it cannot read: a latitude or longitude that is not a number or is out of range, a radius under 1, past 500 mi or 805 km, or with no mi or km unit, or no radius at all. It is also the reason when ClinicalTrials.gov names no cause and only repeats the conditions as sent, with no SEARCH[Location](…) among them.',
+      when: 'A conditions entry uses syntax the upstream Essie parser rejects — such as `(asthma)OR`, whose OR has no second term — or carries a DISTANCE[] operand it cannot read: a latitude or longitude that is not a number or is out of range, a radius under 1, past 500 mi or 805 km, or with no mi or km unit, or no radius at all. It is also the reason when ClinicalTrials.gov names no cause and only repeats the conditions as sent, with no SEARCH[Location](…) among them.',
       recovery: RECOVERY_HINTS.query_parse_error,
       thrownBy: 'service',
     },
@@ -686,8 +686,16 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: 'ClinicalTrials.gov answered HTTP 429 on every attempt, or the call’s time budget ran out after a 429.',
+      when: 'ClinicalTrials.gov answered the last attempt with HTTP 429, and no other could follow: the retries were spent, the call’s time budget ran out, or this server’s own request queue had no place in time.',
       recovery: RECOVERY_HINTS.rate_limited,
+      retryable: true,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'request_queue_full',
+      code: JsonRpcErrorCode.RateLimited,
+      when: 'This server’s own request queue had no place within the call’s time budget for the search or for one of the funnel counts after it, so that request was not sent.',
+      recovery: RECOVERY_HINTS.request_queue_full,
       retryable: true,
       thrownBy: 'service',
     },
@@ -759,7 +767,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
       conditions: z
         .array(z.string())
         .describe(
-          'Medical conditions or diagnoses, e.g. ["Type 2 Diabetes", "Hypertension"]. Entries are combined with OR. Double quotes are stripped. An entry containing whitespace, ending in a backslash or carrying unmatched unescaped parentheses or square brackets is quoted as a phrase with backslashes doubled. Other entries retain their punctuation and query syntax. Returned studies are re-ranked so those whose own condition list names a requested condition rank above tangential matches the upstream fuzzy search pulls in via the MeSH umbrella.',
+          'Medical conditions or diagnoses, e.g. ["Type 2 Diabetes", "Hypertension"]. Entries are combined with OR. Double quotes are stripped. An entry is then quoted as a phrase, with backslashes doubled, when it contains whitespace, ends in a backslash, or would be misread as query syntax: unmatched unescaped parentheses or square brackets, a `( )` group holding no letter or digit (HER2(+)), a `[` that follows no operator name such as AREA (HER2[2+]), or nothing but an uppercase operator word, with or without parentheses or commas around it (ALL, AND, OR, NOT, MISSING, TILT, AREA, SEARCH, RANGE, DISTANCE, EXPANSION, EXPAND, COVERAGE, COVER). Other entries retain their punctuation and query syntax, so AREA[Condition]melanoma is searched as an expression. An entry with no whitespace and matched delimiters that holds an operator such as AREA[…], or joins groups with AND, OR, or NOT, stays an expression whatever its parts: (asthma)OR(HER2(+)) is not quoted. Returned studies are re-ranked so those whose own condition list names a requested condition rank above tangential matches the upstream fuzzy search pulls in via the MeSH umbrella.',
         ),
       location: z
         .object({
@@ -790,7 +798,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
             .strict()
             .optional()
             .describe(
-              "The patient's coordinates and how far they can travel, as `{ lat, lon, radiusMi }`. A study qualifies when one of its sites lies within radiusMi of the point (sent upstream as filter.geo), and each candidate returns its sites within the radius, nearest first, each carrying distanceMi from the point. Replaces city and state: giving either with near fails as location_conflict. Country stays required and is still sent, but ClinicalTrials.gov matches it on any one of the study's sites, separately from the radius, so a candidate's sites within the radius can all lie in another country; each site carries its own country, and when none of the sites listed is in location.country while one of the study's sites there recruits, one recruiting site there is added — the nearest the point, with its distanceMi, when coordinates allow. Nothing here geocodes, so look the coordinates up first. Distances use the registry's site coordinates, typically a city centroid, and a site that publishes none is never within the radius.",
+              "The patient's coordinates and how far they can travel, as `{ lat, lon, radiusMi }`. A study qualifies when one of its sites lies within radiusMi of the point, and each candidate returns its sites within the radius, nearest first, each carrying distanceMi from the point. Replaces city and state: giving either with near fails as location_conflict. Country stays required and is still sent, but ClinicalTrials.gov matches it on any one of the study's sites, separately from the radius, so a candidate's sites within the radius can all lie in another country; each site carries its own country, and when none of the sites listed is in location.country while one of the study's sites there recruits, one recruiting site there is added — the nearest the point, with its distanceMi, when coordinates allow. Nothing here geocodes, so look the coordinates up first. Distances use the registry's site coordinates, typically a city centroid, and a site that publishes none is never within the radius.",
             ),
         })
         .strict()
@@ -884,7 +892,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
         location: z
           .string()
           .describe(
-            'The exact queryLocn string sent upstream: the parts AND-joined inside SEARCH[Location](…) so every part must match the same site. The city is a search term, quoted unless it is a single run of letters and digits (Toronto stays bare; "Winston-Salem" and "L\'Aquila" are quoted); the state is AREA[LocationState]"…", ORed with AREA[LocationState]MISSING when a city is given; the country is AREA[LocationCountry]"…", ORed with the same spelling without diacritics when it carries any (México also tries Mexico). Any embedded double quote is stripped and any backslash in a quoted value doubled. Pass as locationQuery to clinicaltrials_search_studies to reproduce the location filter beyond the maxResults cap.',
+            'The exact locationQuery string sent: the parts AND-joined inside SEARCH[Location](…) so every part must match the same site. The city is a search term, quoted unless it is a single run of letters and digits other than an uppercase operator word (Toronto stays bare; "Winston-Salem", "L\'Aquila", and "ALL" are quoted); the state is AREA[LocationState]"…", ORed with AREA[LocationState]MISSING when a city is given; the country is AREA[LocationCountry]"…", ORed with the same spelling without diacritics when it carries any (México also tries Mexico). Any embedded double quote is stripped and any backslash in a quoted value doubled. Pass as locationQuery to clinicaltrials_search_studies to reproduce the location filter beyond the maxResults cap.',
           ),
         age: z.number().describe('Patient age, in ageUnit when present, else in years.'),
         ageUnit: z
@@ -898,7 +906,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
           .string()
           .optional()
           .describe(
-            'The exact queryCond string sent upstream (OR-joined, with phrase quoting as described for conditions). Pass as conditionQuery to clinicaltrials_search_studies to reproduce the full match set beyond the maxResults cap.',
+            'The exact conditionQuery string sent (OR-joined, with phrase quoting as described for conditions). Pass as conditionQuery to clinicaltrials_search_studies to reproduce the full match set beyond the maxResults cap.',
           ),
         statusFilter: z
           .array(z.string())
@@ -916,7 +924,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
           .string()
           .optional()
           .describe(
-            'The exact filter.geo value sent upstream for location.near, distance(lat,lon,radiusMi) with an mi suffix, numbers in plain decimal. Pass as geoFilter to clinicaltrials_search_studies, beside locationQuery, to reproduce the radius. Absent without location.near.',
+            'The exact geoFilter value sent for location.near, distance(lat,lon,radiusMi) with an mi suffix, numbers in plain decimal. Pass as geoFilter to clinicaltrials_search_studies, beside locationQuery, to reproduce the radius. Absent without location.near.',
           ),
       })
       .describe(
@@ -1126,11 +1134,11 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
     // (Washington D.C., Washington University in St. Louis) admitted studies with
     // no site there, Mexico matched New Mexico, and Czech Republic, UK, and USA
     // missed most of their country, whose synonyms resolve only through AREA[].
-    // Both operands are always quoted — a bare one-word state such as Missing
-    // reads as the MISSING operator. When a city is given, a site that files no
-    // state passes: the city locates it, and a blank state cannot contradict the
-    // requested one. Without a city the state is the only locator below the
-    // country, so it stays strict. The state field folds diacritics (São Paulo,
+    // Both operands are always quoted — a bare MISSING would match the sites that
+    // file no state. When a city is given, a site that files no state passes:
+    // the city locates it, and a blank state cannot contradict the requested
+    // one. Without a city the state is the only locator below the country, so it
+    // stays strict. The state field folds diacritics (São Paulo,
     // Sao Paulo); the country field resolves synonyms (UK, Türkiye) but folds
     // none — México matches no study while Mexico matches every Mexican site —
     // so a country carrying diacritics is also tried without them, on the same
@@ -1140,11 +1148,12 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
     // city field holds a borough (Harrow, state London; The Bronx) or a
     // neighbouring town whose facility carries the city's name (Burien, for
     // Seattle). quoteLocationPart quotes it unless it is a single run of letters
-    // and digits: inside the wrapper a bare hyphenated part (Winston-Salem)
-    // under-matches, and a bare `(`, `)`, `[`, or `]` would close the wrapper
-    // early. One string feeds the search, the location and status counts,
-    // and the searchCriteria echo, so they cannot diverge; query.locn accepts
-    // it, so the echo replays as locationQuery.
+    // and digits that is not an operator word: inside the wrapper a bare
+    // hyphenated part (Winston-Salem) under-matches, a bare `(`, `)`, `[`, or `]`
+    // would close the wrapper early, and a bare `ALL` would drop the city from
+    // the query (#230). One string feeds the search, the location and status
+    // counts, and the searchCriteria echo, so they cannot diverge; query.locn
+    // accepts it, so the echo replays as locationQuery.
     const locationParts: string[] = [];
     if (location.city) locationParts.push(quoteLocationPart(location.city));
     if (location.state) {

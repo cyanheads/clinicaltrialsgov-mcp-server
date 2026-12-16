@@ -84,9 +84,17 @@ const MIN_INTERVAL_MS = 1000;
  * the MCP SDK clients' 60 s default request timeout, so a hung upstream ends
  * the call with this server's own `retry_deadline_exceeded` rather than the
  * client's untyped timeout. Measured from the call's first reach into the
- * service; each attempt also stops at `CT_REQUEST_TIMEOUT_MS`.
+ * service; each attempt also stops at `CT_REQUEST_TIMEOUT_MS`. A request whose
+ * slot cannot open with ANSWER_RESERVE_MS of it left is refused when it asks.
  */
 const CALL_BUDGET_MS = 50_000;
+/**
+ * Budget a wait for a request slot leaves for the answer. The pacer times each
+ * gap from the previous start, so timers that run late add up along the queue
+ * (61–91 ms over 49 gaps, measured 2026-12-16 on Bun and Node). Half a gap
+ * covers that and most answers; a whole one would cost the queue its last place.
+ */
+const ANSWER_RESERVE_MS = MIN_INTERVAL_MS / 2;
 /**
  * Timeout for each reference read (readReference): the field index's default
  * `/studies/metadata` (~176 KB), and the two behind the second AREA[] and
@@ -150,15 +158,17 @@ const KNOWN_FIELD_RENAMES = new Map([
 ]);
 
 /**
- * The bracket rule, stated once. `AREA[…]`/`RANGE[…]` expressions are accepted
- * by the free-text query params (`query.term`, `query.cond`, …) exactly as they
- * are by `filter.advanced` — verified against the live API, which returns
- * identical totals for the same expression in either. Only a bracket *outside*
- * such an expression fails, so calling brackets advancedFilter-only would route
- * a working query away from the param it would have worked in.
+ * The bracket rule, stated once, in the words the query tools' descriptions use.
+ * The free-text query params (`query.term`, `query.cond`, …) accept every
+ * bracketed operator exactly as `filter.advanced` does — verified against the
+ * live API, which returns identical totals for the same expression in either —
+ * so calling brackets advancedFilter-only would route a working query away from
+ * the param it would have worked in. Upstream takes `SEARCH`, `DISTANCE`,
+ * `EXPANSION`, `COVERAGE`, and `TILT` the same way; the rule names the three
+ * forms a caller needs most.
  */
 const BRACKET_RULE =
-  '`[ ]` are valid only as part of an AREA[FieldName]value or RANGE[min, max] expression, which the free-text params accept as well as advancedFilter; a stray bracket fails.';
+  '`[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value, AREA[FieldName]RANGE[min, max], or SEARCH[Location](…), which the free-text params accept as well as advancedFilter; a bracket anywhere else fails unless quoted or backslash-escaped.';
 
 /**
  * The expression forms a `query_parse_error` quotes — in its message
@@ -168,7 +178,12 @@ const BRACKET_RULE =
  * code span instead of `AREA\[FieldName\]value`, so a caller copying one
  * carries no Markdown escape into its next call.
  */
-const PARSE_ERROR_LITERALS = ['AREA[FieldName]value', 'RANGE[min, max]', 'AREA[…]', 'RANGE[…]'];
+const PARSE_ERROR_LITERALS = [
+  'AREA[FieldName]value',
+  'AREA[FieldName]RANGE[min, max]',
+  'SEARCH[Location](…)',
+  '"HER2[2+]"',
+];
 
 /**
  * Reduce an upstream Essie/ANTLR parse-error body to one actionable sentence.
@@ -184,6 +199,12 @@ const PARSE_ERROR_LITERALS = ['AREA[FieldName]value', 'RANGE[min, max]', 'AREA[�
  * | `mismatched input 'X' expecting 'Y'` | the token found — `<EOF>` means input ran out with Y still due |
  * | `missing 'Y' at 'X'` | the token the parser **wanted**, so Y is the unclosed delimiter |
  *
+ * An open double quote swallows the rest of the query, so a second complaint
+ * about the end of the input can follow it; the quote is the fault, and its
+ * token goes unnamed because in advancedFilter it runs on into the clause the
+ * service appends. A set after `expecting` holds `)` only while a `(` is open;
+ * without it, a term is what the query lacks.
+ *
  * `<EOF>` is a position rather than a token, so it never makes a usable
  * offender. The `expecting {…}` grammar dump is dropped throughout — the token
  * list is noise to a caller. An unrecognized shape keeps the upstream
@@ -193,7 +214,11 @@ const PARSE_ERROR_LITERALS = ['AREA[FieldName]value', 'RANGE[min, max]', 'AREA[�
 function describeQueryParseError(text: string): string {
   const tail = 'Free-text fields otherwise take plain words plus AND, OR, NOT.';
   const unclosedNote =
-    "Every '(' needs a matching ')', and an AREA[…] or RANGE[…] expression needs its ']'.";
+    "Every '(' needs a matching ')', and an operator's '[', as in AREA[FieldName]value, needs its ']'.";
+
+  if (/^token recognition error at: '".*\n/.test(refusalSentence(text))) {
+    return `Query syntax error: a double quote is opened and never closed. ${tail}`;
+  }
 
   // `missing 'Y' at 'X'` quotes what the parser expected, never what the caller
   // typed — reporting Y as the offender names a character absent from the input.
@@ -202,13 +227,15 @@ function describeQueryParseError(text: string): string {
     return `Query syntax error: the query is missing a closing '${missing}'. ${unclosedNote} ${tail}`;
   }
 
-  // Same unclosed-delimiter condition reached by a different rule: input ended
-  // while a delimiter was still due.
+  // Input ended while a delimiter, or a term, was still due.
   if (text.includes("mismatched input '<EOF>'")) {
     const expected = text.match(/mismatched input '<EOF>' expecting '(.+?)'/)?.[1];
-    return expected
-      ? `Query syntax error: the query ends before its closing '${expected}'. ${unclosedNote} ${tail}`
-      : `Query syntax error: the query ends mid-expression, leaving a '(' or '[' unclosed. ${unclosedNote} ${tail}`;
+    if (expected) {
+      return `Query syntax error: the query ends before its closing '${expected}'. ${unclosedNote} ${tail}`;
+    }
+    return /mismatched input '<EOF>' expecting \{[^}]*'\)'/.test(text)
+      ? `Query syntax error: the query ends mid-expression, leaving a '(' unclosed. ${unclosedNote} ${tail}`
+      : `Query syntax error: the query ends where a term is still due, such as the value in AREA[FieldName]value. ${tail}`;
   }
 
   const offender =
@@ -223,7 +250,9 @@ function describeQueryParseError(text: string): string {
       ? BRACKET_RULE
       : /[()]/.test(offender)
         ? "Parentheses only group sub-expressions and must be matched; a stray '(' or ')' fails."
-        : 'Check for an unbalanced quote, bracket, or parenthesis.';
+        : /^(?:AND|OR|NOT)$/.test(offender)
+          ? 'AND and OR need a term on each side, and NOT one after it.'
+          : 'Check for an unbalanced quote, bracket, or parenthesis.';
     return `Query syntax error near '${offender}'. ${rule} ${tail}`;
   }
 
@@ -231,6 +260,9 @@ function describeQueryParseError(text: string): string {
   const detail = refusalSentence(text)
     .split(/\s*expecting [{(]/)[0]
     ?.trim();
+  if (detail === 'inner bool query clause cannot be null') {
+    return `Query syntax error: ${detail}, as when nothing follows an AND, OR, NOT, or '(', or an AREA[FieldName]value has no value. ${tail}`;
+  }
   return detail
     ? `Query syntax error: ${detail}. Free-text fields take plain words plus AND, OR, NOT.`
     : 'Query syntax error: the upstream parser rejected the query. Free-text fields take plain words plus AND, OR, NOT.';
@@ -879,6 +911,62 @@ function isRetryDeadline(err: unknown): err is McpError {
   );
 }
 
+/** Whether `err` is the pacer refusing a request a slot: the request never ran. */
+function isPacerShed(err: unknown): err is McpError {
+  return err instanceof McpError && err.data?.reason === 'pacer_shed';
+}
+
+/**
+ * The request queue had no place for a request none of whose attempts ran, so
+ * ClinicalTrials.gov never saw it. `data.retryAfter` is the pacer's: whole
+ * seconds until the queue as it stands has drained, at least 1.
+ */
+function queueFull(path: string, shed: McpError): McpError {
+  return rateLimited(
+    `This server's own request queue is full, and this request was not sent: no place in it opens in time for the call's ${CALL_BUDGET_MS} ms budget.`,
+    { path, reason: 'request_queue_full', retryAfter: shed.data?.retryAfter },
+    { cause: shed },
+  );
+}
+
+/**
+ * Whether a failed reference read ends the call waiting on it, where any other
+ * failure leaves the call to go on without the read: its caller cancelled, or
+ * the request queue had no place for the read. ClinicalTrials.gov never saw a
+ * read the queue refused, so going on would send names unchecked because this
+ * server was busy.
+ */
+function endsCall(err: unknown, ctx: Context): boolean {
+  return ctx.signal.aborted || isQueueFull(err);
+}
+
+/** Whether `err` is this server's refusal of a request its queue had no place for (queueFull). */
+function isQueueFull(err: unknown): err is McpError {
+  return err instanceof McpError && err.data?.reason === 'request_queue_full';
+}
+
+/**
+ * What a lookup on the error path finds, or undefined when it fails, its read
+ * refused a place in the queue included: it only words a suggestion, so no
+ * failure of its own replaces the ClinicalTrials.gov rejection being described.
+ *
+ * @throws the caller's cancellation.
+ */
+async function forSuggestion<T>(
+  lookup: Promise<T | undefined>,
+  ctx: Context,
+): Promise<T | undefined> {
+  try {
+    return await lookup;
+  } catch (err) {
+    if (ctx.signal.aborted) throw err;
+    ctx.log.warning('Suggestion lookup skipped — read failed', {
+      error: err instanceof Error ? err.message : String(err),
+    });
+    return undefined;
+  }
+}
+
 /**
  * The top level a route's 200 body must have before anything reads it — never
  * the records inside, since a schema per study, statistic, or field node would
@@ -1001,6 +1089,34 @@ function exhausted(path: string, failure: RetryableFailure, retries: number): Mc
   }
 }
 
+/** What an attempt came to, as a clause that counts no other attempt. */
+function attemptFailed(path: string, failure: RetryableFailure): string {
+  switch (failure.kind) {
+    case 'status':
+      return `ClinicalTrials.gov answered ${path} with HTTP ${failure.status}`;
+    case 'timeout':
+      return `ClinicalTrials.gov sent no answer to ${path} within ${failure.timeoutMs} ms`;
+    case 'body':
+      return `ClinicalTrials.gov answered ${path} with ${BODY_FAULTS[failure.fault]}`;
+    case 'connection':
+      return `The connection to ClinicalTrials.gov for ${path} failed (${failure.code})`;
+  }
+}
+
+/**
+ * The error a request ends with when the request queue has no place for its
+ * next attempt: the code and data the last attempt earned (`spent`, from
+ * exhausted), worded without the retries that were never sent.
+ */
+function retryUnqueued(path: string, { failure, spent }: FailedAttempt, shed: McpError): McpError {
+  return new McpError(
+    spent.code,
+    `${attemptFailed(path, failure)}, and this server's own request queue has no place for another attempt in time for the call's ${CALL_BUDGET_MS} ms budget.`,
+    spent.data,
+    { cause: shed },
+  );
+}
+
 /**
  * The transport code a fetch rejection carries: on the rejection itself (Bun)
  * or its cause (Node). Only the code is kept: Bun's rejection message names the
@@ -1048,11 +1164,19 @@ function untranslatedStatus(res: Response, path: string): Promise<McpError> {
 }
 
 /**
- * One attempt's outcome: the parsed body, or a failure a retry may clear,
- * already shaped as the error the request ends with should it be the last.
+ * An attempt that ran to a failure a retry may clear, and `spent`, the error
+ * the request ends with should no retry be left after it (exhausted).
+ */
+interface FailedAttempt {
+  failure: RetryableFailure;
+  spent: McpError;
+}
+
+/**
+ * One attempt's outcome: the parsed body, or a failure a retry may clear.
  * Every other failure is thrown.
  */
-type AttemptOutcome<T> = { ok: true; value: T } | { failure: McpError; ok: false };
+type AttemptOutcome<T> = { ok: true; value: T } | ({ ok: false } & FailedAttempt);
 
 /**
  * The field index built from a default `/studies/metadata` tree. A tree that
@@ -1237,8 +1361,9 @@ export class ClinicalTrialsService {
   private readonly validateFieldsLocally: boolean;
   /**
    * Every request's slot: starts at least MIN_INTERVAL_MS apart, in arrival
-   * order, whichever call or retry they belong to. A request that leaves the
-   * queue — its call cancelled or out of budget — spends no gap.
+   * order, whichever call or retry they belong to. A request whose slot cannot
+   * open in its call's time is refused when it asks (fetchJson), and one that
+   * leaves the queue — refused, or its call cancelled — spends no gap.
    */
   private readonly pacer = createPacer({
     name: 'clinicaltrials.gov',
@@ -1263,6 +1388,8 @@ export class ClinicalTrialsService {
   private searchAreasRead: Promise<ExtendedName[]> | undefined;
   /** Each call's one attempt at the second tier, shared by every consumer in that call. */
   private readonly extendedByCall = new WeakMap<Context, Promise<ExtendedIndex | undefined>>();
+  /** The call whose budget each refused reference read was judged on (awaitShared). */
+  private readonly refusedOn = new WeakMap<McpError, Context>();
   /** Each value-statistics call's one attempt at its second tier, the index-only read alone. */
   private readonly statisticsByCall = new WeakMap<Context, Promise<StatisticsIndex | undefined>>();
 
@@ -1497,7 +1624,8 @@ export class ClinicalTrialsService {
    * own, or one it joined — the index is read again on the full retry ladder
    * within this call's budget, and the index built is kept for every call.
    *
-   * @throws the caller's cancellation, never answered from the fallback read.
+   * @throws the caller's cancellation, or the queue's refusal of the shared read
+   * (endsCall), neither answered from the fallback read.
    */
   async searchFieldDefinitions(
     query: string,
@@ -1509,7 +1637,7 @@ export class ClinicalTrialsService {
     try {
       index = await this.getFieldIndex(ctx);
     } catch (err) {
-      if (ctx.signal.aborted) throw err;
+      if (endsCall(err, ctx)) throw err;
       ctx.log.debug('Field index read failed — reading it again with retries', {
         error: err instanceof Error ? err.message : String(err),
       });
@@ -1526,7 +1654,8 @@ export class ClinicalTrialsService {
    * disabled or /studies/metadata cannot be fetched — AREA[] names then reach
    * upstream as written.
    *
-   * @throws the caller's cancellation, which never passes for an unavailable index.
+   * @throws the caller's cancellation, or the queue's refusal of a read
+   * (endsCall), neither of which passes for an unavailable index.
    */
   async getAreaIndex(ctx: Context): Promise<AreaLookup | undefined> {
     const index = await this.areaFieldIndex(ctx);
@@ -1547,7 +1676,8 @@ export class ClinicalTrialsService {
    * local validation is disabled or the field index cannot be read; the read is
    * the call's one attempt, which the search's own validation then shares.
    *
-   * @throws the caller's cancellation, never passed off as an unreadable index.
+   * @throws the caller's cancellation, or the queue's refusal of the read
+   * (endsCall), neither passed off as an unreadable index.
    */
   async classifyProjection(fields: string[], ctx: Context): Promise<ProjectionClass> {
     if (!this.validateFieldsLocally) return 'unclassifiable';
@@ -1555,7 +1685,7 @@ export class ClinicalTrialsService {
     try {
       index = await this.getFieldIndex(ctx);
     } catch (err) {
-      if (ctx.signal.aborted) throw err;
+      if (endsCall(err, ctx)) throw err;
       return 'unclassifiable';
     }
     const { byPiece, caseFold, paths } = index;
@@ -1585,14 +1715,15 @@ export class ClinicalTrialsService {
    * and suggestions on an upstream rejection — or undefined, with a warning,
    * when local validation is disabled or /studies/metadata cannot be fetched.
    *
-   * @throws the caller's cancellation, which never passes for an unavailable index.
+   * @throws the caller's cancellation, or the queue's refusal of the read
+   * (endsCall), neither of which passes for an unavailable index.
    */
   private async areaFieldIndex(ctx: Context): Promise<FieldIndex | undefined> {
     if (!this.validateFieldsLocally) return undefined;
     try {
       return await this.getFieldIndex(ctx);
     } catch (err) {
-      if (ctx.signal.aborted) throw err;
+      if (endsCall(err, ctx)) throw err;
       ctx.log.warning('AREA[] field-name lookup skipped — metadata unavailable', {
         error: err instanceof Error ? err.message : String(err),
       });
@@ -1606,13 +1737,13 @@ export class ClinicalTrialsService {
    * `STRUCT` groups included (LeadSponsor). Undefined when the index is
    * unavailable or holds no such path, such as an index-only piece's. Runs on
    * the error path of a call whose AREA[] text already loaded the index, so it
-   * normally costs no request, and it fails open: a metadata failure never
-   * replaces the rejection being described.
+   * normally costs no request, and it fails open (forSuggestion): a metadata
+   * failure never replaces the rejection being described.
    *
    * @throws the caller's cancellation.
    */
   private async entryAtPath(path: string, ctx: Context): Promise<FieldIndexEntry | undefined> {
-    const index = await this.areaFieldIndex(ctx);
+    const index = await forSuggestion(this.areaFieldIndex(ctx), ctx);
     const piece = index?.paths.exact.get(path);
     return piece === undefined ? undefined : index?.byPiece.get(piece);
   }
@@ -1625,7 +1756,8 @@ export class ClinicalTrialsService {
    * reads it afresh. Undefined when either read fails, which leaves the call
    * exactly as it would be with the record tier alone.
    *
-   * @throws the caller's cancellation, never passed off as an unavailable tier.
+   * @throws the caller's cancellation, or the queue's refusal of either read
+   * (endsCall), neither passed off as an unavailable tier.
    */
   private getExtendedIndex(index: FieldIndex, ctx: Context): Promise<ExtendedIndex | undefined> {
     let attempt = this.extendedByCall.get(ctx);
@@ -1648,12 +1780,16 @@ export class ClinicalTrialsService {
   ): Promise<ExtendedIndex | undefined> {
     try {
       const [indexOnly, areas] = await this.untilCallEnds(
-        () => Promise.all([this.readIndexOnly(ctx), this.readSearchAreas(ctx)]),
+        () =>
+          Promise.all([
+            this.awaitShared(() => this.readIndexOnly(ctx), ctx),
+            this.awaitShared(() => this.readSearchAreas(ctx), ctx),
+          ]),
         ctx,
       );
       return buildExtendedIndex(index.entries, [...indexOnly, ...areas]);
     } catch (err) {
-      if (ctx.signal.aborted) throw err;
+      if (endsCall(err, ctx)) throw err;
       ctx.log.warning('Index-only piece and search-area lookup skipped — read failed', {
         error: err instanceof Error ? err.message : String(err),
       });
@@ -1670,7 +1806,8 @@ export class ClinicalTrialsService {
    * call's budget ends the wait, which sends the names it would have checked
    * upstream as written; the next call that needs it reads it afresh.
    *
-   * @throws the caller's cancellation, never passed off as an unavailable tier.
+   * @throws the caller's cancellation, or the queue's refusal of the read
+   * (endsCall), neither passed off as an unavailable tier.
    */
   private getStatisticsIndex(
     index: FieldIndex,
@@ -1689,10 +1826,13 @@ export class ClinicalTrialsService {
     ctx: Context,
   ): Promise<StatisticsIndex | undefined> {
     try {
-      const indexOnly = await this.untilCallEnds(() => this.readIndexOnly(ctx), ctx);
+      const indexOnly = await this.untilCallEnds(
+        () => this.awaitShared(() => this.readIndexOnly(ctx), ctx),
+        ctx,
+      );
       return buildStatisticsIndex(index.entries, indexOnly);
     } catch (err) {
-      if (ctx.signal.aborted) throw err;
+      if (endsCall(err, ctx)) throw err;
       ctx.log.warning('Index-only piece lookup skipped — read failed', {
         error: err instanceof Error ? err.message : String(err),
       });
@@ -1744,14 +1884,46 @@ export class ClinicalTrialsService {
    * await the same read, so one caller cancelling or running out of time must
    * not fail it for the rest. Each caller's wait ends on its own instead
    * (untilCallEnds), and the read stays bounded by its timeout.
+   *
+   * Its wait for a slot is the exception: bounded by the budget of `ctx`, the
+   * call that starts it, since a read that cannot go out in that call's time
+   * would hold it for nothing. A refusal is recorded as judged on that budget,
+   * so another call waiting on the read can ask on its own (awaitShared).
    */
   private readReference<T>(path: string, params: Record<string, string>, ctx: Context): Promise<T> {
     return this.fetchJson<T>(
       path,
       params,
       { ...ctx, signal: new AbortController().signal },
-      { jsonFormat: false, maxRetries: 0, timeoutMs: this.extendedReadTimeoutMs },
-    );
+      {
+        jsonFormat: false,
+        maxRetries: 0,
+        queuedFor: ctx,
+        timeoutMs: this.extendedReadTimeoutMs,
+      },
+    ).catch((err: unknown) => {
+      if (isQueueFull(err)) this.refusedOn.set(err, ctx);
+      throw err;
+    });
+  }
+
+  /**
+   * A reference read several calls share, as this call waits on it. One the
+   * queue refused on another call's budget says nothing about this call's, so it
+   * is asked for again; refused on this call's own, it ends the call (endsCall).
+   * Each round ends some call's one refusal, so the rounds are bounded. A call
+   * already over asks for nothing.
+   */
+  private async awaitShared<T>(read: () => Promise<T>, ctx: Context): Promise<T> {
+    for (;;) {
+      try {
+        return await read();
+      } catch (err) {
+        const judgedOn = isQueueFull(err) ? this.refusedOn.get(err) : undefined;
+        const askAgain = judgedOn !== undefined && judgedOn !== ctx;
+        if (!askAgain || ctx.signal.aborted || this.remainingMs(ctx) === 0) throw err;
+      }
+    }
   }
 
   /**
@@ -1765,7 +1937,10 @@ export class ClinicalTrialsService {
   private getFieldIndex(ctx: Context): Promise<FieldIndex> {
     let attempt = this.fieldIndexByCall.get(ctx);
     if (!attempt) {
-      attempt = this.untilCallEnds(() => this.loadFieldIndex(ctx), ctx);
+      attempt = this.untilCallEnds(
+        () => this.awaitShared(() => this.loadFieldIndex(ctx), ctx),
+        ctx,
+      );
       this.fieldIndexByCall.set(ctx, attempt);
     }
     return attempt;
@@ -1776,8 +1951,10 @@ export class ClinicalTrialsService {
    * attempt under its short timeout, on a context of its own, so no caller's
    * end fails it for the rest — and kept once built. A read that fails, or
    * answers with no fields (fieldIndexFrom), is dropped, and the next call
-   * reads afresh. Every consumer here can do without the index; the one whose
-   * answer is the index reads it again itself (searchFieldDefinitions).
+   * reads afresh. Every consumer here can do without an index that was asked
+   * for and failed; the one whose answer is the index reads it again itself
+   * (searchFieldDefinitions). A read the queue refused ends the call whose budget
+   * it was refused on (awaitShared, endsCall).
    */
   private loadFieldIndex(ctx: Context): Promise<FieldIndex> {
     if (this.fieldIndexLoad) return this.fieldIndexLoad;
@@ -1874,7 +2051,7 @@ export class ClinicalTrialsService {
    * ctx.log.notice so operators can spot recurring LLM mistakes without forcing
    * a tool-call round-trip.
    *
-   * @throws the caller's cancellation.
+   * @throws the caller's cancellation, or the queue's refusal of a read (endsCall).
    */
   private async normalizeFields(
     fields: string[],
@@ -1885,7 +2062,7 @@ export class ClinicalTrialsService {
     try {
       index = await this.getFieldIndex(ctx);
     } catch (err) {
-      if (ctx.signal.aborted) throw err;
+      if (endsCall(err, ctx)) throw err;
       // Fall through silently — validateFields runs next and emits the
       // metadata-unavailable warning + fail-open behavior on the same failure.
       return fields;
@@ -1944,6 +2121,8 @@ export class ClinicalTrialsService {
    * rejection is translated in the 400 handler. `@relevance` matches no entry
    * and passes through untouched; rewriteRelevance has already spelled it.
    * Returns the corrections for searchStudies to log beside the relevance ones.
+   *
+   * @throws the caller's cancellation, or the queue's refusal of a read (endsCall).
    */
   private async normalizeSort(
     sort: string,
@@ -1953,7 +2132,7 @@ export class ClinicalTrialsService {
     try {
       index = await this.getFieldIndex(ctx);
     } catch (err) {
-      if (ctx.signal.aborted) throw err;
+      if (endsCall(err, ctx)) throw err;
       // Same fail-open as normalizeFields — the request still reaches upstream.
       return { corrections: [], sort };
     }
@@ -1997,17 +2176,13 @@ export class ClinicalTrialsService {
     ctx: Context,
   ): Promise<Array<{ name: string; near: string[] }>> {
     if (!this.validateFieldsLocally) return [];
-    let index: FieldIndex;
-    try {
-      index = await this.getFieldIndex(ctx);
-    } catch {
-      return [];
-    }
+    const index = await forSuggestion(this.getFieldIndex(ctx), ctx);
+    if (!index) return [];
     const names = parseSortItems(sort)
       .map(({ name }) => name)
       .filter((name) => name.length > 0 && !name.startsWith('@'));
     const extended = names.some((name) => !index.byPiece.has(name))
-      ? await this.getExtendedIndex(index, ctx)
+      ? await forSuggestion(this.getExtendedIndex(index, ctx), ctx)
       : undefined;
     const indexOnly = extended?.extras.filter((e) => e.kind === 'index-only') ?? [];
     const blamed = names.filter((name) => {
@@ -2078,9 +2253,11 @@ export class ClinicalTrialsService {
       case 'unknown':
       case 'unsearchable': {
         const { name } = rejection;
-        const area = await this.getAreaIndex(ctx);
+        const area = await forSuggestion(this.getAreaIndex(ctx), ctx);
         const extended =
-          area?.extended && missesRecordTier(name, area) ? await area.extended() : undefined;
+          area?.extended && missesRecordTier(name, area)
+            ? await forSuggestion(area.extended(), ctx)
+            : undefined;
         const searchArea = extended?.extras.some(
           (e) => e.kind === 'search-area' && e.names.includes(name),
         );
@@ -2148,7 +2325,8 @@ export class ClinicalTrialsService {
    * checked go upstream unchecked, whose 404 for an unknown one is translated
    * in getFieldValues.
    *
-   * @throws the caller's cancellation, never logged as unavailable metadata.
+   * @throws the caller's cancellation, or the queue's refusal of a read
+   * (endsCall), neither logged as unavailable metadata.
    */
   private async validateFields(
     fields: string[],
@@ -2159,7 +2337,7 @@ export class ClinicalTrialsService {
     try {
       index = await this.getFieldIndex(ctx);
     } catch (err) {
-      if (ctx.signal.aborted) throw err;
+      if (endsCall(err, ctx)) throw err;
       // Fail open — if the metadata index can't be built, fall through to the
       // upstream API and let its error handling surface any problem. Worst case,
       // the agent gets the same error it would have without pre-validation.
@@ -2385,7 +2563,9 @@ export class ClinicalTrialsService {
    * upstream rejections into typed errors. `studyId` marks the single-study
    * route, the only one whose 404 means a study is missing; `envelope`
    * overrides the route's own (see Envelope); `maxRetries` and `timeoutMs`
-   * override the service's own for a read that must stay short.
+   * override the service's own for a read that must stay short; `queuedFor` is
+   * the call whose budget bounds the wait for a slot when the request runs on a
+   * context of its own.
    *
    * Each attempt waits its turn in the pacer and stops at `timeoutMs`; the
    * whole request — attempts, backoffs, and waits — stops when the call's
@@ -2397,6 +2577,11 @@ export class ClinicalTrialsService {
    * reports the rate limit, any other expiry `retry_deadline_exceeded`. The
    * caller's cancellation outranks both. A status the ladder below does not
    * translate is sent once (untranslatedStatus).
+   *
+   * An attempt whose slot cannot open with ANSWER_RESERVE_MS of that budget
+   * left is refused when it asks, and ends the request there: as
+   * `request_queue_full` when no attempt ran (queueFull), otherwise for the
+   * reason of the last one that did (retryUnqueued). An open slot is always taken.
    */
   private async fetchJson<T>(
     path: string,
@@ -2406,12 +2591,14 @@ export class ClinicalTrialsService {
       envelope,
       jsonFormat = true,
       maxRetries = this.maxRetries,
+      queuedFor = ctx,
       studyId,
       timeoutMs = this.timeoutMs,
     }: {
       envelope?: Envelope;
       jsonFormat?: boolean;
       maxRetries?: number;
+      queuedFor?: Context;
       studyId?: string;
       timeoutMs?: number;
     } = {},
@@ -2423,8 +2610,8 @@ export class ClinicalTrialsService {
     const deadlineMs = this.remainingMs(ctx);
     if (deadlineMs === 0) throw deadlineExceeded(path);
 
-    /** The failure of the last attempt that ran to an outcome; one the deadline cut off leaves it. */
-    let lastFailure: McpError | undefined;
+    /** The last attempt that ran to an outcome; one the deadline cut off, or the queue refused, leaves it. */
+    let last: FailedAttempt | undefined;
 
     /**
      * One request, already holding its pacer slot. `signal` aborts for the
@@ -2439,7 +2626,8 @@ export class ClinicalTrialsService {
       );
       const retry = (failure: RetryableFailure): AttemptOutcome<T> => ({
         ok: false,
-        failure: exhausted(path, failure, maxRetries),
+        failure,
+        spent: exhausted(path, failure, maxRetries),
       });
       try {
         const res = await fetch(url, {
@@ -2734,10 +2922,18 @@ export class ClinicalTrialsService {
     try {
       return await withRetry(
         async ({ signal }) => {
-          const outcome = await this.pacer.run(attempt, { signal });
+          const maxWaitMs = Math.max(0, this.remainingMs(queuedFor) - ANSWER_RESERVE_MS);
+          // Reworded here, inside the ladder: past it, the budget's own expiry
+          // can have replaced the refusal.
+          const outcome = await this.pacer
+            .run(attempt, { signal, maxWaitMs })
+            .catch((err: unknown) => {
+              if (!isPacerShed(err)) throw err;
+              throw last ? retryUnqueued(path, last, err) : queueFull(path, err);
+            });
           if (outcome.ok) return outcome.value;
-          lastFailure = outcome.failure;
-          throw outcome.failure;
+          last = outcome;
+          throw outcome.spent;
         },
         {
           maxRetries,
@@ -2747,7 +2943,7 @@ export class ClinicalTrialsService {
           signal: ctx.signal,
           context: ctx,
           operation: `ClinicalTrials.gov ${path}`,
-          isTransient: (err) => err === lastFailure,
+          isTransient: (err) => err === last?.spent,
         },
       );
     } catch (err) {
@@ -2755,12 +2951,12 @@ export class ClinicalTrialsService {
         throw requestCancelled('Request cancelled by caller', { path }, { cause: err });
       }
       if (isRetryDeadline(err)) {
-        // An answer that arrived as the budget ran out is still the answer.
-        if (err.cause instanceof McpError && err.cause !== lastFailure) throw err.cause;
-        if (lastFailure?.data?.reason === 'rate_limited') {
+        // An answer, or a refused place, that arrived as the budget ran out still stands.
+        if (err.cause instanceof McpError && err.cause !== last?.spent) throw err.cause;
+        if (last?.spent.data?.reason === 'rate_limited') {
           throw rateLimited(
             `Rate limited by ClinicalTrials.gov until this call's ${CALL_BUDGET_MS} ms time budget ran out`,
-            lastFailure.data,
+            last.spent.data,
             { cause: err },
           );
         }
@@ -2768,8 +2964,8 @@ export class ClinicalTrialsService {
       }
       // Retries spent: the last failure as this server words it, not the retry
       // helper's rewrap of it with an attempt count.
-      if (lastFailure !== undefined && err instanceof Error && err.cause === lastFailure) {
-        throw lastFailure;
+      if (last !== undefined && err instanceof Error && err.cause === last.spent) {
+        throw last.spent;
       }
       throw err;
     }

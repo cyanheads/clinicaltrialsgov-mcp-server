@@ -196,16 +196,13 @@ describe('searchStudies — injection and oversized inputs', () => {
     assertNoSecretLeak(result);
   });
 
-  it.each(['', '   '])(
-    'rejects a blank query (%j) rather than searching the whole registry',
-    async (query) => {
-      const ctx = createMockContext({ errors: searchStudies.errors });
-      await expect(
-        searchStudies.handler(searchStudies.input!.parse({ query }), ctx),
-      ).rejects.toMatchObject({ data: { reason: 'blank_value' } });
-      expect(mockService.searchStudies).not.toHaveBeenCalled();
-    },
-  );
+  it('rejects a whitespace-only query rather than searching the whole registry', async () => {
+    const ctx = createMockContext({ errors: searchStudies.errors });
+    await expect(
+      searchStudies.handler(searchStudies.input!.parse({ query: '   ' }), ctx),
+    ).rejects.toMatchObject({ data: { reason: 'blank_value' } });
+    expect(mockService.searchStudies).not.toHaveBeenCalled();
+  });
 
   // phaseFilter entries are interpolated into AREA[Phase]<entry>; an
   // expression there must be refused, never forwarded to widen the cohort (#144).
@@ -667,16 +664,13 @@ describe('getStudyCount — injection and output safety', () => {
     assertNoSecretLeak(result);
   });
 
-  it.each(['', '   '])(
-    'rejects a blank conditionQuery (%j) rather than counting the whole registry',
-    async (conditionQuery) => {
-      const ctx = createMockContext({ errors: getStudyCount.errors });
-      await expect(
-        getStudyCount.handler(getStudyCount.input!.parse({ conditionQuery }), ctx),
-      ).rejects.toMatchObject({ data: { reason: 'blank_value' } });
-      expect(mockService.countStudies).not.toHaveBeenCalled();
-    },
-  );
+  it('rejects a whitespace-only conditionQuery rather than counting the whole registry', async () => {
+    const ctx = createMockContext({ errors: getStudyCount.errors });
+    await expect(
+      getStudyCount.handler(getStudyCount.input!.parse({ conditionQuery: '   ' }), ctx),
+    ).rejects.toMatchObject({ data: { reason: 'blank_value' } });
+    expect(mockService.countStudies).not.toHaveBeenCalled();
+  });
 
   it.each([
     'PHASE3 OR AREA[StudyType]OBSERVATIONAL',

@@ -126,13 +126,107 @@ describe('statusFilter reaches upstream canonicalized', () => {
     );
   });
 
-  it('search_studies sends a spaced comma-joined list as one upstream-splittable value', async () => {
+  /** Answers as upstream does: 400 naming the first `,`/`|` piece that is no status, else one match. */
+  const answerStatusFilter = () =>
+    mockFetch.mockImplementation((url: unknown) => {
+      const sent = new URL(String(url)).searchParams.get('filter.overallStatus') ?? 'RECRUITING';
+      const known = new Set(['RECRUITING', 'COMPLETED', 'ACTIVE_NOT_RECRUITING', 'UNKNOWN']);
+      const bad = sent.split(/[,|]/).find((piece) => !known.has(piece));
+      return Promise.resolve(
+        bad === undefined
+          ? jsonResponse({ studies: [study('NCT00000001')], totalCount: 1 })
+          : enumRejection(bad),
+      );
+    });
+
+  it.each([
+    ['search_studies', searchStudies],
+    ['get_study_count', getStudyCount],
+  ] as const)(
+    '%s fails ["Active","not recruiting"] as enum_invalid naming ACTIVE',
+    async (_name, def) => {
+      answerStatusFilter();
+      const result = await runToolContract(
+        def as typeof searchStudies,
+        { statusFilter: ['Active', 'not recruiting'] },
+        { context: { errors: def.errors } },
+      );
+
+      expect(fetchedUrls()[0]?.searchParams.get('filter.overallStatus')).toBe(
+        'ACTIVE|NOT_RECRUITING',
+      );
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'enum_invalid', param: 'statusFilter', value: 'ACTIVE' } },
+      });
+    },
+  );
+
+  it('search_studies splits a spaced comma-joined list and sends it pipe-joined', async () => {
     mockFetch.mockResolvedValue(jsonResponse({ studies: [], totalCount: 0 }));
     const result = await runToolContract(searchStudies, { statusFilter: 'recruiting, completed' });
 
     expect(result.isError).toBeFalsy();
-    expect(fetchedUrls()[0]?.searchParams.get('filter.overallStatus')).toBe('RECRUITING,COMPLETED');
+    expect(fetchedUrls()[0]?.searchParams.get('filter.overallStatus')).toBe('RECRUITING|COMPLETED');
   });
+
+  // A joined string echoes as the list it was split into, as phaseFilter does;
+  // one that comes down to a single status stays a scalar.
+  it.each([
+    ['search_studies', 'RECRUITING,', 'RECRUITING', 'RECRUITING'],
+    ['search_studies', ',RECRUITING', 'RECRUITING', 'RECRUITING'],
+    ['search_studies', 'RECRUITING,RECRUITING', 'RECRUITING', 'RECRUITING'],
+    [
+      'search_studies',
+      'Active , not recruiting,',
+      'ACTIVE_NOT_RECRUITING',
+      'ACTIVE_NOT_RECRUITING',
+    ],
+    ['search_studies', 'RECRUITING,COMPLETED', 'RECRUITING|COMPLETED', ['RECRUITING', 'COMPLETED']],
+    ['get_study_count', 'RECRUITING|', 'RECRUITING', 'RECRUITING'],
+    [
+      'get_study_count',
+      'RECRUITING,,COMPLETED',
+      'RECRUITING|COMPLETED',
+      ['RECRUITING', 'COMPLETED'],
+    ],
+  ] as const)(
+    '%s sends %j as %s and echoes %j (#232)',
+    async (name, statusFilter, sent, echoed) => {
+      answerStatusFilter();
+      const def = name === 'search_studies' ? searchStudies : getStudyCount;
+      const result = await runToolContract(def as typeof searchStudies, { statusFilter });
+
+      expect(fetchedUrls()[0]?.searchParams.get('filter.overallStatus')).toBe(sent);
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 1,
+        searchCriteria: { statusFilter: echoed },
+      });
+      expect(seenText(result)).toContain(
+        `statusFilter: ${typeof echoed === 'string' ? echoed : `[${echoed.join(', ')}]`}`,
+      );
+    },
+  );
+
+  it.each([
+    ['search_studies', ',', searchStudies],
+    ['search_studies', ['RECRUITING', '​'], searchStudies],
+    ['get_study_count', ',', getStudyCount],
+  ] as [string, string | string[], typeof searchStudies][])(
+    '%s fails statusFilter %j as blank_value and sends nothing (#232)',
+    async (_name, statusFilter, def) => {
+      answerStatusFilter();
+      const result = await runToolContract(
+        def,
+        { statusFilter },
+        { context: { errors: def.errors } },
+      );
+
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'blank_value', param: 'statusFilter' } },
+      });
+      expect(mockFetch).not.toHaveBeenCalled();
+    },
+  );
 
   it.each([
     ['search_studies', searchStudies],
@@ -491,6 +585,163 @@ describe('comma- or pipe-joined fields reach upstream as separate names (#152)',
  * handler sends upstream (#154). `input.parse()` skips the alias stage, so the
  * `nctId` alias (#151) is only reachable here.
  */
+/** Form-driven clients send `""` for every field left empty. */
+describe('an exact empty string on an optional parameter reads as omitted (#233)', () => {
+  /** One call on a service of its own, so a test comparing two never waits on the pacer. */
+  const call = async (def: unknown, args: object) => {
+    mockFetch.mockClear();
+    mockGetService.mockReturnValue(
+      new ClinicalTrialsService(config, { maxRetries: 0, validateFieldsLocally: false }),
+    );
+    const { errors } = def as typeof searchStudies;
+    const result = await runToolContract(def as typeof searchStudies, args, {
+      context: { errors },
+    });
+    return {
+      isError: result.isError === true,
+      structured: result.structuredContent as Record<string, unknown>,
+      text: text(result),
+      urls: fetchedUrls().map(String),
+    };
+  };
+
+  /** Upstream holding `studies`, minting a cursor for every page that fills, as the live API does. */
+  const serve = (...studies: unknown[]) =>
+    mockFetch.mockImplementation((url: unknown) => {
+      const params = new URL(String(url)).searchParams;
+      const full = studies.length > 0 && studies.length >= Number(params.get('pageSize'));
+      return Promise.resolve(
+        jsonResponse({
+          studies,
+          ...(params.has('pageToken') ? {} : { totalCount: studies.length }),
+          ...(full ? { nextPageToken: 'next' } : {}),
+        }),
+      );
+    });
+
+  it.each([
+    ['search_studies', searchStudies],
+    ['get_study_count', getStudyCount],
+  ])('%s with no arguments asks for the whole registry and says so', async (_name, def) => {
+    serve(study('NCT00000001'));
+    const { structured, urls } = await call(def, {});
+
+    expect(urls).toHaveLength(1);
+    expect(structured).toMatchObject({ totalCount: 1 });
+    expect(structured.searchCriteria).toEqual({ sentinelFilterActive: true });
+  });
+
+  it.each([
+    ['search_studies', { fields: [''] }, 'blank_value', 'fields', searchStudies],
+    ['search_studies', { statusFilter: [''] }, 'blank_value', 'statusFilter', searchStudies],
+    ['search_studies', { statusFilter: ' ' }, 'blank_value', 'statusFilter', searchStudies],
+    ['search_studies', { nctIds: '' }, 'invalid_arguments', undefined, searchStudies],
+    ['get_study_count', { phaseFilter: ' ' }, 'blank_value', 'phaseFilter', getStudyCount],
+    ['get_study_count', { phaseFilter: '[""]' }, 'blank_value', 'phaseFilter', getStudyCount],
+    ['get_field_values', { fields: '' }, 'blank_value', 'fields', getFieldValues],
+    [
+      'get_study_results',
+      { nctIds: 'NCT00000001', sections: '' },
+      'invalid_arguments',
+      undefined,
+      getStudyResults,
+    ],
+    [
+      'find_eligible',
+      { age: 40, sex: 'ALL', conditions: [''], location: { country: 'Canada' } },
+      'blank_value',
+      'conditions',
+      findEligible,
+    ],
+    [
+      'find_eligible',
+      { age: 40, sex: 'ALL', conditions: ['asthma'], location: { country: '' } },
+      'blank_value',
+      'location.country',
+      findEligible,
+    ],
+  ])('%s still refuses %j as %s', async (_name, args, reason, param, def) => {
+    serve(study('NCT00000001'));
+    const { structured, urls } = await call(def, args);
+
+    const { data } = (structured as { error: { data: Record<string, unknown> } }).error;
+    expect(data.reason).toBe(reason);
+    if (param) expect(data.param).toBe(param);
+    expect(urls).toEqual([]);
+  });
+
+  const COUNT_FIELDS = [
+    'query',
+    'conditionQuery',
+    'interventionQuery',
+    'locationQuery',
+    'sponsorQuery',
+    'titleQuery',
+    'outcomeQuery',
+    'advancedFilter',
+    'geoFilter',
+    'statusFilter',
+    'phaseFilter',
+  ];
+  const SEARCH_FIELDS = [...COUNT_FIELDS, 'sort', 'pageToken', 'fields'];
+  const empty = (fields: string[]) => Object.fromEntries(fields.map((name) => [name, '']));
+
+  it.each([
+    ['search_studies', SEARCH_FIELDS, searchStudies],
+    ['get_study_count', COUNT_FIELDS, getStudyCount],
+  ])('%s answers a form with every field empty as it answers {}', async (_name, fields, def) => {
+    serve(study('NCT00000001'));
+    const omitted = await call(def, {});
+    const blank = await call(def, empty(fields));
+
+    expect(blank.urls).toHaveLength(1);
+    expect(blank).toEqual(omitted);
+    expect(blank.structured.searchCriteria).toEqual({ sentinelFilterActive: true });
+  });
+
+  it.each([
+    ['search_studies', SEARCH_FIELDS, searchStudies],
+    ['get_study_count', COUNT_FIELDS, getStudyCount],
+  ])('%s applies the one filter a form filled in', async (_name, fields, def) => {
+    serve(study('NCT00000001'));
+    const omitted = await call(def, { conditionQuery: 'obesity' });
+    const form = await call(def, { ...empty(fields), conditionQuery: 'obesity' });
+
+    expect(new URL(form.urls[0]!).searchParams.get('query.cond')).toBe('obesity');
+    expect(form).toEqual(omitted);
+    expect(form.structured.searchCriteria).toEqual({
+      conditionQuery: 'obesity',
+      sentinelFilterActive: true,
+    });
+  });
+
+  it('reads pageToken "" as a first page, never a finished walk', async () => {
+    serve();
+    const { structured, text: rendered } = await call(searchStudies, {
+      conditionQuery: 'obesity',
+      pageToken: '',
+    });
+
+    expect(structured).toMatchObject({
+      studies: [],
+      notice: 'Try broader or alternative search terms.',
+    });
+    expect(structured).not.toHaveProperty('pageExhausted');
+    expect(rendered).toContain('No studies matched the search criteria.');
+  });
+
+  it('drops the spent cursor of a first page requested with pageToken ""', async () => {
+    serve(study('NCT00000001'));
+    const form = await call(searchStudies, { pageSize: 1, pageToken: '' });
+    const continued = await call(searchStudies, { pageSize: 1, pageToken: 'next' });
+
+    expect(form.structured).toMatchObject({ totalCount: 1 });
+    expect(form.structured).not.toHaveProperty('nextPageToken');
+    // A real cursor is still a continuation, whose next page stays open.
+    expect(continued.structured).toMatchObject({ nextPageToken: 'next' });
+  });
+});
+
 describe('get_study_results nctIds forms reach upstream canonicalized (#154, #151)', () => {
   const forms = [
     ['a single ID', 'NCT03722472', 'NCT03722472'],
@@ -1357,9 +1608,10 @@ describe('a valid field upstream refuses where it stands (#183, #187)', () => {
       );
       expect(seenText(result)).toContain(`Recovery: ${RECOVERY_HINTS.query_parse_error}`);
       expect(text(result)).toContain(
-        'Field-scoped search uses `AREA[FieldName]value`, which works',
+        '`AREA[FieldName]value`, `SEARCH[Location](…)`, or `AREA[FieldName]RANGE[min, max]` with each bound a number',
       );
-      expect(text(result)).toContain('outside an `AREA[…]` / `RANGE[…]` expression');
+      expect(text(result)).toContain('in double quotes, as `"HER2[2+]"`, in query');
+      expect(text(result)).not.toContain('\\[2');
       expect(text(result)).not.toContain('AREA\\[');
     },
   );

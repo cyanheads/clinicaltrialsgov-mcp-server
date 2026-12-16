@@ -1586,16 +1586,39 @@ describe('searchStudies', () => {
       mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 0 });
     });
 
-    it.each(QUERY_PARAMS)(
-      'rejects an empty %s instead of searching the whole registry',
-      (param) => {
-        const ctx = createMockContext({ errors: searchStudies.errors });
-        return expectBlankValue(
-          searchStudies.handler(searchStudies.input!.parse({ [param]: '' }), ctx),
-          param,
-        );
-      },
-    );
+    // Form-driven clients send '' for a field left empty (#233).
+    it.each([
+      ...QUERY_PARAMS,
+      'advancedFilter',
+      'geoFilter',
+      'sort',
+      'pageToken',
+      'statusFilter',
+      'phaseFilter',
+      'fields',
+    ])('reads an empty %s as omitted beside the filter that was set', async (param) => {
+      const other = param === 'conditionQuery' ? 'titleQuery' : 'conditionQuery';
+      const ctx = createMockContext({ errors: searchStudies.errors });
+      const omittedCtx = createMockContext({ errors: searchStudies.errors });
+      const result = await searchStudies.handler(
+        searchStudies.input!.parse({ [other]: 'obesity', [param]: '' }),
+        ctx,
+      );
+      const omitted = await searchStudies.handler(
+        searchStudies.input!.parse({ [other]: 'obesity' }),
+        omittedCtx,
+      );
+
+      const [blankCall, omittedCall] = mockService.searchStudies.mock.calls;
+      expect(blankCall![0]).toEqual(omittedCall![0]);
+      expect(Object.values(blankCall![0])).toContain('obesity');
+      expect(result).toEqual(omitted);
+      expect(getEnrichment(ctx)).toEqual(getEnrichment(omittedCtx));
+      expect(getEnrichment(ctx).searchCriteria).toEqual({
+        [other]: 'obesity',
+        sentinelFilterActive: true,
+      });
+    });
 
     it.each(QUERY_PARAMS)('rejects a whitespace-only %s', (param) => {
       const ctx = createMockContext({ errors: searchStudies.errors });
@@ -1605,26 +1628,12 @@ describe('searchStudies', () => {
       );
     });
 
-    // Four strings whose consumers guard on plain truthiness: '' is falsy and
-    // silently dropped — the widening #99 exists to stop — while ' ' is truthy
-    // and forwarded upstream, splicing a blank term into a joined boolean
+    // Four strings whose consumers guard on plain truthiness: ' ' is truthy and
+    // would be forwarded upstream, splicing a blank term into a joined boolean
     // expression for advancedFilter and sending a malformed value for
-    // geoFilter and sort. pageToken fails both ways too (#122): '' restarts the
-    // walk at page one under the guise of continuing it, and ' ' 400s upstream
-    // as a malformed token (page_token_invalid) instead of naming the blank value.
+    // geoFilter and sort. A ' ' pageToken 400s upstream as a malformed token
+    // (page_token_invalid) instead of naming the blank value (#122).
     const CONSTRAINT_PARAMS = ['advancedFilter', 'geoFilter', 'sort', 'pageToken'] as const;
-
-    it.each(CONSTRAINT_PARAMS)(
-      'rejects an empty %s instead of silently dropping the constraint',
-      async (param) => {
-        const ctx = createMockContext({ errors: searchStudies.errors });
-        await expectBlankValue(
-          searchStudies.handler(searchStudies.input!.parse({ [param]: '' }), ctx),
-          param,
-        );
-        expect(mockService.searchStudies).not.toHaveBeenCalled();
-      },
-    );
 
     it.each(CONSTRAINT_PARAMS)(
       'rejects a whitespace-only %s instead of forwarding whitespace upstream',
@@ -1663,7 +1672,7 @@ describe('searchStudies', () => {
     it('never reaches the service when a query value is blank', async () => {
       const ctx = createMockContext({ errors: searchStudies.errors });
       await expectBlankValue(
-        searchStudies.handler(searchStudies.input!.parse({ query: '' }), ctx),
+        searchStudies.handler(searchStudies.input!.parse({ query: ' ' }), ctx),
         'query',
       );
       expect(mockService.searchStudies).not.toHaveBeenCalled();
@@ -4069,7 +4078,7 @@ describe('searchStudies', () => {
       expect(mockService.searchStudies).not.toHaveBeenCalled();
     });
 
-    it.each([[[',']], [['NCTId', '']], [[]], ['']])(
+    it.each([[[',']], [['NCTId', '']], [[]], [['']], [' ']])(
       'answers %j with blank_value before any request',
       async (fields) => {
         const result = await runToolContract(

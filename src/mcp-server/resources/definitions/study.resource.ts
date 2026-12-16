@@ -37,8 +37,16 @@ export const studyResource = resource('clinicaltrials://{nctId}', {
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: 'ClinicalTrials.gov answered HTTP 429 on every attempt, or the call’s time budget ran out after a 429.',
+      when: 'ClinicalTrials.gov answered the last attempt with HTTP 429, and no other could follow: the retries were spent, the read’s time budget ran out, or this server’s own request queue had no place in time.',
       recovery: RECOVERY_HINTS.rate_limited,
+      retryable: true,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'request_queue_full',
+      code: JsonRpcErrorCode.RateLimited,
+      when: 'This server’s own request queue had no place within the read’s time budget for the study request, so it was not sent.',
+      recovery: RECOVERY_HINTS.request_queue_full,
       retryable: true,
       thrownBy: 'service',
     },

@@ -238,6 +238,34 @@ describe('findEligible', () => {
       );
     });
 
+    // One case per side of each test quoteQueryTerm applies; query-helpers.test.ts
+    // holds the full table (#230).
+    it.each([
+      [['Acute Lymphoblastic Leukemia', 'ALL'], '"Acute Lymphoblastic Leukemia" OR "ALL"'],
+      [['Acute Lymphoblastic Leukemia', 'all'], '"Acute Lymphoblastic Leukemia" OR all'],
+      [['HER2(+)', 'HER2(3+)'], '"HER2(+)" OR HER2(3+)'],
+      [['HER2[2+]', 'TILT[StudyFirstPostDate]x'], '"HER2[2+]" OR TILT[StudyFirstPostDate]x'],
+    ])(
+      'quotes what upstream misreads as syntax in %j on the search, every funnel count, and the replay (#230)',
+      async (conditions, expected) => {
+        mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 0 });
+        const result = await runToolContract(findEligible, { ...baseInput, conditions });
+
+        expect(mockService.searchStudies.mock.calls.map(([p]) => p.queryCond)).toEqual([expected]);
+        expect(mockService.countStudies.mock.calls.map(([p]) => p.queryCond)).toEqual([
+          expected,
+          expected,
+          expected,
+        ]);
+        expect(result.structuredContent).toMatchObject({
+          searchCriteria: { conditions, conditionQuery: expected },
+        });
+        expect(
+          readMarkdown((result.content as { text: string }[]).map((b) => b.text).join('\n')),
+        ).toContain(`conditionQuery=${expected}`);
+      },
+    );
+
     it('builds location query from city, state, country', async () => {
       mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 0 });
       const ctx = createMockContext({ errors: findEligible.errors });
@@ -1557,6 +1585,30 @@ describe('findEligible', () => {
       expect(seen).toContain(`locationQuery=${expected}`);
       expect(result.structuredContent).toMatchObject({ searchCriteria: { location: expected } });
     });
+
+    // Bare, `ALL` would match every site in the country and `OR` fail the query (#230).
+    it.each([
+      ['ALL', '"ALL"'],
+      ['OR', '"OR"'],
+      ['Orlando', 'Orlando'],
+    ])(
+      'sends the city %j as %s on the search, the stage counts, and the replay (#230)',
+      async (city, part) => {
+        mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 0 });
+        const result = await runToolContract(findEligible, {
+          ...baseInput,
+          location: { country: 'United States', city },
+        });
+        const expected = `SEARCH[Location](${part} AND AREA[LocationCountry]"United States")`;
+
+        expect(mainLocn()).toBe(expected);
+        expect(stageLocns()).toEqual([undefined, expected, expected]);
+        expect(result.structuredContent).toMatchObject({ searchCriteria: { location: expected } });
+        expect(
+          readMarkdown((result.content as { text: string }[]).map((b) => b.text).join('\n')),
+        ).toContain(`locationQuery=${expected}`);
+      },
+    );
 
     it('wraps a lone country too', async () => {
       await run({ country: 'United States' });

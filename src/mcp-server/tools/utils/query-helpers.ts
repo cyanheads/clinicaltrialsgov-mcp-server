@@ -34,33 +34,38 @@ export function toArray(v: string | string[] | undefined): string[] | undefined 
 }
 
 /**
- * Normalize a `statusFilter` to upstream's canonical `OverallStatus` spelling.
+ * Resolve a `statusFilter` to a list of upstream's canonical `OverallStatus`
+ * spellings.
  *
  * `filter.overallStatus` is matched case-sensitively upstream — `recruiting`
- * and `Recruiting` both 400 while `RECRUITING` succeeds — so each entry is
- * trimmed, uppercased, and every run of whitespace, hyphens, and underscores
- * collapsed to one `_`. No two statuses differ only in case or separators, so
- * the mapping is one-to-one. Whitespace around a `,` or `|` list delimiter
- * (both of which upstream splits on) is dropped first, so `recruiting, completed`
- * becomes `RECRUITING,COMPLETED` rather than a `_COMPLETED` token the caller
- * never wrote. The two registry display labels that differ from their API value
- * by more than case and separators, `Active, not recruiting` (its comma would
- * split it) and `Unknown status`, are mapped to `ACTIVE_NOT_RECRUITING` and
- * `UNKNOWN`; neither `ACTIVE`, `NOT_RECRUITING`, nor `UNKNOWN_STATUS` is a
- * status, so the mapping stays one-to-one. A value that still names no status
+ * and `Recruiting` both 400 while `RECRUITING` succeeds — so each piece between
+ * the `,` and `|` delimiters is trimmed, uppercased, and every run of
+ * whitespace, hyphens, and underscores collapsed to one `_`. No two statuses
+ * differ only in case or separators, so the mapping is one-to-one. The two
+ * registry display labels that differ from their API value by more than case
+ * and separators, `Active, not recruiting` and `Unknown status`, are mapped to
+ * `ACTIVE_NOT_RECRUITING` and `UNKNOWN`; neither `ACTIVE`, `NOT_RECRUITING`,
+ * nor `UNKNOWN_STATUS` is a status, so the mapping stays one-to-one. They are
+ * mapped inside one entry, before `splitListEntries` splits it: the comma in
+ * the first label is part of the label, and `['Active', 'not recruiting']`
+ * stays two values that name no status. A value that still names no status
  * reaches upstream in its normalized form and fails there with `enum_invalid`,
- * the same contract and recovery hint an unknown canonical value gets. A blank
- * entry becomes `''`, which `firstBlankListParam` still rejects.
+ * the same contract and recovery hint an unknown canonical value gets. An
+ * entry that splits to nothing becomes `''`, which `firstBlankListParam`
+ * rejects. Linear in the length of the filter.
  */
 export function normalizeStatusFilter(v: string | string[] | undefined): string[] | undefined {
-  return toArray(v)?.map((s) =>
-    s
-      .trim()
-      .toUpperCase()
-      .replace(/\s*([,|])\s*/g, '$1')
-      .replace(/[\s_-]+/g, '_')
-      .replace(/(^|[,|])ACTIVE,NOT_RECRUITING(?=$|[,|])/g, '$1ACTIVE_NOT_RECRUITING')
-      .replace(/(^|[,|])UNKNOWN_STATUS(?=$|[,|])/g, '$1UNKNOWN'),
+  return splitListEntries(
+    toArray(v)?.map((entry) =>
+      entry
+        .toUpperCase()
+        // The capture keeps each delimiter, so the rejoined text has the caller's own.
+        .split(/([,|])/)
+        .map((piece) => piece.trim().replace(/[\s_-]+/g, '_'))
+        .join('')
+        .replace(/(^|[,|])ACTIVE,NOT_RECRUITING(?=$|[,|])/g, '$1ACTIVE_NOT_RECRUITING')
+        .replace(/(^|[,|])UNKNOWN_STATUS(?=$|[,|])/g, '$1UNKNOWN'),
+    ),
   );
 }
 
@@ -130,7 +135,7 @@ const PHASE_BY_KEY = new Map<string, string>([
  * the cohort past the phase constraint. Quotes are ignored in matching, so a
  * piece of only quotes, whitespace, and format characters carries no content:
  * it is dropped like an empty piece, and an entry left with nothing stays `''`
- * for `firstBlankListParam`.
+ * for `firstBlankListParam`. Linear in the length of the filter.
  */
 export function normalizePhaseFilter(v: string | string[] | undefined): string[] | undefined {
   return toArray(v)?.flatMap((entry) => {
@@ -138,9 +143,8 @@ export function normalizePhaseFilter(v: string | string[] | undefined): string[]
       (p) => visibleText(p.replace(/["']/g, '')).length > 0,
     );
     if (pieces.length === 0) return [''];
-    return pieces.map(
-      (p) => PHASE_BY_KEY.get(p.toUpperCase().replace(/[\s_"'-]/g, '')) ?? entry.trim(),
-    );
+    const whole = entry.trim();
+    return pieces.map((p) => PHASE_BY_KEY.get(p.toUpperCase().replace(/[\s_"'-]/g, '')) ?? whole);
   });
 }
 
@@ -169,13 +173,31 @@ export function invalidPhaseRejection(value: string): {
   };
 }
 
+/** `T` with every field that can hold `''` possibly unset. */
+type EmptyStringsOmitted<T> = { [K in keyof T]: '' extends T[K] ? T[K] | undefined : T[K] };
+
+/**
+ * A copy of a tool's input without the keys holding an exact `''`, which a
+ * form-driven client sends for every optional field left empty. Run it at the
+ * head of a handler, so every later read — a blank check, a mode gate, a test
+ * for `undefined` — sees the field as it sees an omitted one. Whitespace, an
+ * empty list, and a blank list entry are kept for `firstBlankParam` and
+ * `firstBlankListParam` to reject. Top level only, and only for optional
+ * fields: a required one would lose its `blank_value` answer.
+ */
+export function omitEmptyStrings<T extends object>(input: T): EmptyStringsOmitted<T> {
+  return Object.fromEntries(
+    Object.entries(input).filter(([, value]) => value !== ''),
+  ) as EmptyStringsOmitted<T>;
+}
+
 /**
  * Name the first supplied-but-blank string parameter, or `undefined` when every
  * supplied value carries non-whitespace. Omitted parameters are skipped —
  * omission keeps its documented meaning; only a value the caller actually
- * supplied is judged. Trimming, not a length check: `' '` is as empty as `''`,
- * and the upstream query builder drops both, silently widening the request to
- * the whole registry instead of constraining it.
+ * supplied is judged. Trimming, not a length check: `' '` constrains a request
+ * no more than `''` does. `''` reaches this check only on a required parameter;
+ * on an optional one `omitEmptyStrings` has already read it as unset.
  */
 export function firstBlankParam(params: Record<string, string | undefined>): string | undefined {
   for (const [name, value] of Object.entries(params)) {
@@ -202,7 +224,9 @@ export function firstBlankListParam(
 /**
  * Actionable message for a parameter supplied with a blank value. Leads with
  * the fix that works on a required parameter too — omitting one of those fails
- * the schema and returns a bare -32602 with no reason and no recovery hint.
+ * the schema and returns a bare -32602 with no reason and no recovery hint. The
+ * empty string it names is the required parameter's case: an optional one left
+ * `''` is read as unset (`omitEmptyStrings`) and never draws this message.
  */
 export function blankValueMessage(param: string): string {
   return `Parameter '${param}' was supplied with a blank value — an empty or whitespace-only string, an empty list, or a list carrying a blank entry. Supply a value containing non-whitespace, or for a list at least one non-blank entry; omit the parameter entirely only if it is optional and you meant to leave it unset.`;
@@ -236,10 +260,47 @@ export function buildAdvancedFilter(
 }
 
 /**
- * Keep valid single-token grammar bare. Quoting a field expression or even
- * a hyphenated condition changes its match set. Unmatched delimiters and a
- * trailing backslash cannot stand alone as an operand, so quote those terms
- * like multi-word phrases before joining them with OR (#227).
+ * The operators that take a `[…]` argument. `EXPAND` and `COVER` are upstream's
+ * short forms of `EXPANSION` and `COVERAGE`.
+ */
+const BRACKET_OPERATORS = [
+  'AREA',
+  'RANGE',
+  'SEARCH',
+  'DISTANCE',
+  'EXPANSION',
+  'EXPAND',
+  'COVERAGE',
+  'COVER',
+  'TILT',
+];
+
+/**
+ * The words upstream reads as operators when one is a whole operand: `ALL`
+ * matches every study, `MISSING` none, and the rest are refused. Upstream
+ * matches them case-sensitively, so `all` and `Missing` are plain words, and so
+ * are `MIN` and `MAX` outside a `RANGE[]` (#230).
+ */
+const OPERATOR_WORDS = new Set([...BRACKET_OPERATORS, 'ALL', 'AND', 'OR', 'NOT', 'MISSING']);
+
+/**
+ * Render a condition as one operand of an OR join: quoted as a phrase when
+ * upstream would not read it as the term it names, otherwise bare, since
+ * quoting a field expression, a hyphenated condition, or a group such as
+ * `HER2(3+)` changes its match set. Quoted are
+ *
+ * - a term with whitespace, a trailing backslash, or an unmatched delimiter,
+ *   none of which can stand alone as an operand (#227);
+ * - an operator word alone, whatever parentheses and commas surround it;
+ * - a `( )` group with no letter or digit in it: `HER2(+)` matches no study and
+ *   `HER2()` is refused;
+ * - a `[` that follows no operator name, which is refused (#230).
+ *
+ * The last two leave an expression bare: a term holding an operator's `[`, or
+ * AND, OR, or NOT as a whole word between delimiters. Quoted, the rest of it
+ * would be lost with the one part — `(asthma)OR(HER2(+))` finds the asthma
+ * studies bare and none quoted — and a fault ClinicalTrials.gov names, such as
+ * an unknown field or `area[…]` in lowercase, would pass for no match.
  *
  * An embedded `"` is stripped rather than escaped. Upstream Essie has no
  * working escape for a literal quote inside a quoted phrase and does not fail
@@ -250,40 +311,73 @@ export function buildAdvancedFilter(
  */
 export function quoteQueryTerm(term: string): string {
   const sanitized = term.replaceAll('"', '');
-  if (/\s/.test(sanitized) || sanitized.endsWith('\\')) return quotedPhrase(sanitized);
+  return /\s/.test(sanitized) || sanitized.endsWith('\\') || misreadAsSyntax(sanitized)
+    ? quotedPhrase(sanitized)
+    : sanitized;
+}
 
+/**
+ * Whether upstream reads a term as syntax that stands for nothing the term
+ * names, by the rules `quoteQueryTerm` lists. Takes a term with no whitespace
+ * and no trailing backslash.
+ */
+function misreadAsSyntax(term: string): boolean {
+  const loneWord = /^[(),]*([A-Z]+)[(),]*$/.exec(term)?.[1];
+  if (loneWord && OPERATOR_WORDS.has(loneWord)) return true;
+
+  /** Each open delimiter's closer, and how many pieces of text came before it. */
+  const open: { closer: string; textBefore: number }[] = [];
+  let textCount = 0;
+  let word = '';
+  let isExpression = false;
+  let hasMisreadPart = false;
   // A backslash shields the next character, including another backslash.
-  const closers: string[] = [];
-  for (let i = 0; i < sanitized.length; i++) {
-    const ch = sanitized[i];
-    if (ch === '\\') i++;
-    else if (ch === '(') closers.push(')');
-    else if (ch === '[') closers.push(']');
-    else if ((ch === ')' || ch === ']') && closers.pop() !== ch) return quotedPhrase(sanitized);
+  for (const [piece] of term.matchAll(/\\.|[()[\],]|[^\\()[\],]+/gu)) {
+    if (piece === '(' || piece === '[') {
+      if (piece === '[') {
+        if (BRACKET_OPERATORS.includes(word.toUpperCase())) isExpression = true;
+        else hasMisreadPart = true;
+      }
+      open.push({ closer: piece === '(' ? ')' : ']', textBefore: textCount });
+    } else if (piece === ')' || piece === ']') {
+      const opened = open.pop();
+      if (opened?.closer !== piece) return true;
+      if (piece === ')' && opened.textBefore === textCount) hasMisreadPart = true;
+    } else if (piece !== ',') {
+      if (/^(?:AND|OR|NOT)$/.test(piece)) isExpression = true;
+      if (/[\p{L}\p{N}]/u.test(piece)) textCount++;
+      word += piece;
+      continue;
+    }
+    word = '';
   }
-  return closers.length ? quotedPhrase(sanitized) : sanitized;
+  return open.length > 0 || (hasMisreadPart && !isExpression);
 }
 
 /**
  * Render a location search term (the city) as an operand inside
- * `SEARCH[Location](…)`: bare when it is a single run of letters and digits,
- * otherwise quoted as `quoteLocationLiteral` quotes it. Inside the wrapper a
- * bare part carrying punctuation under-matches — `Winston-Salem` finds a small
- * fraction of the studies its quoted form finds, every one of which lists a
- * Winston-Salem site — and a bare `(`, `)`, `[`, or `]` is query syntax that
- * would close the wrapper and regroup the expression around the rest of the
- * part. An embedded `"` is stripped before deciding.
+ * `SEARCH[Location](…)`: bare when it is a single run of letters and digits that
+ * is not an operator word, otherwise quoted as `quoteLocationLiteral` quotes it.
+ * Inside the wrapper a bare part carrying punctuation under-matches —
+ * `Winston-Salem` finds a small fraction of the studies its quoted form finds,
+ * every one of which lists a Winston-Salem site — a bare `(`, `)`, `[`, or `]`
+ * is query syntax that would close the wrapper and regroup the expression around
+ * the rest of the part, and a bare operator word is read as one, so `ALL` matches
+ * every site and `OR` fails the query (#230). An embedded `"` is stripped before
+ * deciding.
  */
 export function quoteLocationPart(part: string): string {
   const sanitized = part.replaceAll('"', '');
-  return /[^\p{L}\p{N}]/u.test(sanitized) ? quotedPhrase(sanitized) : sanitized;
+  return /[^\p{L}\p{N}]/u.test(sanitized) || OPERATOR_WORDS.has(sanitized)
+    ? quotedPhrase(sanitized)
+    : sanitized;
 }
 
 /**
  * Render a location value as one quoted literal, the form an
  * `AREA[LocationState]` or `AREA[LocationCountry]` operand always takes: left
- * bare there, a single word is read as syntax — `Missing` as the `MISSING`
- * operator. An embedded `"` is stripped, as in `quoteQueryTerm`. A backslash is
+ * bare there, an operator word is read as syntax — `MISSING` as a site that files
+ * no value. An embedded `"` is stripped, as in `quoteQueryTerm`. A backslash is
  * doubled: a single one escapes the closing quote, leaving the phrase open so a
  * later part's `)` regroups the expression, while upstream reads a doubled one
  * inside a phrase as a literal backslash.

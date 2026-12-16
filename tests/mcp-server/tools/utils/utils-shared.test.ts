@@ -167,11 +167,16 @@ describe('RECOVERY_HINTS', () => {
   });
 
   it('blank_value hint keeps the omission contrast, qualified to optional parameters (#113)', () => {
-    // Omission and a blank value still mean different things — an optional
-    // parameter left unset is not the same request as one sent blank.
+    // A value refused as blank was never read as unset, so an optional
+    // parameter meant to be unset has to be left out. An exact empty string is
+    // read as unset on several optional parameters (#233), so the hint names
+    // the forms it covers instead of contrasting omission with every blank.
     const hint = RECOVERY_HINTS.blank_value;
     expect(hint).toContain('optional');
-    expect(hint).toMatch(/omission and a blank value mean different things/i);
+    expect(hint).toContain(
+      'whitespace, an empty list, or a blank list entry does not leave it unset',
+    );
+    expect(hint).not.toMatch(/empty string/i);
   });
 
   it('study_not_found hint references NCT ID or clinicaltrials', () => {
@@ -186,8 +191,20 @@ describe('RECOVERY_HINTS', () => {
     expect(RECOVERY_HINTS.field_invalid.toLowerCase()).toMatch(/field_definitions|piece/);
   });
 
-  it('query_parse_error hint references AREA[] syntax or reserved chars', () => {
-    expect(RECOVERY_HINTS.query_parse_error.toLowerCase()).toMatch(/area\[|reserved/);
+  it('query_parse_error hint names every bracketed form and a way out on each tool that declares it (#235)', () => {
+    const hint = RECOVERY_HINTS.query_parse_error;
+    for (const form of [
+      'AREA[FieldName]value',
+      'AREA[FieldName]RANGE[min, max]',
+      'SEARCH[Location](…)',
+    ]) {
+      expect(hint).toContain(form);
+    }
+    expect(hint).toContain('in double quotes, as "HER2[2+]"');
+    // find_eligible strips double quotes, so quoting cannot clear its failure.
+    expect(hint).toContain(
+      'clinicaltrials_find_eligible strips double quotes, so give it plain condition names',
+    );
   });
 
   it('path_not_found hint names the mode-based shape, not the removed no-args overview (#87)', () => {

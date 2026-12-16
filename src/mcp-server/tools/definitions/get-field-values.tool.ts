@@ -228,8 +228,16 @@ export const getFieldValues = tool('clinicaltrials_get_field_values', {
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: 'ClinicalTrials.gov answered HTTP 429 on every attempt, or the call’s time budget ran out after a 429.',
+      when: 'ClinicalTrials.gov answered the last attempt with HTTP 429, and no other could follow: the retries were spent, the call’s time budget ran out, or this server’s own request queue had no place in time.',
       recovery: RECOVERY_HINTS.rate_limited,
+      retryable: true,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'request_queue_full',
+      code: JsonRpcErrorCode.RateLimited,
+      when: 'This server’s own request queue had no place within the call’s time budget for the value statistics, or for a field-metadata read that checks the names in fields, so that request was not sent.',
+      recovery: RECOVERY_HINTS.request_queue_full,
       retryable: true,
       thrownBy: 'service',
     },
@@ -296,7 +304,7 @@ export const getFieldValues = tool('clinicaltrials_get_field_values', {
               .boolean()
               .optional()
               .describe(
-                'True when the field is repeated — array-typed itself (Phase, Condition) or nested under a repeated object (LocationCountry, one per site) — so a study can carry several values and the per-value studiesCount buckets sum above the study total. Use to avoid computing a percentage against the corpus. Absent for a single-valued field, and for any field the notice names as not determined.',
+                'True when the field is repeated — array-typed itself (Phase, Condition) or nested under a repeated object (LocationCountry, one per site) — so a study can carry several values and the per-value studiesCount buckets sum above the study total and are not a percentage breakdown of the corpus. Absent for a single-valued field, and for any field the notice names as not determined.',
               ),
             // ENUM / STRING fields
             uniqueValuesCount: z

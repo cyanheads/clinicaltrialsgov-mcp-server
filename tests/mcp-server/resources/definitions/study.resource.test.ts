@@ -3,7 +3,12 @@
  * @module tests/mcp-server/resources/definitions/study.resource
  */
 
-import { JsonRpcErrorCode, serviceUnavailable, timeout } from '@cyanheads/mcp-ts-core/errors';
+import {
+  JsonRpcErrorCode,
+  rateLimited,
+  serviceUnavailable,
+  timeout,
+} from '@cyanheads/mcp-ts-core/errors';
 import { createMockContext } from '@cyanheads/mcp-ts-core/testing';
 import { httpErrorFromResponse } from '@cyanheads/mcp-ts-core/utils';
 import { createWorkerHandler } from '@cyanheads/mcp-ts-core/worker';
@@ -351,6 +356,50 @@ describe('studyResource', () => {
         });
       },
     );
+  });
+
+  /**
+   * A read waits in the same request queue as every tool call, and is refused
+   * when it asks for a place that cannot come in its time (#236).
+   */
+  describe('a full request queue through resources/read (#236)', () => {
+    afterEach(() => {
+      vi.unstubAllEnvs();
+    });
+
+    it('declares request_queue_full, and answers it with the seconds to wait and the hint to repeat', async () => {
+      vi.stubEnv('MCP_LOG_LEVEL', 'error');
+      const declared = (studyResource.errors ?? []) as readonly { reason: string }[];
+      expect(declared.filter((e) => e.reason === 'request_queue_full')).toEqual([
+        {
+          reason: 'request_queue_full',
+          code: JsonRpcErrorCode.RateLimited,
+          when: expect.stringMatching(/^This server’s own request queue had no place/),
+          recovery: RECOVERY_HINTS.request_queue_full,
+          retryable: true,
+          thrownBy: 'service',
+        },
+      ]);
+      const thrown = rateLimited(
+        "This server's own request queue is full, and this request was not sent: no place in it opens in time for the call's 50000 ms budget.",
+        { path: '/studies/NCT03722472', reason: 'request_queue_full', retryAfter: 50 },
+      );
+      mockService.getStudy.mockRejectedValue(thrown);
+
+      const wire = await readThroughServer();
+
+      expect(wire).toMatchObject({
+        code: JsonRpcErrorCode.RateLimited,
+        message: thrown.message,
+        data: {
+          path: '/studies/NCT03722472',
+          reason: 'request_queue_full',
+          recovery: { hint: 'Wait retryAfter seconds, then repeat the same call unchanged.' },
+          retryAfter: 50,
+          retryable: true,
+        },
+      });
+    });
   });
 
   /**

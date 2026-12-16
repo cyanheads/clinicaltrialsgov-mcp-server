@@ -39,6 +39,7 @@ import {
   invalidPhaseRejection,
   normalizePhaseFilter,
   normalizeStatusFilter,
+  omitEmptyStrings,
   PHASE_VALUES,
   splitListEntries,
   toArray,
@@ -401,7 +402,8 @@ function renderRequestedFieldsStudy(study: Record<string, unknown>): string[] {
 }
 
 export const searchStudies = tool('clinicaltrials_search_studies', {
-  description: `Search for clinical trial studies from ClinicalTrials.gov. Supports full-text and field-specific queries, status/phase/geographic filters, pagination, sorting, and field selection. Returns a compact per-study index by default; pass the fields parameter to get specific leaves at full fidelity — full study records are ~70KB each.`,
+  description:
+    'Search for clinical trial studies from ClinicalTrials.gov. Supports full-text and field-specific queries, status/phase/geographic filters, pagination, sorting, and field selection. Returns a compact per-study index by default; pass the fields parameter to get specific leaves at full fidelity — full study records are ~70KB each. Query syntax, in query, the *Query parameters, and advancedFilter: words separated by spaces or `,` must all match, themselves or as a synonym of the concept they name together (heart attack also finds myocardial infarction); uppercase AND, OR, and NOT combine terms, AND binding before OR, and `( )` group them; `[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value, AREA[FieldName]RANGE[min, max], or SEARCH[Location](…), and a bracket anywhere else fails unless quoted or backslash-escaped. Double quotes keep a term from being read as syntax, so quote one that would be: "ALL" (bare, it matches every study) or "HER2(+)" (bare, it matches none).',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -412,7 +414,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     {
       reason: 'blank_value',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A parameter was supplied with a blank, whitespace-only, or empty-list value. A fields or phaseFilter entry of only invisible format characters (zero-width space) is blank, and so is a phaseFilter entry of only quotes.',
+      when: 'A parameter was supplied with a whitespace-only value, an empty list, or a list carrying a blank entry. A fields, statusFilter, or phaseFilter entry of only delimiters or invisible format characters (zero-width space) is blank, and so is a phaseFilter entry of only quotes. An empty string on a text or list parameter other than nctIds is read as that parameter omitted.',
       recovery: RECOVERY_HINTS.blank_value,
     },
     {
@@ -438,7 +440,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     {
       reason: 'query_parse_error',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A free-text query or advancedFilter expression uses syntax the upstream Essie parser rejects — typically a `[` or `]` outside an AREA[…] / RANGE[…] expression, an unmatched `(` / `)`, or an unterminated quote in a query/conditionQuery/etc. value — or carries a DISTANCE[] operand it cannot read: a latitude or longitude that is not a number or is out of range, a radius under 1, past 500 mi or 805 km, or with no mi or km unit, or no radius at all. It is also the reason when ClinicalTrials.gov names no cause and only repeats an expression that holds no SEARCH[Location](…).',
+      when: 'A free-text query or advancedFilter expression uses syntax the upstream Essie parser rejects — typically a `[` or `]` that is not the argument of an operator such as AREA[…], RANGE[…], or SEARCH[Location](…), an unmatched `(` / `)`, or an unterminated quote in a query/conditionQuery/etc. value — or carries a DISTANCE[] operand it cannot read: a latitude or longitude that is not a number or is out of range, a radius under 1, past 500 mi or 805 km, or with no mi or km unit, or no radius at all. It is also the reason when ClinicalTrials.gov names no cause and only repeats an expression that holds no SEARCH[Location](…).',
       recovery: RECOVERY_HINTS.query_parse_error,
       thrownBy: 'service',
     },
@@ -472,8 +474,16 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
-      when: 'ClinicalTrials.gov answered HTTP 429 on every attempt, or the call’s time budget ran out after a 429.',
+      when: 'ClinicalTrials.gov answered the last attempt with HTTP 429, and no other could follow: the retries were spent, the call’s time budget ran out, or this server’s own request queue had no place in time.',
       recovery: RECOVERY_HINTS.rate_limited,
+      retryable: true,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'request_queue_full',
+      code: JsonRpcErrorCode.RateLimited,
+      when: 'This server’s own request queue had no place within the call’s time budget for the search, or for a field-metadata read that checks the names in fields, sort, or AREA[], so that request was not sent.',
+      recovery: RECOVERY_HINTS.request_queue_full,
       retryable: true,
       thrownBy: 'service',
     },
@@ -551,43 +561,43 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
         .string()
         .optional()
         .describe(
-          'General free-text search across all fields. Runs the 57-field relevance search ClinicalTrials.gov publishes for this parameter — NCTId, NCTIdAlias, OrgStudyId, SecondaryId, Acronym, BriefTitle, OfficialTitle, Condition, InterventionName, InterventionOtherName, Phase, StdAge, StudyType, BriefSummary, outcome measures and their descriptions, LeadSponsorName, CollaboratorName, the Location* fields, the Design* fields, and the ConditionAncestorTerm/InterventionAncestorTerm MeSH umbrellas — so a hit need not carry your term in the field you had in mind. Plain words plus AND, OR, NOT. `[ ]` are valid only inside an AREA[FieldName]value or RANGE[min, max] expression — those work here as well as in advancedFilter, so AREA[Phase]PHASE2 is accepted in this parameter; a stray bracket fails. `( )` group sub-expressions and work when matched; `,` acts as AND. The dedicated *Query parameters (conditionQuery, interventionQuery, etc.) scope a search to one field.',
+          'General free-text search across all fields. Runs the 57-field relevance search ClinicalTrials.gov publishes for this parameter — NCTId, NCTIdAlias, OrgStudyId, SecondaryId, Acronym, BriefTitle, OfficialTitle, Condition, InterventionName, InterventionOtherName, Phase, StdAge, StudyType, BriefSummary, outcome measures and their descriptions, LeadSponsorName, CollaboratorName, the Location* fields, the Design* fields, and the ConditionAncestorTerm/InterventionAncestorTerm MeSH umbrellas — so a hit need not carry your term in the field you had in mind. AREA[FieldName]value expressions work here as well as in advancedFilter, so AREA[Phase]PHASE2 is accepted in this parameter. The dedicated *Query parameters (conditionQuery, interventionQuery, etc.) scope a search to one field.',
         ),
       conditionQuery: z
         .string()
         .optional()
         .describe(
-          'Condition/disease-specific search. E.g., "Type 2 Diabetes", "non-small cell lung cancer". Matches Condition, BriefTitle, OfficialTitle, ConditionMeshTerm, ConditionAncestorTerm, Keyword, and NCTId. ConditionAncestorTerm is the MeSH umbrella above the conditions a study itself lists, so results run broader than those lists — a study can match a parent term it never names. Plain words plus AND/OR/NOT. `[ ]` are valid only inside an AREA[FieldName]value or RANGE[min, max] expression, which this parameter accepts; a stray bracket fails. `( )` group sub-expressions when matched; `,` acts as AND.',
+          'Condition/disease-specific search. E.g., "Type 2 Diabetes", "non-small cell lung cancer". Matches Condition, BriefTitle, OfficialTitle, ConditionMeshTerm, ConditionAncestorTerm, Keyword, and NCTId. ConditionAncestorTerm is the MeSH umbrella above the conditions a study itself lists, so results run broader than those lists — a study can match a parent term it never names.',
         ),
       interventionQuery: z
         .string()
         .optional()
         .describe(
-          'Intervention/treatment search. E.g., "pembrolizumab", "cognitive behavioral therapy". Matches InterventionName, InterventionType, ArmGroupType, InterventionOtherName, BriefTitle, OfficialTitle, ArmGroupLabel, InterventionMeshTerm, Keyword, InterventionAncestorTerm, InterventionDescription, and ArmGroupDescription. InterventionAncestorTerm is the MeSH umbrella above the interventions a study itself lists, so results run broader than those lists. Plain words plus AND/OR/NOT. `[ ]` are valid only inside an AREA[FieldName]value or RANGE[min, max] expression, which this parameter accepts; a stray bracket fails. `( )` group sub-expressions when matched; `,` acts as AND.',
+          'Intervention/treatment search. E.g., "pembrolizumab", "cognitive behavioral therapy". Matches InterventionName, InterventionType, ArmGroupType, InterventionOtherName, BriefTitle, OfficialTitle, ArmGroupLabel, InterventionMeshTerm, Keyword, InterventionAncestorTerm, InterventionDescription, and ArmGroupDescription. InterventionAncestorTerm is the MeSH umbrella above the interventions a study itself lists, so results run broader than those lists.',
         ),
       locationQuery: z
         .string()
         .optional()
         .describe(
-          'Location search — city, state, country, or facility name. Matches LocationCity, LocationState, LocationCountry, LocationFacility, and LocationZip; a study matches when any of its sites does. Plain words plus AND/OR/NOT. `[ ]` are valid only inside an AREA[FieldName]value or RANGE[min, max] expression, which this parameter accepts; a stray bracket fails. `( )` group sub-expressions when matched; `,` acts as AND.',
+          'Location search — city, state, country, or facility name. Matches LocationCity, LocationState, LocationCountry, LocationFacility, and LocationZip; a study matches when any of its sites does.',
         ),
       sponsorQuery: z
         .string()
         .optional()
         .describe(
-          'Sponsor/collaborator name search. Matches LeadSponsorName, CollaboratorName, and OrgFullName. Plain words plus AND/OR/NOT. `[ ]` are valid only inside an AREA[FieldName]value or RANGE[min, max] expression, which this parameter accepts; a stray bracket fails. `( )` group sub-expressions when matched; `,` acts as AND.',
+          'Sponsor/collaborator name search. Matches LeadSponsorName, CollaboratorName, and OrgFullName.',
         ),
       titleQuery: z
         .string()
         .optional()
         .describe(
-          'Search within study titles and acronyms only. Matches Acronym, BriefTitle, and OfficialTitle. Plain words plus AND/OR/NOT. `[ ]` are valid only inside an AREA[FieldName]value or RANGE[min, max] expression, which this parameter accepts; a stray bracket fails. `( )` group sub-expressions when matched; `,` acts as AND.',
+          'Search within study titles and acronyms only. Matches Acronym, BriefTitle, and OfficialTitle.',
         ),
       outcomeQuery: z
         .string()
         .optional()
         .describe(
-          'Search within outcome measure fields. Matches PrimaryOutcomeMeasure, SecondaryOutcomeMeasure, OtherOutcomeMeasure, and OutcomeMeasureTitle, plus their description counterparts PrimaryOutcomeDescription, SecondaryOutcomeDescription, OtherOutcomeDescription, OutcomeMeasureDescription, and OutcomeMeasurePopulationDescription — so a term appearing only in outcome prose still matches. Plain words plus AND/OR/NOT. `[ ]` are valid only inside an AREA[FieldName]value or RANGE[min, max] expression, which this parameter accepts; a stray bracket fails. `( )` group sub-expressions when matched; `,` acts as AND.',
+          'Search within outcome measure fields. Matches PrimaryOutcomeMeasure, SecondaryOutcomeMeasure, OtherOutcomeMeasure, and OutcomeMeasureTitle, plus their description counterparts PrimaryOutcomeDescription, SecondaryOutcomeDescription, OtherOutcomeDescription, OutcomeMeasureDescription, and OutcomeMeasurePopulationDescription — so a term appearing only in outcome prose still matches.',
         ),
       statusFilter: z
         .union([
@@ -637,17 +647,19 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
        * A lone string is wrapped as a one-element list here, comma or not, so the
        * handler can split `"NCTId,BriefTitle"`; the framework's own lone-string
        * repair refuses a string holding a comma. A `[`-leading string is left for
-       * the framework's stringified-array repair. The advertised schema stays
-       * `type: array`.
+       * the framework's stringified-array repair. An exact `''` becomes
+       * `undefined` here, since once wrapped it could not be told from `['']`;
+       * the inner array is optional to let it through. The advertised schema
+       * stays `type: array`.
        */
       fields: z
-        .preprocess(
-          (v) => (typeof v === 'string' && !v.trim().startsWith('[') ? [v] : v),
-          z.array(z.string()),
-        )
+        .preprocess((v) => {
+          if (v === '') return;
+          return typeof v === 'string' && !v.trim().startsWith('[') ? [v] : v;
+        }, z.array(z.string()).optional())
         .optional()
         .describe(
-          `PascalCase piece names to return, leaves or groups (a group such as StatusModule returns all of its fields); strongly recommended since full records are ~70KB. Omit for the compact index projection — an empty list is rejected, not treated as omission. A comma- or pipe-joined entry ("NCTId,BriefTitle") is split into separate names, and a full path as clinicaltrials_get_field_definitions prints it ("protocolSection.statusModule.overallStatus") is sent as its piece name. Common leaves: NCTId, BriefTitle, BriefSummary, OverallStatus, Phase, LeadSponsorName, Condition. Call clinicaltrials_get_field_definitions with a concept query (e.g., "adverse events", "eligibility") to find the exact leaf for any concept. Naming ResultsSection, or a module or group under it (OutcomeMeasuresModule, AdverseEventsModule), caps the page at 10 studies, since one record with posted results can run past 1 MB; a leaf under it (OutcomeMeasureTitle) keeps the server's usual cap. Naming ProtocolSection caps the page at 75, since a page of 200 runs past 2 MB; a module or leaf under it (StatusModule, BriefTitle) keeps the server's usual cap. A list takes the lowest cap any of its names earns.`,
+          `PascalCase piece names to return, leaves or groups (a group such as StatusModule returns all of its fields). Full study records are ~70KB. Omit for the compact index projection — an empty list is rejected, not treated as omission. A comma- or pipe-joined entry ("NCTId,BriefTitle") is split into separate names, and a full path as clinicaltrials_get_field_definitions prints it ("protocolSection.statusModule.overallStatus") is sent as its piece name. Common leaves: NCTId, BriefTitle, BriefSummary, OverallStatus, Phase, LeadSponsorName, Condition. Call clinicaltrials_get_field_definitions with a concept query (e.g., "adverse events", "eligibility") to find the exact leaf for any concept. Naming ResultsSection, or a module or group under it (OutcomeMeasuresModule, AdverseEventsModule), caps the page at 10 studies, since one record with posted results can run past 1 MB; a leaf under it (OutcomeMeasureTitle) keeps the server's usual cap. Naming ProtocolSection caps the page at 75, since a page of 200 runs past 2 MB; a module or leaf under it (StatusModule, BriefTitle) keeps the server's usual cap. A list takes the lowest cap any of its names earns.`,
         ),
       sort: z
         .string()
@@ -772,21 +784,23 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     searchCriteria: { render: formatSearchCriteria },
   },
 
-  async handler(input, ctx) {
-    // A supplied-but-blank value is not an omitted one: buildSearchQuery drops
-    // falsy values, so a blank query would widen the search to the entire
-    // registry, an empty `nctIds` list would drop `filter.ids` and answer an
-    // ID-scoped question with that same whole registry, and an empty `fields`
-    // list would silently fall back to the default projection. The constraint
-    // strings fail both ways — '' is falsy and dropped, while ' ' is truthy and
-    // forwarded, splicing a blank term into a joined boolean expression
-    // (advancedFilter) or sending upstream a whitespace value it can only
-    // reject (geoFilter, sort). Every list arm here judges `[]` in the handler
-    // rather than at the schema: a schema-only rejection runs before the
-    // handler and surfaces as a bare -32602 with no reason and no recovery
-    // hint, leaving the declared blank_value contract unreachable for exactly
-    // the input form it names. List entries are split on `,`/`|` before the
-    // check, so `[","]` is judged blank rather than as a field named ",".
+  async handler(rawInput, ctx) {
+    // An exact '' is a form field left empty, read as omitted by every line
+    // below; `fields` maps its own in the schema's preprocess. Any other blank
+    // is a value the caller meant to send: a whitespace query constrains
+    // nothing and would search the entire registry, an empty `nctIds` list
+    // would drop `filter.ids` and answer an ID-scoped question with that same
+    // whole registry, and an empty `fields` list would silently fall back to
+    // the default projection. A whitespace constraint is forwarded, splicing a
+    // blank term into a joined boolean expression (advancedFilter) or sending
+    // upstream a value it can only reject (geoFilter, sort, pageToken). Every
+    // list arm here judges `[]` in the handler rather than at the schema: a
+    // schema-only rejection runs before the handler and surfaces as a bare
+    // -32602 with no reason and no recovery hint, leaving the declared
+    // blank_value contract unreachable for exactly the input form it names.
+    // List entries are split on `,`/`|` before the check, so `[","]` is judged
+    // blank rather than as a field named ",".
+    const input = omitEmptyStrings(rawInput);
     const fields = splitListEntries(input.fields);
     const statusFilter = normalizeStatusFilter(input.statusFilter);
     const phaseFilter = normalizePhaseFilter(input.phaseFilter);

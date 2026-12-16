@@ -9,7 +9,7 @@
 
 export const RECOVERY_HINTS = {
   blank_value:
-    'Supply a value containing non-whitespace, or for a list parameter at least one non-blank entry. Only when the parameter is optional and you meant to leave it unset, omit it entirely instead — omission and a blank value mean different things here.',
+    'Supply a value containing non-whitespace, or for a list parameter at least one non-blank entry. Only when the parameter is optional and you meant to leave it unset, omit it entirely instead — whitespace, an empty list, or a blank list entry does not leave it unset.',
   study_not_found:
     'Verify the NCT ID at clinicaltrials.gov or call clinicaltrials_search_studies to discover a valid identifier.',
   ids_not_found:
@@ -19,7 +19,7 @@ export const RECOVERY_HINTS = {
   enum_invalid:
     'Call clinicaltrials_get_field_values with fields=["OverallStatus"] or fields=["Phase"] to see the valid enum values the filter accepts.',
   query_parse_error:
-    'Field-scoped search uses AREA[FieldName]value, which works in the free-text fields (query, conditionQuery, etc.) as well as in advancedFilter — call clinicaltrials_get_field_definitions to look up the right FieldName. A `[` or `]` outside an AREA[…] / RANGE[…] expression fails; `( )` group sub-expressions and are safe when matched; `,` acts as AND. Free-text fields otherwise take plain words plus AND, OR, NOT.',
+    'Close every `(`, `[`, and `"`, give each AND, OR, and NOT a term to join, and write operators in uppercase: AREA[FieldName]value, SEARCH[Location](…), or AREA[FieldName]RANGE[min, max] with each bound a number, an age such as 18 years, a yyyy-MM-dd date, MIN, or MAX. Text that only looks like syntax goes in double quotes, as "HER2[2+]", in query, a *Query parameter, or advancedFilter; clinicaltrials_find_eligible strips double quotes, so give it plain condition names, one per entry. Call clinicaltrials_get_field_definitions to look up a FieldName.',
   geo_invalid:
     'Build geoFilter as distance(lat,lon,radius) with a `mi` or `km` suffix on the radius and every number in plain decimal digits, e.g. distance(47.6062,-122.3321,50mi) — a bare radius is rejected, since upstream would read it as meters, and so is exponent notation such as 1e3. Keep latitude within [-90, 90], longitude within [-180, 180], and the radius above 0. Look up the city coordinates first.',
   sort_invalid:
@@ -27,7 +27,7 @@ export const RECOVERY_HINTS = {
   page_token_invalid:
     'Re-run the same search criteria without pageToken to restart from the first page, then pass each nextPageToken back unchanged. Tokens expire when ClinicalTrials.gov refreshes its data, so continue a walk promptly rather than storing a token for later.',
   path_not_found:
-    'Call clinicaltrials_get_field_definitions with mode="search" and query="phase" (or "enrollment") to find a path by concept, or mode="overview" for the top-level sections.',
+    'Call clinicaltrials_get_field_definitions with mode="search" and query="phase" (or "enrollment") to find a path by concept, or mode="overview" for the top-level sections. An index-only piece such as NumLocations is found only by the same drill with includeIndexedOnly: true.',
   mode_mismatch:
     'Each mode reads its own arguments: "search" takes query (and limit), "drill" takes path (and includeIndexedOnly), "overview" takes none. Drop the argument the selected mode does not read, or re-issue the call under the mode that reads it.',
   mode_requires:
@@ -35,9 +35,10 @@ export const RECOVERY_HINTS = {
   request_too_long:
     'Shorten the longest inputs — a free-text query, advancedFilter, or a long fields or conditions list — or split a long list across several calls with fewer entries each, so the request URL fits within the length ClinicalTrials.gov accepts.',
   rate_limited:
-    'ClinicalTrials.gov rate-limited the request after several retries; wait about a minute before trying again.',
+    'ClinicalTrials.gov rate-limited the request; wait about a minute before trying again.',
+  request_queue_full: 'Wait retryAfter seconds, then repeat the same call unchanged.',
   retry_deadline_exceeded:
-    'Retry after a minute or two. If the call asked for a lot at once — a large pageSize, many fields, or many nctIds — ask for less per call, or split the request across several calls.',
+    'Retry after a minute or two. If the call asked for a lot at once — a large pageSize, many fields, or many nctIds — ask for less.',
   upstream_timeout:
     'Retry after a few minutes. If it fails again, narrow the request — a more specific query or filter, a smaller pageSize, or fewer fields or nctIds — so ClinicalTrials.gov has less to compute and return.',
   upstream_unavailable:

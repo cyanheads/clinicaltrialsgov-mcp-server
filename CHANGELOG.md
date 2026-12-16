@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [2.12.1](changelog/2.12.x/2.12.1.md) — 2026-12-16
+
+find_eligible quotes conditions and cities that ClinicalTrials.gov would read as query syntax, blank form inputs read as omitted, drill mode ignores path case, and a request the server's queue cannot reach in time is refused at once as request_queue_full.
+
 ## [2.12.0](changelog/2.12.x/2.12.0.md) — 2026-12-12 · ⚠️ Breaking
 
 Adverse-event summaries distinguish missing counts from reported zeros. Check both counts before computing a rate.

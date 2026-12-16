@@ -1,6 +1,6 @@
 # clinicaltrialsgov-mcp-server - Directory Structure
 
-Generated on: 2026-12-12 18:05:55
+Generated on: 2026-12-16 09:54:48
 
 ```text
 clinicaltrialsgov-mcp-server/
@@ -264,6 +264,7 @@ clinicaltrialsgov-mcp-server/
 ├── server.json
 ├── tsconfig.build.json
 ├── tsconfig.json
+├── tsconfig.scripts.json
 └── vitest.config.ts
 ```
 

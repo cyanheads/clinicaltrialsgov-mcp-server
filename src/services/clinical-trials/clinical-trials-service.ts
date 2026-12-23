@@ -1954,15 +1954,14 @@ export class ClinicalTrialsService {
    * list takes the class with the lowest cap any of its names earns, in this
    * order:
    *
-   * - `results`: ResultsSection, a group under it (OutcomeMeasuresModule,
-   *   OutcomeMeasure), or a leaf under it with two or more repeated groups above
-   *   it (OutcomeMeasurementValue), counted on the field metadata.
+   * - `results`: ResultsSection, a group under it, or a leaf under it with two
+   *   or more repeated groups above it (OutcomeMeasurementValue), counted on the
+   *   field metadata.
    * - `protocol`: the protocol section itself, the `STRUCT` at path
    *   `protocolSection`.
-   * - `group`: any other group (StatusModule, DerivedSection), a leaf of the
-   *   study sites (LocationCity), planned outcomes (PrimaryOutcomeMeasure), or
-   *   references (ReferencePMID), or any other leaf under results
-   *   (OutcomeMeasureTitle).
+   * - `group`: any other group (EligibilityModule), a leaf of the study sites
+   *   (LocationCity), planned outcomes (PrimaryOutcomeMeasure), or references
+   *   (ReferencePMID), or any other leaf under results (OutcomeMeasureTitle).
    * - `other`: every other leaf, and a name the field index does not hold, which
    *   validation then refuses.
    *

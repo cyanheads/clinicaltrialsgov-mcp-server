@@ -53,10 +53,8 @@ const NCT_IDS_PER_CALL = 20;
 const NCT_ID_ENTRY_CEILING = 500;
 
 /**
- * Hard ceiling on `adverseEventTerm` entries. Each is compared with every
- * distinct event text of the call's studies on this server's own thread, so an
- * unbounded list would hold up every other call. Checked at the root on the
- * list `toArray` reads, so a JSON-stringified list meets it too.
+ * Hard ceiling on `adverseEventTerm` entries. Checked at the root on the list
+ * `toArray` reads, so a JSON-stringified list meets it too.
  */
 const EVENT_TERM_ENTRY_CEILING = 500;
 

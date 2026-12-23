@@ -140,7 +140,7 @@ Returns the complete study data model as a field tree.
 | Parameter             | Type      | Default | Description                 |
 | :-------------------- | :-------- | :------ | :-------------------------- |
 | `includeIndexedOnly`  | `boolean` | `false` | Also include index-only fields |
-| `includeHistoricOnly` | `boolean` | `false` | Only return historic fields |
+| `includeHistoricOnly` | `boolean` | `false` | Add the historic fields (`historicOnly: true`) to the tree, and the descriptions of 216 record fields the default response leaves out |
 
 ### Response Schema (`FieldNodeList`)
 
@@ -155,6 +155,10 @@ Each `FieldNode` contains:
 | `isEnum`      | `boolean`     | Whether the field is an enum type                          |
 | `children`    | `FieldNode[]` | Nested child fields                                        |
 | `description` | `string`      | Field description                                          |
+| `title`       | `string`      | The registry's label for the field, such as `Enrollment` for `EnrollmentCount`. Not on every field |
+| `altPieceNames` | `string[]`  | Other names the field is accepted under                    |
+| `indexedOnly` | `boolean`     | Set on index-only fields                                   |
+| `historicOnly` | `boolean`    | Set on historic fields                                     |
 
 ---
 
@@ -552,7 +556,8 @@ Counts are `query.cond` totals of 2026-12-16 unless another parameter is named.
 | `ALL` / `"ALL"` | 616,331 / 4,624 | Double quotes keep an operator word a term; `\ALL` does the same |
 | `HER2(+)` / `"HER2(+)"` | 0 / 4,104 | A `( )` group holding only symbols matches nothing |
 | `AREA[Condition]ALL` / `AREA[Condition]"ALL"` (`filter.advanced`) | 616,331 / 2,567 | The same after `AREA[]` |
-| `HER2[2+]` / `"HER2[2+]"` | HTTP 400 / 3 | A bracket that opens no operator's argument is a parse error unless quoted or backslash-escaped |
+| `HER2[2+]` / `"HER2[2+]"` | HTTP 400 / 3 | A bracket that opens no operator's argument is a parse error unless quoted |
+| `HER2\[2+\]` / `HER2 2` | 925 / 925 | An escaped bracket is read as a space, so it does not keep the bracket (December 2026) |
 
 ### RANGE Operator (dates and numbers)
 
@@ -562,6 +567,9 @@ AREA[FieldName]RANGE[min, max]
 
 - Use `MIN` for open lower bound, `MAX` for open upper bound
 - Date format: `yyyy-MM-dd`
+- A date with slashes is read month first (`MM/dd/yyyy`)
+- An impossible date in the lower bound is rolled over to a later one without an error: `2024-13-01` counts as `2025-01-01`, `2024-02-30` as `2024-03-01`, and `15/01/2024` as `2025-03-01` (December 2026)
+- In the upper bound, a month past 12 answers HTTP 400 with the body `Search error`; day 29–31 in a shorter month is read as its last day
 
 Examples:
 

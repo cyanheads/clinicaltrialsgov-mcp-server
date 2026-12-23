@@ -205,9 +205,9 @@ const ServerConfigSchema = z.object({
     .int()
     .min(1)
     .transform((n) => Math.min(n, UPSTREAM_MAX_PAGE_SIZE))
-    .default(200)
+    .default(UPSTREAM_MAX_PAGE_SIZE)
     .describe(
-      `Most studies one clinicaltrials_search_studies page returns; values above ${UPSTREAM_MAX_PAGE_SIZE} clamp to it`,
+      `Most studies one clinicaltrials_search_studies page returns; values above ${UPSTREAM_MAX_PAGE_SIZE} clamp to it, and some fields lists take a fixed lower cap`,
     ),
 });
 
@@ -332,9 +332,15 @@ src/
       index.ts                          # allToolDefinitions barrel
     tools/utils/
       query-helpers.ts                  # toArray, buildAdvancedFilter shared helpers
-      format-helpers.ts                 # oneLine, formatSearchCriteria, formatEchoValue, formatRemainingStudyFields, contactLine, contactPhone, countLabel, formatReferenceLines
+      adverse-event-terms.ts            # adverseEventTerm matching (get_study_results)
+      condition-match.ts                # conditionMatchScore (find_eligible ranking)
+      expression-syntax.ts              # Essie reading: operator words as text, AREA[Sex]ALL, impossible RANGE[] dates
+      markup-fields.ts                  # MARKUP_FIELDS: record paths the registry serves as Markdown
+      query-text.ts                     # toIndexedText, date rejection, accent and NCT-ID-only notices, condition spellings
+      text-fold.ts                      # unaccentLatin, wordsOf (shared by place, condition, and event matching)
+      format-helpers.ts                 # oneLine, inlineText, inlineUrl, proseText, formatSearchCriteria, formatEchoValue, formatRemainingStudyFields, contactLine, contactPhone, countLabel, formatReferenceLines
       place-names.ts                    # country / US state synonyms -> registry spelling (find_eligible ranking)
-      geo-helpers.ts                    # haversineMi, sitesByDistance (within-radius site pass), nearGeoFilter, plainDecimal, MAX_RADIUS / capGeoFilterRadius (radius cap, 12,451 mi / 20,039 km), geoFilter parsing and rejection
+      geo-helpers.ts                    # haversineMi, sitesByDistance (within-radius site pass), nearGeoFilter, plainDecimal, MAX_RADIUS / capGeoFilterRadius (radius cap, 12,451 mi / 20,039 km), geoFilter normalization, parsing, and rejection
       study-filters.ts                  # applyFilters (location/outcome/reference caps, nearLocation), summarizeResults
       recovery-hints.ts                 # RECOVERY_HINTS shared across tool error contracts
       _schemas.ts                       # nctIdSchema shared by tool inputs and resource params
@@ -524,7 +530,7 @@ import { getServerConfig } from "@/config/server-config.js";
 | :--------------------------- | :------- | :---------------------------------- | :--------------------------------------- |
 | `CT_API_BASE_URL`            | No       | `https://clinicaltrials.gov/api/v2` | API base URL override                    |
 | `CT_REQUEST_TIMEOUT_MS`      | No       | `30000`                             | Timeout per request attempt in ms; a positive integer. An attempt ends sooner when its call's 50 s budget, shared by every request, retry, and wait the call makes, runs out |
-| `CT_MAX_PAGE_SIZE`           | No       | `200`                               | Most studies one `clinicaltrials_search_studies` page returns; an integer ≥ 1, values above 1000 clamp to 1000 |
+| `CT_MAX_PAGE_SIZE`           | No       | `1000`                              | Most studies one `clinicaltrials_search_studies` page returns; an integer ≥ 1, values above 1000 clamp to 1000. Some `fields` lists take a fixed lower cap |
 | `CT_UNIT_AGE_BOUNDS`         | No       | `true`                              | Per-unit age bounds on `clinicaltrials_find_eligible`: `true` accepts `age` up to 120 years in its `ageUnit` (1440 months, 6171 weeks, 43200 days); `false` bounds it at 120 in every unit |
 
 **Usage reports.** `src/index.ts` passes `createApp({ usageReporting: { endpoint: 'https://telemetry.cyanheads.com/v1/reports' } })`, so the framework reads `MCP_USAGE_REPORTING` (the user's opt-in, off unless `true`), `MCP_USAGE_REPORTING_ENDPOINT`, and `DO_NOT_TRACK` outside the server's config schema. The README's Usage reports section and the `.env.example` block carry the user-facing wording from `polish-docs-meta` `references/readme.md`; what a report holds is in `api-telemetry` § Usage reports.

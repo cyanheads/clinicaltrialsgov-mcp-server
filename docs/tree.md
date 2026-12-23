@@ -1,6 +1,6 @@
 # clinicaltrialsgov-mcp-server - Directory Structure
 
-Generated on: 2026-12-16 09:54:48
+Generated on: 2026-12-23 05:43:53
 
 ```text
 clinicaltrialsgov-mcp-server/
@@ -178,12 +178,18 @@ clinicaltrialsgov-mcp-server/
 │   │       │   └── search-studies.tool.ts
 │   │       └── utils/
 │   │           ├── _schemas.ts
+│   │           ├── adverse-event-terms.ts
+│   │           ├── condition-match.ts
+│   │           ├── expression-syntax.ts
 │   │           ├── format-helpers.ts
 │   │           ├── geo-helpers.ts
+│   │           ├── markup-fields.ts
 │   │           ├── place-names.ts
 │   │           ├── query-helpers.ts
+│   │           ├── query-text.ts
 │   │           ├── recovery-hints.ts
-│   │           └── study-filters.ts
+│   │           ├── study-filters.ts
+│   │           └── text-fold.ts
 │   ├── services/
 │   │   └── clinical-trials/
 │   │       ├── clinical-trials-service.ts
@@ -199,13 +205,15 @@ clinicaltrialsgov-mcp-server/
 │   ├── fixtures/
 │   │   ├── nct03722472.json
 │   │   ├── nct06323538.json
-│   │   └── nct07062965.json
+│   │   ├── nct07062965.json
+│   │   └── study-field-types.json
 │   ├── helpers/
 │   │   ├── area-metadata.ts
 │   │   ├── commonmark.ts
 │   │   ├── cpu-timing.ts
 │   │   ├── format-parity.ts
-│   │   └── nct-ids.ts
+│   │   ├── nct-ids.ts
+│   │   └── plain-text.ts
 │   ├── mcp-server/
 │   │   ├── prompts/
 │   │   │   └── definitions/
@@ -226,10 +234,15 @@ clinicaltrialsgov-mcp-server/
 │   │       │   ├── search-studies.fuzz.test.ts
 │   │       │   └── search-studies.tool.test.ts
 │   │       ├── utils/
+│   │       │   ├── adverse-event-terms.test.ts
+│   │       │   ├── condition-match.test.ts
+│   │       │   ├── expression-syntax.test.ts
 │   │       │   ├── format-helpers.test.ts
 │   │       │   ├── geo-helpers.test.ts
 │   │       │   ├── place-names.test.ts
 │   │       │   ├── query-helpers.test.ts
+│   │       │   ├── query-text.test.ts
+│   │       │   ├── text-fold.test.ts
 │   │       │   └── utils-shared.test.ts
 │   │       ├── input-normalization.test.ts
 │   │       ├── security.test.ts

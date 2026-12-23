@@ -15,7 +15,7 @@
     "ignorePatterns": []
   },
   "outdated": {
-    "allowlist": []
+    "allowlist": ["fast-check"]
   },
   "lint": {},
   "packaging": {

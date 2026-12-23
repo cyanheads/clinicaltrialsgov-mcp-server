@@ -54,10 +54,10 @@
     },
     "CT_MAX_PAGE_SIZE": {
       "title": "Maximum page size",
-      "description": "Most studies one clinicaltrials_search_studies page returns; an integer of at least 1, values above 1000 clamp to 1000.",
+      "description": "Most studies one clinicaltrials_search_studies page returns; an integer of at least 1, values above 1000 clamp to 1000. Some fields lists take a fixed lower cap.",
       "type": "string",
       "required": false,
-      "default": "200"
+      "default": "1000"
     },
     "CT_UNIT_AGE_BOUNDS": {
       "title": "Per-unit age bounds",

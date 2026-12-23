@@ -7,7 +7,11 @@
  * @module tests/helpers/area-metadata
  */
 
-import { buildAreaIndex, flattenMetadata } from '@/services/clinical-trials/field-search.js';
+import {
+  buildAreaIndex,
+  type FieldIndexEntry,
+  flattenMetadata,
+} from '@/services/clinical-trials/field-search.js';
 import type { FieldNode, SearchAreaGroup } from '@/services/clinical-trials/types.js';
 
 /** Node fields kept verbatim from upstream: name, piece, sourceType, type, altPieceNames. */
@@ -350,3 +354,164 @@ export const LIVE_SEARCH_AREAS =
   'BasicSearch ConditionSearch InterventionSearch InterventionNameSearch ObsoleteConditionSearch ExternalIdsSearch ExternalIdTypesSearch EligibilitySearch OutcomeSearch OutcomeNameSearch TitleSearch LocationSearch ContactSearch NCTIdSearch IdSearch SponsorSearch FunderTypeSearch ResponsiblePartySearch PatientSearch'.split(
     ' ',
   );
+
+/**
+ * Twenty record fields with the titles and descriptions
+ * `/studies/metadata?includeHistoricOnly=true` gives them (captured 2026-12-22):
+ * the answers to the concept searches the ranking tests make, beside the fields
+ * that share the most words with those searches.
+ */
+export const LIVE_DEFINITIONS: FieldIndexEntry[] = [
+  {
+    name: 'delayedPosting',
+    piece: 'DelayedPosting',
+    path: 'protocolSection.statusModule.delayedPosting',
+    title: 'Delayed Posting',
+    description:
+      'At least one studied FDA-regulated device product has not been previously approved or cleared by FDA. Recruitment status is set to "Withheld"',
+  },
+  {
+    name: 'whyStopped',
+    piece: 'WhyStopped',
+    path: 'protocolSection.statusModule.whyStopped',
+    title: 'Reason why a study stopped',
+    description: 'Reason given for "Suspended", "Terminated" and "Withdrawn" studies',
+  },
+  {
+    name: 'resultsFirstSubmitDate',
+    piece: 'ResultsFirstSubmitDate',
+    path: 'protocolSection.statusModule.resultsFirstSubmitDate',
+    title: 'Results First Submitted Date',
+    description:
+      'The date on which the study sponsor or investigator first submits a study record with summary results information. There is typically a delay between the results first submitted date and when summary results information becomes available on ClinicalTrials.gov (the results first posted date).',
+  },
+  {
+    name: 'dispFirstSubmitDate',
+    piece: 'DispFirstSubmitDate',
+    path: 'protocolSection.statusModule.dispFirstSubmitDate',
+    title: 'Certification/Extension (aka Delayed Results) First Submitted Date',
+    description:
+      'The date on which the study sponsor or investigator first submitted a certification or an extension request to delay submission of results. A sponsor or investigator who submits a certification can delay results submission up to 2 years after this date, unless certain events occur sooner. There is typically a delay between the date the certification or extension request was submitted and the date the information is first available on ClinicalTrials.gov (certification/extension first posted).',
+  },
+  {
+    name: 'date',
+    piece: 'DispFirstPostDate',
+    path: 'protocolSection.statusModule.dispFirstPostDateStruct.date',
+    title: 'Certification/Extension First Posted Date',
+    description:
+      'The date on which information about a certification to delay submission of results or an extension request was first available on ClinicalTrials.gov. ClinicalTrials.gov does not indicate whether the submission was a certification or extension request. There is typically a delay between the date the study sponsor or investigator submitted the certification or extension request and the first posted date.',
+  },
+  {
+    name: 'name',
+    piece: 'LeadSponsorName',
+    path: 'protocolSection.sponsorCollaboratorsModule.leadSponsor.name',
+    title: 'Lead Sponsor Name',
+    description: 'Lead Sponsor Name',
+  },
+  {
+    name: 'count',
+    piece: 'EnrollmentCount',
+    path: 'protocolSection.designModule.enrollmentInfo.count',
+    title: 'Enrollment',
+    description:
+      'The estimated total number of participants to be enrolled (target number) or the actual total number of participants that are enrolled in the clinical study.',
+  },
+  {
+    name: 'interventions',
+    piece: 'Intervention',
+    path: 'protocolSection.armsInterventionsModule.interventions',
+    title: 'Intervention/Treatment',
+    description:
+      'Intervention associated with an arm/group or the investigational product available for expanded access',
+  },
+  {
+    name: 'name',
+    piece: 'InterventionName',
+    path: 'protocolSection.armsInterventionsModule.interventions.name',
+    title: 'Intervention Name',
+    description:
+      'A brief descriptive name used to refer to the investigational product. A non-proprietary name of the intervention must be used, if available. If a non-proprietary name is not available, a brief descriptive name or identifier must be used.',
+  },
+  {
+    name: 'otherNames',
+    piece: 'InterventionOtherName',
+    path: 'protocolSection.armsInterventionsModule.interventions.otherNames',
+    title: 'Other Intervention Name',
+    description:
+      'Other current and former name(s) or alias(es), if any, different from the Intervention Name(s), that the sponsor has used publicly to identify the intervention, including, but not limited to, past or present names such as brand name(s), or serial numbers.',
+  },
+  {
+    name: 'locations',
+    piece: 'Location',
+    path: 'protocolSection.contactsLocationsModule.locations',
+    title: 'Location',
+    description: 'A participating facility in a clinical study',
+  },
+  {
+    name: 'status',
+    piece: 'LocationStatus',
+    path: 'protocolSection.contactsLocationsModule.locations.status',
+    title: 'Individual site recruitment status',
+    description: 'The recruitment status of each participating facility in a clinical study.',
+  },
+  {
+    name: 'references',
+    piece: 'Reference',
+    path: 'protocolSection.referencesModule.references',
+    title: 'Citations to publications related to the protocol',
+    description:
+      'Background and/or results. Providers either enter the PubMed Unique Identifier (PMID) of an article or enter the full bibliographic citation.',
+  },
+  {
+    name: 'type',
+    piece: 'ReferenceType',
+    path: 'protocolSection.referencesModule.references.type',
+    title: 'Reference Type',
+    description:
+      'Indicate whether is a Result reference, background or derived. "Result" and "background" are assigned in response to the Yes/No for Results Reference, respectively; "derived" means references were automatically indexed by ClinicalTrials.gov',
+  },
+  {
+    name: 'citation',
+    piece: 'ReferenceCitation',
+    path: 'protocolSection.referencesModule.references.citation',
+    title: 'Reference Citation',
+    description: "A bibliographic reference in NLM's MEDLINE format",
+  },
+  {
+    name: 'participantFlowModule',
+    piece: 'ParticipantFlowModule',
+    path: 'resultsSection.participantFlowModule',
+    title: 'Participant Flow Module',
+    description:
+      'Information to document the progress of research participants through each stage of a study in a tabular format, including the number of participants who started and completed the clinical study. (Identical in purpose to a CONSORT flow diagram, but represented as tables).',
+  },
+  {
+    name: 'reasons',
+    piece: 'FlowReason',
+    path: 'resultsSection.participantFlowModule.periods.dropWithdraws.reasons',
+    description: 'Reason for Not Completed per arm/group',
+  },
+  {
+    name: 'numSubjects',
+    piece: 'FlowReasonNumSubjects',
+    path: 'resultsSection.participantFlowModule.periods.dropWithdraws.reasons.numSubjects',
+    title: 'Reason Group Number of Subjects',
+    description:
+      'Number of participants in each arm or group that did not complete the study or period, for each Reason Not Completed',
+  },
+  {
+    name: 'phone',
+    piece: 'PointOfContactPhone',
+    path: 'resultsSection.moreInfoModule.pointOfContact.phone',
+    title: 'Point of Contact Phone',
+    description:
+      'Office phone number of the designated individual. Use the format 123-456-7890 within the United States and Canada. If outside the United States and Canada, provide the full phone number, including the country code.',
+  },
+  {
+    name: 'hasResults',
+    piece: 'HasResults',
+    path: 'hasResults',
+    title: 'Has Results',
+    description: 'Flag that indicates if a study has posted results on public site',
+  },
+];

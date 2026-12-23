@@ -367,6 +367,12 @@ export interface FieldNode {
   children?: FieldNode[];
   description?: string;
   /**
+   * Set on the pieces of an earlier data model only `includeHistoricOnly=true`
+   * lists. No record holds one and every parameter refuses it, so the service
+   * drops these nodes as it reads the tree (withoutHistoric).
+   */
+  historicOnly?: boolean;
+  /**
    * Set on the search-index pieces only `includeIndexedOnly=true` lists
    * (`NumLocations`, `StudyFirstPostYear`): AREA[] and `sort` take them, but they
    * hold no record value, so `fields` does not. Absent on every record field.
@@ -376,6 +382,8 @@ export interface FieldNode {
   name: string;
   piece?: string;
   sourceType?: string;
+  /** The field's label in the registry's own data-element definitions (`Enrollment` for EnrollmentCount). Absent on some 70 fields. */
+  title?: string;
   type?: string;
 }
 

@@ -5,26 +5,20 @@
  * @module mcp-server/tools/utils/place-names
  */
 
+import { unaccentLatin, withoutMarks } from './text-fold.js';
+
 /**
  * The words of a place name, folded the way upstream folds a location match so
  * a site ranks the way it was found: `Montréal` and `Montreal`, `Wrocław` and
  * `Wroclaw`, `St. Louis` and `St Louis`. Lowercased first, since stripping
  * marks before lowercasing changes context-dependent case mappings (`İ`); then
- * decomposed and stripped of combining marks; then the Latin letters with no
- * decomposition mapped; then periods and apostrophes deleted, so `D.C.` is one
- * word, `dc`; then split on every run of anything but letters and digits. Each
- * step is one linear pass over the name.
+ * the accents taken off, the marks of every other script with them; then
+ * periods and apostrophes deleted, so `D.C.` is one word, `dc`; then split on
+ * every run of anything but letters and digits. Each step is one linear pass
+ * over the name.
  */
 export function foldedWords(name: string): string[] {
-  return name
-    .toLowerCase()
-    .normalize('NFD')
-    .replace(/\p{M}/gu, '')
-    .replaceAll('ß', 'ss')
-    .replaceAll('æ', 'ae')
-    .replaceAll('ø', 'o')
-    .replaceAll('ł', 'l')
-    .replaceAll('ı', 'i')
+  return withoutMarks(unaccentLatin(name.toLowerCase()))
     .replace(/[.'’‘ʼ]/g, '')
     .split(/[^\p{L}\p{N}]+/u)
     .filter((w) => w.length > 0);

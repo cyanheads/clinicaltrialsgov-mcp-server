@@ -64,6 +64,23 @@ describe('studyResource', () => {
     return (await studyResource.handler(parsed, ctx)) as ReadResult;
   };
 
+  it('names the study it read when the URI carried a previous ID (#247)', async () => {
+    const result = await read(
+      {
+        protocolSection: {
+          identificationModule: { nctId: 'NCT00080912', nctIdAliases: ['NCT00797173'] },
+        },
+        resultsSection: { outcomeMeasuresModule: { outcomeMeasures: [{ title: 'x' }] } },
+      },
+      'NCT00797173',
+    );
+
+    expect(mockService.getStudy).toHaveBeenCalledWith('NCT00797173', expect.anything());
+    expect(result.nctId).toBe('NCT00080912');
+    expect(result.retrieval?.nctId).toBe('NCT00080912');
+    expect(result.study.protocolSection.identificationModule.nctIdAliases).toEqual(['NCT00797173']);
+  });
+
   interface ReadResult {
     filtersApplied: Record<string, number>;
     nctId: string;
@@ -331,7 +348,7 @@ describe('studyResource', () => {
       [
         'upstream_timeout',
         () =>
-          timeout('ClinicalTrials.gov timed out (HTTP 504) on every attempt', {
+          timeout('ClinicalTrials.gov timed out (HTTP 504) on the last attempt', {
             path: '/studies/NCT03722472',
             lastError: 'Error: HTTP 504',
             lastStatus: 504,

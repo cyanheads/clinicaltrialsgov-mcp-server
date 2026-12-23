@@ -9,6 +9,7 @@
  */
 
 import { readFileSync } from 'node:fs';
+import { readMarkdown } from './commonmark.js';
 
 /** One primitive value in a structured payload, with the path that reached it. */
 export interface StructuredLeaf {
@@ -37,7 +38,11 @@ export function collectLeaves(
 }
 
 /**
- * Structured leaves whose literal value is absent from the rendered text.
+ * Structured leaves whose literal value is in neither the rendered text nor the
+ * text a CommonMark reader sees in it. A plain-text value is escaped where it
+ * renders (`CYP2C19\*2`), and a `markup` value arrives escaped, so each is found
+ * in one of the two. This says a value is there, not that it reads back
+ * unchanged: `misreadLines` (`tests/helpers/plain-text`) checks that.
  *
  * Booleans are excluded: they render as a word (`Yes`/`No`, `yes`/`no`) or as
  * the presence of a token rather than the literal `true`/`false`, so
@@ -45,11 +50,14 @@ export function collectLeaves(
  * render.
  */
 export function missingLeaves(structured: unknown, renderedText: string): StructuredLeaf[] {
-  return collectLeaves(structured).filter(({ value }) => {
+  const absent = collectLeaves(structured).filter(({ value }) => {
     if (value.length === 0) return false;
     if (value === 'true' || value === 'false') return false;
     return !renderedText.includes(value);
   });
+  if (absent.length === 0) return absent;
+  const read = readMarkdown(renderedText);
+  return absent.filter(({ value }) => !read.includes(value));
 }
 
 /** A boolean leaf of a structured payload: its keys from the root, and its dotted path. */

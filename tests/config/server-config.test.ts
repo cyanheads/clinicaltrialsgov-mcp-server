@@ -4,6 +4,7 @@
  */
 
 import { spawn } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
@@ -24,7 +25,7 @@ describe('getServerConfig', () => {
     const config = await loadConfig();
     expect(config.apiBaseUrl).toBe('https://clinicaltrials.gov/api/v2');
     expect(config.requestTimeoutMs).toBe(30_000);
-    expect(config.maxPageSize).toBe(200);
+    expect(config.maxPageSize).toBe(1000);
   });
 
   it('reads CT_API_BASE_URL from env', async () => {
@@ -52,7 +53,7 @@ describe('getServerConfig', () => {
     const config = await loadConfig();
     expect(config.apiBaseUrl).toBe('https://clinicaltrials.gov/api/v2');
     expect(config.requestTimeoutMs).toBe(30_000);
-    expect(config.maxPageSize).toBe(200);
+    expect(config.maxPageSize).toBe(1000);
   });
 
   it('treats unsubstituted MCPB user_config placeholders as unset', async () => {
@@ -63,7 +64,25 @@ describe('getServerConfig', () => {
     const config = await loadConfig();
     expect(config.apiBaseUrl).toBe('https://clinicaltrials.gov/api/v2');
     expect(config.requestTimeoutMs).toBe(30_000);
-    expect(config.maxPageSize).toBe(200);
+    expect(config.maxPageSize).toBe(1000);
+  });
+
+  it('ships the same page cap default in every manifest that passes one (#252)', async () => {
+    const read = async (file: string) =>
+      JSON.parse(await readFile(new URL(`../../${file}`, import.meta.url), 'utf8'));
+    const server = (await read('server.json')) as {
+      packages: { environmentVariables: { default?: string; name: string }[] }[];
+    };
+    const bundle = (await read('manifest.json')) as {
+      user_config: Record<string, { default?: string }>;
+    };
+
+    expect(
+      server.packages.map(
+        (pkg) => pkg.environmentVariables.find((v) => v.name === 'CT_MAX_PAGE_SIZE')?.default,
+      ),
+    ).toEqual(['1000', '1000']);
+    expect(bundle.user_config.CT_MAX_PAGE_SIZE?.default).toBe('1000');
   });
 
   it('caches config on subsequent calls', async () => {
@@ -168,7 +187,7 @@ describe('getServerConfig', () => {
     it('passes the full parse on a valid value', async () => {
       vi.stubEnv('CT_UNIT_AGE_BOUNDS', 'false');
       const config = await loadConfig();
-      expect(config.maxPageSize).toBe(200);
+      expect(config.maxPageSize).toBe(1000);
     });
   });
 });

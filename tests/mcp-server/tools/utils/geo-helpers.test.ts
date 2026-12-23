@@ -13,6 +13,7 @@ import {
   haversineMi,
   MAX_RADIUS,
   nearGeoFilter,
+  normalizeGeoFilter,
   parseGeoFilterCenter,
   plainDecimal,
   radiusCapNotice,
@@ -279,12 +280,6 @@ describe('describeGeoFilterRejection (#123)', () => {
     expect(describeGeoFilterRejection(geoFilter)).toBeUndefined();
   });
 
-  it('rejects surrounding whitespace — the value is forwarded as supplied and upstream rejects it too', () => {
-    expect(describeGeoFilterRejection('  distance(47.6,-122.9,50mi)  ')).toContain(
-      'Format must be distance(lat,lon,radius)',
-    );
-  });
-
   // Upstream returns 200 for a unit-less radius and reads it as metres, so the
   // caller gets an ordinary near-empty result for what is an input mistake.
   it('rejects a bare radius with no unit', () => {
@@ -301,6 +296,7 @@ describe('describeGeoFilterRejection (#123)', () => {
       'A bare radius is rejected: it is read as meters, so it matches only sites geocoded to the center point.',
     );
     expect(message).not.toContain('almost nothing');
+    expect(describeGeoFilterRejection('distance(47.6,-122.9,50 )')).toContain('read as meters');
   });
 
   it.each([
@@ -312,11 +308,9 @@ describe('describeGeoFilterRejection (#123)', () => {
   });
 
   it('rejects a negative radius', () => {
-    // The sign fails the shape before the positivity check, so this lands on
-    // the same format guidance upstream returns for it.
-    expect(describeGeoFilterRejection('distance(47.6,-122.9,-50mi)')).toContain(
-      'Format must be distance(lat,lon,radius)',
-    );
+    const message = describeGeoFilterRejection('distance(47.6,-122.9,-50mi)');
+    expect(message).toContain('Format must be distance(lat,lon,radius)');
+    expect(message).toContain('The radius must be greater than 0 (got -50).');
   });
 
   it.each(['distance(147.6,-122.9,50mi)', 'distance(-90.1,-122.9,50mi)'])(
@@ -337,28 +331,83 @@ describe('describeGeoFilterRejection (#123)', () => {
     },
   );
 
-  it.each([
-    'distance(47.6,-122.9,50MI)',
-    'distance(47.6,-122.9,50KM)',
-    'distance(47.6,-122.9,50Mi)',
-  ])('rejects a case-variant unit upstream also rejects (%s)', (geoFilter) => {
-    expect(describeGeoFilterRejection(geoFilter)).toContain(
-      'Format must be distance(lat,lon,radius)',
-    );
-  });
-
-  it('rejects internal whitespace, which upstream also rejects', () => {
-    expect(describeGeoFilterRejection('distance( 47.6 , -122.9 , 50mi )')).toContain(
-      'Format must be distance(lat,lon,radius)',
-    );
-  });
-
   it.each(['Seattle, WA', 'distance(47.6062)', '50mi', 'distance(47.6,-122.9)'])(
     'rejects a non-distance expression (%s)',
     (geoFilter) => {
       expect(describeGeoFilterRejection(geoFilter)).toContain('Invalid value for `geoFilter`');
     },
   );
+});
+
+// ClinicalTrials.gov refuses each of these spellings outright, so none that is
+// sent rewritten had another answer (#249).
+describe('normalizeGeoFilter (#249)', () => {
+  const SENT = 'distance(39.7392,-104.9903,100mi)';
+
+  it.each([
+    ['distance(39.7392, -104.9903, 100mi)', SENT],
+    ['DISTANCE(39.7392,-104.9903,100 MI)', SENT],
+    ['distance(39.7392,-104.9903,100 miles)', SENT],
+    ['distance (+39.7392, \u2212104.9903, 100 mi.)', SENT],
+    ['  distance (39.7392 , -104.9903 , +100 Mile. )\n', SENT],
+    ['distance(39.7392,\u00a0-104.9903,\u3000100\u2009mi)', SENT],
+    ['distance(39.7392,-104.9903,1 mile)', 'distance(39.7392,-104.9903,1mi)'],
+    ['distance(39.7392,-104.9903,160 kilometers)', 'distance(39.7392,-104.9903,160km)'],
+    ['distance(39.7392,-104.9903,160 Kilometres)', 'distance(39.7392,-104.9903,160km)'],
+    ['distance(39.7392,-104.9903,160 kilometre)', 'distance(39.7392,-104.9903,160km)'],
+    ['distance(39.7392,-104.9903,160KMS)', 'distance(39.7392,-104.9903,160km)'],
+    ['distance(39.,-.5,.5mi)', 'distance(39,-0.5,0.5mi)'],
+    ['Distance(39.7392, -104.9903, 20000 Miles)', 'distance(39.7392,-104.9903,20000mi)'],
+  ])('writes %j as %s', (geoFilter, sent) => {
+    expect(normalizeGeoFilter(geoFilter)).toBe(sent);
+    expect(describeGeoFilterRejection(geoFilter)).toBeUndefined();
+  });
+
+  it.each([SENT, 'distance(039.7392,-0,0100.0mi)', 'distance(47.60620,-122.3321000,50.50km)'])(
+    'keeps every digit of %s, already in the form sent',
+    (geoFilter) => {
+      expect(normalizeGeoFilter(geoFilter)).toBe(geoFilter);
+    },
+  );
+
+  it.each([
+    'distance(39.7392,-104.9903,100)',
+    'distance(39.7392,-104.9903,1,000mi)',
+    'distance(39.7392,-104.9903,1 000mi)',
+    'distance(39.7392,- 104.9903,100mi)',
+    'distance(39.7392,-104.9903,\u2212100mi)',
+    'distance(39.7392,-104.9903,1e3 mi)',
+    'distance(39.7392,-104.9903,100 m i)',
+    'distance(39.7392,-104.9903,100mi/h)',
+    'dis tance(39.7392,-104.9903,100mi)',
+    '(39.7392,-104.9903,100mi)',
+    '39.7392,-104.9903,100mi',
+    'DISTANCE[39.7392,-104.9903,100mi]',
+    'distance\uff0839.7392\uff0c-104.9903\uff0c100mi\uff09',
+    'distance(39.7392,-104.9903,100\u200bmi)',
+  ])('leaves %j, which has no one reading, for the gate to refuse', (geoFilter) => {
+    expect(normalizeGeoFilter(geoFilter)).toBe(geoFilter);
+    const message = describeGeoFilterRejection(geoFilter);
+    expect(message).toContain(`Invalid value for \`geoFilter\`: '${geoFilter}'.`);
+  });
+
+  it.each(['m', 'M', 'meters', 'nmi', 'nautical miles', 'yd', 'ml'])(
+    'quotes back the unit %s, and says nothing of meters read for it',
+    (unit) => {
+      const message = describeGeoFilterRejection(`distance(39.7392, -104.9903, 100 ${unit})`);
+      expect(message).toContain(
+        `The radius unit '${unit}' is not accepted: give the radius in miles (mi) or kilometers (km).`,
+      );
+      expect(message).not.toContain('read as meters');
+    },
+  );
+
+  it('names a coordinate out of range in a spelling it rewrites, showing the value as written', () => {
+    const message = describeGeoFilterRejection('distance(139.7392, -104.9903, 100 MI)');
+    expect(message).toContain("'distance(139.7392, -104.9903, 100 MI)'");
+    expect(message).toContain('Latitude must be between -90 and 90 (got 139.7392).');
+    expect(message).not.toContain('meters');
+  });
 });
 
 // No two points on Earth lie farther apart than half the equatorial
@@ -447,7 +496,6 @@ describe('the radius cap (#211)', () => {
       for (const geoFilter of [
         `distance(47.6,-122.3,${DIGITS_1E306})`,
         'distance(47.6,-122.3,1e306mi)',
-        `distance( 47.6,-122.3,${DIGITS_1E306}mi)`,
       ]) {
         expect(describeGeoFilterRejection(geoFilter)).toBeDefined();
         expect(capGeoFilterRadius(geoFilter)).toBeUndefined();
@@ -478,32 +526,33 @@ describe('exponent notation in a geoFilter', () => {
     'Format must be distance(lat,lon,radius) with a `mi` or `km` suffix on the radius and every number in plain decimal digits';
   const EXPONENT =
     'Exponent notation such as 1e3 or 1e-7 is rejected at any size: write the number out in digits, as in 1000mi.';
-  const BARE = 'A bare radius is rejected';
 
   it.each([
     'distance(47.6062,-122.3321,1e306mi)',
     'distance(47.6062,-122.3321,1e3mi)',
     'distance(47.6062,-122.3321,1.5E+3km)',
-    'distance(47.6062,-122.3321,1e3)',
     'distance(1e-7,-122.3321,50mi)',
     'distance(47.6062,-1.223321e2,50mi)',
+    'Distance( 47.6062, -122.3321, 1e3 miles )',
   ])('names the plain-decimal rule for %s, not a bare radius', (geoFilter) => {
     const message = describeGeoFilterRejection(geoFilter);
     expect(message).toContain(`Invalid value for \`geoFilter\`: '${geoFilter}'. ${PLAIN_DIGITS}`);
     expect(message).toContain(EXPONENT);
-    expect(message).not.toContain(BARE);
+    expect(message).not.toContain('meters');
   });
 
-  it.each([
-    'distance(47.6,-122.9,50)',
-    'distance( 47.6 , -122.9 , 50mi )',
-    'distance(47.6,-122.9,50MI)',
-    'Seattle, WA',
-  ])('keeps the bare-radius sentence for %s', (geoFilter) => {
-    const message = describeGeoFilterRejection(geoFilter);
-    expect(message).toContain(PLAIN_DIGITS);
-    expect(message).toContain(BARE);
-    expect(message).not.toContain('Exponent notation');
+  it('names both faults of an exponent with no unit', () => {
+    const message = describeGeoFilterRejection('distance(47.6062,-122.3321,1e3)');
+    expect(message).toContain(EXPONENT);
+    expect(message).toContain('read as meters');
+  });
+
+  it('says nothing about exponents where there is none', () => {
+    for (const geoFilter of ['distance(47.6,-122.9,50)', 'Seattle, WA']) {
+      const message = describeGeoFilterRejection(geoFilter);
+      expect(message).toContain(PLAIN_DIGITS);
+      expect(message).not.toContain('Exponent notation');
+    }
   });
 
   describe('the rejection stays linear on caller-sized text', { timeout: 0 }, () => {
@@ -514,8 +563,15 @@ describe('exponent notation in a geoFilter', () => {
       ['a long exponent, unclosed', (n: number) => `distance(47.6,-122.3,1e${'1'.repeat(n)}`],
       ['a long unit run, unclosed', (n: number) => `distance(47.6,-122.3,1${'e'.repeat(n)}`],
       ['repeated exponents', (n: number) => `distance(${'1e1'.repeat(n / 3)}`],
+      ['spaces before the bracket', (n: number) => `distance${' '.repeat(n)}x`],
+      ['spaces after a comma', (n: number) => `distance(47.6,${' '.repeat(n)}x`],
+      ['spaces after the radius', (n: number) => `distance(47.6,-122.3,1${' '.repeat(n)}x`],
+      ['spaces inside a unit', (n: number) => `distance(47.6,-122.3,1 k${' '.repeat(n)}x`],
+      ['leading spaces', (n: number) => `${' '.repeat(n)}x`],
+      ['repeated units', (n: number) => `distance(47.6,-122.3,1 ${'km'.repeat(n / 2)}x`],
     ] as const)('%s', (_name, shape) => {
       expectLinearGrowth(describeGeoFilterRejection, shape);
+      expectLinearGrowth(normalizeGeoFilter, shape);
     });
   });
 });

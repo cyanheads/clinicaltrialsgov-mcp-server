@@ -610,7 +610,7 @@ describe('getStudy — injection and output safety', () => {
                   releaseDate: br('violationReleased'),
                   postedDate: br('violationPosted'),
                   resetDate: br('violationReset'),
-                  description: prose('violationDescription'),
+                  description: `violationDescription start${lineBreak}## Kept violationDescription`,
                 },
               ],
             },
@@ -624,6 +624,11 @@ describe('getStudy — injection and output safety', () => {
       const text = (getStudy.format!(result)[0] as { text: string }).text;
 
       expect(lineBreakFindings(text, values, lineBreak)).toEqual(NO_LINE_BREAK_FINDINGS);
+      // A violation notice is prose too, but plain text rather than markup, so it
+      // keeps its break and the line after it is escaped (#248).
+      expect(text).toContain(
+        `  violationDescription start${lineBreak}\\## Kept violationDescription`,
+      );
       // structuredContent keeps every upstream value verbatim.
       expect(result.study).toMatchObject(study);
     },

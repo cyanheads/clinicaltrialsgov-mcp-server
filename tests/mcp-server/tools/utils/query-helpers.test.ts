@@ -566,7 +566,6 @@ describe('quoteQueryTerm (#118)', () => {
     'IFN(α)',
     'x(𝛼)',
     'Hodgkin(classical)',
-    'ALL(relapsed)',
     'HER2\\(+\\)',
     // A bracket after each operator that takes one, as upstream reads it.
     'TILT[StudyFirstPostDate]melanoma',
@@ -596,6 +595,22 @@ describe('quoteQueryTerm (#118)', () => {
     '\\ALL',
   ])('leaves a single-token term with punctuation bare: %j', (term) => {
     expect(quoteQueryTerm(term)).toBe(term);
+  });
+
+  // Which words, and where, is tabled in expression-syntax.test.ts.
+  it.each([
+    ['ALL(relapsed)', '"ALL"(relapsed)'],
+    ['AML,ALL', 'AML,"ALL"'],
+    ['AREA[Sex]ALL', 'AREA[Sex]"ALL"'],
+    ['(asthma)OR(ALL)', '(asthma)OR("ALL")'],
+    ['"ALL",AML', '"ALL",AML'],
+  ])('quotes an operator word joined to other text in place: %s (#242)', (term, expected) => {
+    expect(quoteQueryTerm(term)).toBe(expected);
+  });
+
+  it('quotes a term with a space once, as one phrase (#242)', () => {
+    expect(quoteQueryTerm('ALL (relapsed)')).toBe('"ALL (relapsed)"');
+    expect(quoteQueryTerm('AML,ALL\\')).toBe('"AML,ALL\\\\"');
   });
 
   // Matched case-sensitively upstream; MIN and MAX are operators only in RANGE[].

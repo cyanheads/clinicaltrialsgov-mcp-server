@@ -42,6 +42,8 @@ import { readMarkdown } from '../../helpers/commonmark.js';
 import { expectLinearGrowth, LINE_BREAK_SHAPES } from '../../helpers/cpu-timing.js';
 import { nctIds as ids } from '../../helpers/nct-ids.js';
 
+type MockContext = ReturnType<typeof createMockContext>;
+
 const mockFetch = vi.fn();
 vi.stubGlobal('fetch', mockFetch);
 
@@ -889,6 +891,20 @@ describe('ClinicalTrialsService', () => {
       expect(result.deferredIds).toEqual(ids(2, 1));
     });
 
+    // `/v2/studies` (11) + `?format=json` (12) + `&query.cond=` (12) + `é` as
+    // `%C3%A9` (6) = 41, so 8,136 more characters land on 8,177.
+    it.each([
+      [8136, true],
+      [8137, false],
+    ])(
+      'searchFits measures the encoded request, sending none: é and %i letters, %s',
+      (letters, fits) => {
+        const queryCond = `é${'a'.repeat(letters)}`;
+        expect(service.searchFits({ queryCond, includeUnknownEnrollment: true })).toBe(fits);
+        expect(mockFetch).not.toHaveBeenCalled();
+      },
+    );
+
     const NGINX_414 =
       '<html>\r\n<head><title>414 Request-URI Too Large</title></head>\r\n<body>\r\n<center><h1>414 Request-URI Too Large</h1></center>\r\n<hr><center>nginx/1.26.2</center>\r\n</body>\r\n</html>\r\n';
 
@@ -1286,6 +1302,399 @@ describe('ClinicalTrialsService', () => {
     });
   });
 
+  /**
+   * `fullRecordPageSize` marks a `fields` list that only trims records the
+   * caller can also read whole: a request with no room for it goes out without
+   * it, at that many studies a page at most, and is still one request (#252).
+   *
+   * `/v2/studies` (11) + `?format=json` (12) + `&query.term=` (12) + the pad +
+   * `&fields=NCTId%7CBriefTitle` (26) + `&pageSize=1000` (14) comes to 75 + pad,
+   * so the list rides while pad ≤ 8102.
+   */
+  describe('a fields list the request can do without (#252)', () => {
+    const LIST = ['NCTId', 'BriefTitle'];
+    const trimmed = (pad: number, rest: Partial<SearchStudiesParams> = {}) => ({
+      queryTerm: 'a'.repeat(pad),
+      fields: LIST,
+      fixedFields: true,
+      fullRecordPageSize: 200,
+      includeUnknownEnrollment: true,
+      pageSize: 1000,
+      ...rest,
+    });
+    const searches = () => mockFetch.mock.calls.map(([url]) => new URL(String(url)));
+    const sent = (call = 0) => {
+      const url = searches()[call]!;
+      return {
+        bytes: url.pathname.length + url.search.length,
+        fields: url.searchParams.get('fields'),
+        ids: url.searchParams.get('filter.ids')?.split('|'),
+        pageSize: url.searchParams.get('pageSize'),
+      };
+    };
+    /** A second instance, so a test's second request never waits out the first one's pacer slot. */
+    const another = () => new ClinicalTrialsService(testConfig, fastOptions);
+
+    it('sends the list when the request carrying it lands exactly on 8,177 bytes', async () => {
+      mockFetch.mockResolvedValue(jsonResponse({ studies: [{}] }));
+      const result = await service.searchStudies(trimmed(8102), createMockContext());
+
+      expect(sent()).toMatchObject({ bytes: 8177, fields: 'NCTId|BriefTitle', pageSize: '1000' });
+      expect(result).not.toHaveProperty('fullRecords');
+    });
+
+    it('sends one request without it a byte past that, for 200 whole records', async () => {
+      mockFetch.mockResolvedValue(jsonResponse({ studies: [{}] }));
+      const result = await service.searchStudies(trimmed(8103), createMockContext());
+
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(sent()).toMatchObject({ bytes: 8151, fields: null, pageSize: '200' });
+      expect(result.fullRecords).toBe(true);
+    });
+
+    it('keeps a pageSize below the whole-record one', async () => {
+      mockFetch.mockResolvedValue(jsonResponse({ studies: [{}] }));
+      await service.searchStudies(trimmed(8140, { pageSize: 10 }), createMockContext());
+
+      expect(sent()).toMatchObject({ fields: null, pageSize: '10' });
+    });
+
+    // Without the list, 35 + pad + `&pageSize=200` (13) + `&pageToken=` (11) leaves 16 bytes.
+    it.each([
+      [16, undefined],
+      [17, true],
+    ])(
+      'measures the next page as it would go out: a %i-byte cursor, too long %s',
+      async (size, tooLong) => {
+        const nextPageToken = 't'.repeat(size);
+        mockFetch.mockResolvedValueOnce(jsonResponse({ studies: [{}], nextPageToken }));
+        mockFetch.mockResolvedValueOnce(jsonResponse({ studies: [{}] }));
+        const first = await service.searchStudies(trimmed(8102), createMockContext());
+        expect(first.continuationTooLong).toBe(tooLong);
+        if (tooLong) return;
+
+        const next = await another().searchStudies(
+          trimmed(8102, { pageToken: nextPageToken }),
+          createMockContext(),
+        );
+        expect(sent(1)).toMatchObject({ bytes: 8177, fields: null, pageSize: '200' });
+        expect(next.fullRecords).toBe(true);
+      },
+    );
+
+    it('reports the size without the list when even that request is too long', async () => {
+      mockFetch.mockResolvedValue(textResponse('<html>414 Request-URI Too Large</html>', 414));
+      const err = await service
+        .searchStudies(trimmed(8200), createMockContext())
+        .catch((e: unknown) => e);
+
+      expect(err).toMatchObject({ data: { reason: 'request_too_long', requestBytes: 8248 } });
+    });
+
+    it('reads no /studies/metadata for the list', async () => {
+      const validating = new ClinicalTrialsService(testConfig, {
+        ...fastOptions,
+        validateFieldsLocally: true,
+      });
+      mockFetch.mockResolvedValue(jsonResponse({ studies: [{}] }));
+      await advanceUntilSettled(validating.searchStudies(trimmed(10), createMockContext()));
+
+      expect(searches().map((url) => url.pathname)).toEqual(['/v2/studies']);
+    });
+
+    /**
+     * Beside IDs the list is kept or dropped with the paging reserve held back
+     * and the paging parameters left out, so every page decides alike: pad +
+     * 14n ≤ 7851 with the list, and pad + 14n ≤ 7877 without it.
+     */
+    it.each([
+      { pad: 7837, count: 1, fields: 'NCTId|BriefTitle', pageSize: '1000', full: undefined },
+      { pad: 7838, count: 2, fields: null, pageSize: '200', full: true },
+    ])(
+      'queries the same $count of 5 IDs on every page beside a $pad-byte query',
+      async ({ pad, count, fields, pageSize, full }) => {
+        mockFetch.mockResolvedValue(jsonResponse({ studies: [{}] }));
+        const params = trimmed(pad, { filterIds: ids(5), countTotal: false });
+        const first = await service.searchStudies(params, createMockContext());
+        const next = await another().searchStudies(
+          { ...params, pageToken: 't'.repeat(214) },
+          createMockContext(),
+        );
+
+        for (const call of [0, 1]) {
+          expect(sent(call)).toMatchObject({ fields, ids: ids(count), pageSize });
+        }
+        expect(sent(1).bytes).toBeLessThanOrEqual(8177);
+        for (const page of [first, next]) {
+          expect(page.deferredIds).toEqual(ids(5 - count, count));
+          expect(page.fullRecords).toBe(full);
+        }
+      },
+    );
+
+    it('drops the list, not an ID, on a page whose cursor outgrows the paging reserve', async () => {
+      mockFetch.mockResolvedValue(jsonResponse({ studies: [{}] }));
+      const result = await service.searchStudies(
+        trimmed(7837, { filterIds: ids(5), countTotal: false, pageToken: 't'.repeat(215) }),
+        createMockContext(),
+      );
+
+      expect(sent()).toMatchObject({ bytes: 8151, fields: null, ids: ids(1), pageSize: '200' });
+      expect(result.deferredIds).toEqual(ids(4, 1));
+      expect(result.fullRecords).toBe(true);
+    });
+  });
+
+  /**
+   * `identifyStudies` asks, beside `filterIds`, which study each record is.
+   * NCTId and NCTIdAlias go out beside a `fields` list that lacks them, and
+   * whatever was added comes off the records again (#247).
+   */
+  describe('which study each record is (#247)', () => {
+    /** The slice of the live `/studies/metadata` tree these lists name (2026-12-22). */
+    const METADATA: FieldNode[] = [
+      {
+        name: 'protocolSection',
+        piece: 'ProtocolSection',
+        sourceType: 'STRUCT',
+        type: 'ProtocolSection',
+        children: [
+          {
+            name: 'identificationModule',
+            piece: 'IdentificationModule',
+            sourceType: 'STRUCT',
+            type: 'IdentificationModule',
+            children: [
+              { name: 'nctId', piece: 'NCTId', sourceType: 'TEXT', type: 'nct' },
+              { name: 'nctIdAliases', piece: 'NCTIdAlias', sourceType: 'TEXT', type: 'nct[]' },
+              { name: 'briefTitle', piece: 'BriefTitle', sourceType: 'TEXT', type: 'text' },
+              { name: 'acronym', piece: 'Acronym', sourceType: 'TEXT', type: 'text' },
+            ],
+          },
+          {
+            name: 'statusModule',
+            piece: 'StatusModule',
+            sourceType: 'STRUCT',
+            type: 'StatusModule',
+            children: [
+              { name: 'whyStopped', piece: 'WhyStopped', sourceType: 'TEXT', type: 'text' },
+            ],
+          },
+        ],
+      },
+      { name: 'hasResults', piece: 'HasResults', sourceType: 'BOOLEAN', type: 'boolean' },
+    ];
+    const ALIASED = { nctId: 'NCT00080912', nctIdAliases: ['NCT00797173'] };
+    const IDENTITY = { nctId: 'NCT00080912', aliases: ['NCT00797173'] };
+
+    const sent = () => {
+      const url = mockFetch.mock.calls
+        .map(([called]) => new URL(String(called)))
+        .findLast((called) => called.pathname === '/v2/studies')!;
+      return {
+        fields: url.searchParams.get('fields'),
+        ids: url.searchParams.get('filter.ids')?.split('|'),
+      };
+    };
+    /** Search on a validating instance of its own, with `study` as the one match. */
+    const search = (
+      study: Record<string, unknown>,
+      params: Partial<SearchStudiesParams>,
+      metadata: unknown = jsonResponse(METADATA),
+    ) => {
+      mockFetch.mockImplementation((url: string) =>
+        Promise.resolve(
+          new URL(url).pathname === '/v2/studies/metadata'
+            ? metadata
+            : jsonResponse({ studies: [study], totalCount: 1 }),
+        ),
+      );
+      return advanceUntilSettled(
+        new ClinicalTrialsService(testConfig, {
+          ...fastOptions,
+          validateFieldsLocally: true,
+        }).searchStudies(
+          {
+            filterIds: ['NCT00797173'],
+            identifyStudies: true,
+            includeUnknownEnrollment: true,
+            ...params,
+          },
+          createMockContext(),
+        ),
+      );
+    };
+
+    // The records are the live answers for NCT00797173, with the leaves and without them.
+    it.each([
+      {
+        fields: ['BriefTitle'],
+        sends: 'BriefTitle|NCTId|NCTIdAlias',
+        answer: { protocolSection: { identificationModule: { ...ALIASED, briefTitle: 'T' } } },
+        record: { protocolSection: { identificationModule: { briefTitle: 'T' } } },
+      },
+      {
+        fields: ['HasResults'],
+        sends: 'HasResults|NCTId|NCTIdAlias',
+        answer: { protocolSection: { identificationModule: ALIASED }, hasResults: true },
+        record: { hasResults: true },
+      },
+      {
+        // A study without the field keeps the module that would hold it, empty.
+        fields: ['WhyStopped'],
+        sends: 'WhyStopped|NCTId|NCTIdAlias',
+        answer: { protocolSection: { identificationModule: ALIASED, statusModule: {} } },
+        record: { protocolSection: { statusModule: {} } },
+      },
+      {
+        fields: ['Acronym'],
+        sends: 'Acronym|NCTId|NCTIdAlias',
+        answer: { protocolSection: { identificationModule: ALIASED } },
+        record: { protocolSection: { identificationModule: {} } },
+      },
+      {
+        fields: ['NCTId'],
+        sends: 'NCTId|NCTIdAlias',
+        answer: { protocolSection: { identificationModule: ALIASED } },
+        record: { protocolSection: { identificationModule: { nctId: 'NCT00080912' } } },
+      },
+      {
+        fields: ['nctidalias'],
+        sends: 'NCTIdAlias|NCTId',
+        answer: { protocolSection: { identificationModule: ALIASED } },
+        record: { protocolSection: { identificationModule: { nctIdAliases: ['NCT00797173'] } } },
+      },
+    ])(
+      'adds the ID leaves $fields lacks, and takes them off the record',
+      async ({ fields, sends, answer, record }) => {
+        const result = await search(answer, { fields });
+
+        expect(sent().fields).toBe(sends);
+        expect(result.studies).toEqual([record]);
+        expect(result.identities).toEqual([IDENTITY]);
+      },
+    );
+
+    it.each([
+      [['NCTId', 'NCTIdAlias'], 'NCTId|NCTIdAlias'],
+      [
+        [
+          ' protocolSection.identificationModule.nctId',
+          'PROTOCOLSECTION.identificationmodule.NCTIDALIASES',
+        ],
+        'NCTId|NCTIdAlias',
+      ],
+      [['identificationmodule'], 'IdentificationModule'],
+      [['protocolSection.identificationModule'], 'IdentificationModule'],
+      [['BriefTitle', 'ProtocolSection'], 'BriefTitle|ProtocolSection'],
+    ])('adds nothing to %j, which carries both, and keeps them', async (fields, sends) => {
+      const record = { protocolSection: { identificationModule: ALIASED } };
+      const result = await search(record, { fields });
+
+      expect(sent().fields).toBe(sends);
+      expect(result.studies).toEqual([record]);
+      expect(result.identities).toEqual([IDENTITY]);
+    });
+
+    it('answers a study with no previous ID, in the order of the page', async () => {
+      const page = {
+        studies: [
+          { protocolSection: { identificationModule: { nctId: 'NCT03548935' } }, hasResults: true },
+          { protocolSection: { identificationModule: ALIASED }, hasResults: false },
+        ],
+      };
+      mockFetch.mockResolvedValue(jsonResponse(page));
+      const result = await service.searchStudies(
+        { filterIds: ids(3), fields: ['HasResults'], identifyStudies: true },
+        createMockContext(),
+      );
+
+      expect(result.studies).toEqual([{ hasResults: true }, { hasResults: false }]);
+      expect(result.identities).toEqual([{ nctId: 'NCT03548935', aliases: [] }, IDENTITY]);
+    });
+
+    it('reads them off whole records, which it leaves alone', async () => {
+      const record = {
+        protocolSection: { identificationModule: ALIASED, statusModule: { overallStatus: 'X' } },
+      };
+      const result = await search(record, {
+        queryTerm: 'a'.repeat(7850),
+        fields: ['BriefTitle'],
+        fixedFields: true,
+        fullRecordPageSize: 200,
+        pageSize: 1000,
+      });
+
+      expect(sent().fields).toBeNull();
+      expect(result.fullRecords).toBe(true);
+      expect(result.studies).toEqual([record]);
+      expect(result.identities).toEqual([IDENTITY]);
+    });
+
+    it('asks for nothing, and reports nothing, unless the search says so', async () => {
+      const record = { protocolSection: { identificationModule: ALIASED } };
+      const result = await search(record, { fields: ['NCTId'], identifyStudies: false });
+
+      expect(sent().fields).toBe('NCTId');
+      expect(result.studies).toEqual([record]);
+      expect(result).not.toHaveProperty('identities');
+    });
+
+    /**
+     * `/v2/studies` (11) + `?format=json` (12) + `&query.term=` (12) + the pad +
+     * `&filter.ids=` (12) + 14n − 3 + `&fields=BriefTitle` (18) +
+     * `%7CNCTId%7CNCTIdAlias` (21) ≤ 7921: pad + 14n ≤ 7838 with the leaves,
+     * and pad + 14n ≤ 7859 without them.
+     */
+    it('fits the IDs beside the leaves, the same on every page and with the index out of reach', async () => {
+      const params = {
+        queryTerm: 'a'.repeat(7698),
+        filterIds: ids(15),
+        fields: ['  BriefTitle'],
+      };
+      const study = { protocolSection: { identificationModule: { ...ALIASED, briefTitle: 'T' } } };
+      const pages = [
+        await search(study, { ...params, fields: ['BriefTitle'] }),
+        await search(study, { ...params, fields: ['BriefTitle'], pageToken: 't'.repeat(214) }),
+        await search(study, { ...params, fields: ['BriefTitle'] }, jsonResponse(null, 403)),
+      ];
+
+      for (const page of pages) {
+        expect(page.deferredIds).toEqual(ids(5, 10));
+        expect(page.identities).toEqual([IDENTITY]);
+        expect(page.studies).toEqual([
+          { protocolSection: { identificationModule: { briefTitle: 'T' } } },
+        ]);
+      }
+      // Two leading spaces are fitted as given: one ID fewer, before normalization drops them.
+      const padded = await search(study, params);
+      expect(padded.deferredIds).toEqual(ids(6, 9));
+    });
+
+    it.each([
+      { pad: 7824, sends: 'BriefTitle|NCTId|NCTIdAlias', identities: [IDENTITY] },
+      { pad: 7825, sends: 'BriefTitle', identities: 'no_room' },
+    ])(
+      'leaves them out when not even one ID fits beside them ($pad-byte query)',
+      async ({ pad, sends, identities }) => {
+        const study = { protocolSection: { identificationModule: { briefTitle: 'T' } } };
+        const result = await search(
+          identities === 'no_room'
+            ? study
+            : { protocolSection: { identificationModule: { ...ALIASED, briefTitle: 'T' } } },
+          { queryTerm: 'a'.repeat(pad), filterIds: ids(3), fields: ['BriefTitle'] },
+        );
+
+        expect(sent()).toEqual({
+          fields: sends,
+          ids: identities === 'no_room' ? ids(2) : ids(1),
+        });
+        expect(result.studies).toEqual([study]);
+        expect(result.identities).toEqual(identities);
+      },
+    );
+  });
+
   describe('getMetadata', () => {
     it('fetches metadata tree', async () => {
       const tree = [{ name: 'protocolSection', children: [] }];
@@ -1327,6 +1736,66 @@ describe('ClinicalTrialsService', () => {
 
       const calledUrl = new URL(mockFetch.mock.calls[0]![0] as string);
       expect(calledUrl.searchParams.has('format')).toBe(false);
+    });
+
+    // Upstream describes most record fields only in the includeHistoricOnly
+    // read, which also lists pieces no record holds (#253).
+    describe('the full descriptions (#253)', () => {
+      const RETIRED: FieldNode = {
+        name: 'oldModule',
+        piece: 'OldModule',
+        historicOnly: true,
+        children: [{ name: 'oldLeaf', piece: 'OldLeaf', historicOnly: true }],
+      };
+      const TREE: FieldNode[] = [
+        {
+          name: 'protocolSection',
+          piece: 'ProtocolSection',
+          sourceType: 'STRUCT',
+          children: [
+            RETIRED,
+            {
+              name: 'whyStopped',
+              piece: 'WhyStopped',
+              sourceType: 'TEXT',
+              title: 'Why Study Stopped',
+              description: 'Reason given.',
+            },
+            { name: 'oldTop', piece: 'OldTop', historicOnly: true },
+          ],
+        },
+        RETIRED,
+      ];
+      const KEPT = [{ ...TREE[0], children: [(TREE[0] as FieldNode).children?.[1]] }];
+
+      it.each([false, true])(
+        'reads them and drops the historic-only pieces at every depth (indexed: %s)',
+        async (indexed) => {
+          mockFetch.mockResolvedValue(jsonResponse(TREE));
+
+          await expect(service.getMetadata(indexed, createMockContext())).resolves.toEqual(KEPT);
+
+          const { searchParams } = new URL(mockFetch.mock.calls[0]![0] as string);
+          expect(searchParams.get('includeHistoricOnly')).toBe('true');
+        },
+      );
+
+      it('builds the field index from them, without the historic-only pieces', async () => {
+        mockFetch.mockResolvedValue(jsonResponse(TREE));
+
+        const { entries } = await service.searchFieldDefinitions(
+          'stopped',
+          20,
+          createMockContext(),
+        );
+        expect(entries).toMatchObject([{ piece: 'WhyStopped', description: 'Reason given.' }]);
+        const old = await service.searchFieldDefinitions('old', 20, createMockContext());
+        expect(old.entries).toEqual([]);
+
+        const { searchParams } = new URL(mockFetch.mock.calls[0]![0] as string);
+        expect(searchParams.get('includeHistoricOnly')).toBe('true');
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+      });
     });
   });
 
@@ -1807,7 +2276,7 @@ describe('ClinicalTrialsService', () => {
         .catch((e: unknown) => e)) as McpError;
 
       expect(err.message).toBe(
-        "Query syntax error near '['. `[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value, AREA[FieldName]RANGE[min, max], or SEARCH[Location](…), which the free-text params accept as well as advancedFilter; a bracket anywhere else fails unless quoted or backslash-escaped. Free-text fields otherwise take plain words plus AND, OR, NOT.",
+        "Query syntax error near '['. `[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value, AREA[FieldName]RANGE[min, max], or SEARCH[Location](…), which the free-text params accept as well as advancedFilter; a bracket anywhere else fails unless quoted. Free-text fields otherwise take plain words plus AND, OR, NOT.",
       );
       expect(err.literals).toEqual([
         'AREA[FieldName]value',
@@ -1889,6 +2358,108 @@ describe('ClinicalTrialsService', () => {
 
       const ctx = createMockContext();
       await expect(service.getStudy('NCT12345678', ctx)).rejects.toThrow(McpError);
+    });
+
+    // ClinicalTrials.gov answers these two words alone, with no label and no
+    // cause, to a date or a number it cannot read in any query parameter, and
+    // to a page token sent under another sort (probed 2026-12-22).
+    describe('a body that is only `Search error` (#246)', () => {
+      const failureOf = (call: Promise<unknown>) =>
+        call.then(
+          () => expect.fail('should have thrown'),
+          (err: unknown) => err as McpError,
+        );
+      const MESSAGE =
+        'ClinicalTrials.gov answered the query with only "Search error" and named no cause. The usual one is a date it cannot read, such as one with a month past 12: write dates as yyyy-MM-dd, as in AREA[StartDate]RANGE[2020-01-01, MAX]. A number past 2147483647 fails the same way.';
+      const BAD_DATE = 'AREA[StartDate]RANGE[MIN, 31/12/2024]';
+
+      it.each([
+        'filterAdvanced',
+        'queryCond',
+        'queryIntr',
+        'queryLocn',
+        'queryOutc',
+        'querySpons',
+        'queryTerm',
+        'queryTitles',
+      ])('is a query_parse_error for a request carrying %s', async (param) => {
+        mockFetch.mockResolvedValue(textResponse('Search error\n'));
+
+        const err = await failureOf(
+          service.countStudies({ [param]: BAD_DATE }, createMockContext()),
+        );
+
+        expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(err.message).toBe(MESSAGE);
+        expect(err.data).toEqual({
+          reason: 'query_parse_error',
+          recovery: {
+            hint: 'Write each date in the query as yyyy-MM-dd, with a month from 01 to 12 and a day that month has, and keep each number at or below 2147483647. If the query holds neither, send its terms one at a time to find the one ClinicalTrials.gov refuses.',
+          },
+        });
+        expect(err.literals).toEqual(['AREA[StartDate]RANGE[2020-01-01, MAX]']);
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+      });
+
+      it.each<[string, SearchStudiesParams]>([
+        ['no filter', {}],
+        ['a status filter', { filterOverallStatus: ['RECRUITING'] }],
+        ['a radius', { filterGeo: 'distance(95,0,50mi)' }],
+        [
+          'a radius, the enrollment clause left out',
+          { filterGeo: 'distance(95,0,50mi)', includeUnknownEnrollment: true },
+        ],
+        ['a list of IDs', { filterIds: ['NCT03722472'] }],
+      ])('blames no query when the request carries only %s', async (_label, params) => {
+        mockFetch.mockResolvedValue(textResponse('Search error'));
+
+        const err = await failureOf(service.searchStudies(params, createMockContext()));
+
+        expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(err.message).toBe('Search error');
+        expect(err.data).toBeUndefined();
+      });
+
+      it.each<[string, string, SearchStudiesParams]>([
+        ['a query', 'Search error', { queryTerm: 'asthma' }],
+        ['no query text', 'Search error', { filterOverallStatus: ['RECRUITING'] }],
+        ['another sort', 'Search error', { queryTerm: 'asthma', sort: 'EnrollmentCount:desc' }],
+        ['no sort', 'Incorrect pageToken', { includeUnknownEnrollment: true }],
+      ])('is a page_token_invalid beside a page token: %s', async (_label, body, params) => {
+        mockFetch.mockResolvedValue(textResponse(`${body}\n`));
+
+        const err = await failureOf(
+          service.searchStudies({ ...params, pageToken: 'ZVd75sGOmvk2' }, createMockContext()),
+        );
+
+        expect(err.code).toBe(JsonRpcErrorCode.ValidationError);
+        expect(err.message).toBe(
+          `ClinicalTrials.gov could not continue from this pageToken and answered only "${body}". The usual cause is a sort that differs from the one on the page that returned the token.`,
+        );
+        expect(err.data).toEqual({
+          reason: 'page_token_invalid',
+          recovery: {
+            hint: 'Repeat the call with the query, filters, and sort of the page that returned this token, or drop pageToken to start again from the first page.',
+          },
+        });
+      });
+
+      it('reads only the whole body, on the search route alone', async () => {
+        mockFetch.mockResolvedValue(textResponse('Search error in the statistics index'));
+        const longer = await failureOf(
+          service.countStudies({ queryTerm: BAD_DATE }, createMockContext()),
+        );
+        expect(longer.message).toBe('Search error in the statistics index');
+        expect(longer.data).toBeUndefined();
+
+        await vi.advanceTimersByTimeAsync(1000);
+        mockFetch.mockResolvedValue(textResponse('Search error'));
+        const statistics = await failureOf(
+          service.getFieldValues(['OverallStatus'], createMockContext()),
+        );
+        expect(statistics.message).toBe('Search error');
+        expect(statistics.data).toBeUndefined();
+      });
     });
 
     // ClinicalTrials.gov answers a rejected cursor with one of two 400 bodies,
@@ -2334,7 +2905,7 @@ describe('ClinicalTrialsService', () => {
         'HTTP 504',
         jsonResponse(null, 504),
         JsonRpcErrorCode.Timeout,
-        'ClinicalTrials.gov timed out (HTTP 504) on every attempt',
+        'ClinicalTrials.gov timed out (HTTP 504) on the last attempt',
         {
           path: '/studies',
           lastError: 'Error: HTTP 504',
@@ -2346,7 +2917,7 @@ describe('ClinicalTrialsService', () => {
         'HTTP 408',
         jsonResponse(null, 408),
         JsonRpcErrorCode.Timeout,
-        'ClinicalTrials.gov timed out (HTTP 408) on every attempt',
+        'ClinicalTrials.gov timed out (HTTP 408) on the last attempt',
         {
           path: '/studies',
           lastError: 'Error: HTTP 408',
@@ -2370,6 +2941,23 @@ describe('ClinicalTrialsService', () => {
         expect(gaps(starts)).toEqual([1000, 1000, 1000]);
       },
     );
+
+    it('blames a gateway timeout on the last attempt alone when the ones before it failed another way', async () => {
+      answerInTurn(
+        jsonResponse(null, 500),
+        jsonResponse(null, 500),
+        jsonResponse(null, 500),
+        jsonResponse(null, 504),
+      );
+
+      const err = (await advanceUntilSettled(service.searchStudies({}, createMockContext())).catch(
+        (e: unknown) => e,
+      )) as McpError;
+
+      expect(err.message).toBe('ClinicalTrials.gov timed out (HTTP 504) on the last attempt');
+      expect(err.data).toMatchObject({ lastStatus: 504, reason: 'upstream_timeout' });
+      expect(mockFetch).toHaveBeenCalledTimes(4);
+    });
 
     // Backoff above the 1 s gap between starts, so each retry starts exactly
     // its backoff after the attempt before it. Math.random() = 1 stands for the
@@ -2421,7 +3009,7 @@ describe('ClinicalTrialsService', () => {
 
       expect(err.code).toBe(JsonRpcErrorCode.Timeout);
       expect(err.message).toBe(
-        'ClinicalTrials.gov sent no answer to /studies/NCT12345678 within 2000 ms on every attempt',
+        'ClinicalTrials.gov sent no answer to /studies/NCT12345678 within 2000 ms on the last attempt',
       );
       expect(err.data).toEqual({
         path: '/studies/NCT12345678',
@@ -3339,30 +3927,35 @@ describe('ClinicalTrialsService', () => {
       }
     });
 
-    it('names geoFilter and its shape on a filter.geo "incorrect format" rejection (#93)', async () => {
-      // Live-API body for every malformed geoFilter value.
-      mockFetch.mockResolvedValue(textResponse('Parameter `filter.geo` has incorrect format'));
-      const ctx = createMockContext({ errors: allReasons });
-      try {
-        await service.searchStudies({ filterGeo: 'near Seattle' }, ctx);
-        expect.fail('should have thrown');
-      } catch (err) {
-        expect(err).toBeInstanceOf(McpError);
-        expect((err as McpError).code).toBe(JsonRpcErrorCode.ValidationError);
-        const msg = (err as McpError).message;
-        expect(msg).toContain('geoFilter');
-        expect(msg).toContain("'near Seattle'");
-        expect(msg).toContain('distance(lat,lon,radius)');
-        // A bare radius is accepted upstream but read as meters, so the suffix is
-        // stated as required rather than optional.
-        expect(msg).toContain('meters');
-        // The raw upstream body no longer passes through verbatim.
-        expect(msg).not.toContain('Invalid request format');
-        const data = (err as McpError).data as Record<string, unknown> | undefined;
-        expect(data?.reason).toBe('geo_invalid');
-        expect(data?.recovery).toBeUndefined();
-      }
-    });
+    // A bare radius is accepted upstream but read as meters, so it alone is told so.
+    it.each([
+      ['near Seattle', false],
+      ['distance(47.6062,-122.3321,50)', true],
+    ])(
+      'names geoFilter and its shape on a filter.geo "incorrect format" rejection of %s (#93)',
+      async (filterGeo, readAsMeters) => {
+        // Live-API body for every malformed geoFilter value.
+        mockFetch.mockResolvedValue(textResponse('Parameter `filter.geo` has incorrect format'));
+        const ctx = createMockContext({ errors: allReasons });
+        try {
+          await service.searchStudies({ filterGeo }, ctx);
+          expect.fail('should have thrown');
+        } catch (err) {
+          expect(err).toBeInstanceOf(McpError);
+          expect((err as McpError).code).toBe(JsonRpcErrorCode.ValidationError);
+          const msg = (err as McpError).message;
+          expect(msg).toContain('geoFilter');
+          expect(msg).toContain(`'${filterGeo}'`);
+          expect(msg).toContain('distance(lat,lon,radius)');
+          expect(msg.includes('meters')).toBe(readAsMeters);
+          // The raw upstream body no longer passes through verbatim.
+          expect(msg).not.toContain('Invalid request format');
+          const data = (err as McpError).data as Record<string, unknown> | undefined;
+          expect(data?.reason).toBe('geo_invalid');
+          expect(data?.recovery).toBeUndefined();
+        }
+      },
+    );
 
     it('blames the parameter upstream names when a bad geoFilter rides with a valid sort (#93)', async () => {
       // Upstream answers this pair by naming filter.geo only. Inferring the
@@ -8113,13 +8706,14 @@ describe('ClinicalTrialsService', () => {
     );
   });
 
-  // A fields list that reaches into posted results caps the search page at 10
-  // studies (#198), and one that names the protocol section at 75 (#199); the
-  // tool reads the cap from this classification.
-  describe('projection classes (#198, #199)', () => {
+  // The tool reads a page's cap from this classification: 10 studies for
+  // `results` (#198), 75 for `protocol` (#199), 200 for `group`, and the
+  // server's own for `other` (#252).
+  describe('projection classes (#198, #199, #252)', () => {
     /**
      * A slice of the live field tree (2026-11-13; the annotation and document
-     * sections and ExpandedAccessInfo 2026-11-21), node fields verbatim.
+     * sections and ExpandedAccessInfo 2026-11-21; the sites, the planned outcomes,
+     * the arms, the references, and the nested results groups 2026-12-22), node fields verbatim.
      */
     const RESULTS_METADATA: FieldNode[] = [
       {
@@ -8158,6 +8752,154 @@ describe('ClinicalTrialsService', () => {
               },
             ],
           },
+          {
+            name: 'conditionsModule',
+            piece: 'ConditionsModule',
+            sourceType: 'STRUCT',
+            type: 'ConditionsModule',
+            children: [
+              { name: 'conditions', piece: 'Condition', sourceType: 'TEXT', type: 'text[]' },
+            ],
+          },
+          {
+            name: 'outcomesModule',
+            piece: 'OutcomesModule',
+            sourceType: 'STRUCT',
+            type: 'OutcomesModule',
+            children: [
+              {
+                name: 'primaryOutcomes',
+                piece: 'PrimaryOutcome',
+                sourceType: 'STRUCT',
+                type: 'Outcome[]',
+                children: [
+                  {
+                    name: 'measure',
+                    piece: 'PrimaryOutcomeMeasure',
+                    sourceType: 'TEXT',
+                    type: 'text',
+                  },
+                ],
+              },
+              {
+                name: 'secondaryOutcomes',
+                piece: 'SecondaryOutcome',
+                sourceType: 'STRUCT',
+                type: 'Outcome[]',
+                children: [
+                  {
+                    name: 'timeFrame',
+                    piece: 'SecondaryOutcomeTimeFrame',
+                    sourceType: 'TEXT',
+                    type: 'text',
+                  },
+                ],
+              },
+              {
+                name: 'otherOutcomes',
+                piece: 'OtherOutcome',
+                sourceType: 'STRUCT',
+                type: 'Outcome[]',
+                children: [
+                  {
+                    name: 'description',
+                    piece: 'OtherOutcomeDescription',
+                    sourceType: 'MARKUP',
+                    type: 'markup',
+                  },
+                ],
+              },
+            ],
+          },
+          {
+            name: 'armsInterventionsModule',
+            piece: 'ArmsInterventionsModule',
+            sourceType: 'STRUCT',
+            type: 'ArmsInterventionsModule',
+            children: [
+              {
+                name: 'armGroups',
+                piece: 'ArmGroup',
+                sourceType: 'STRUCT',
+                type: 'ArmGroup[]',
+                children: [
+                  { name: 'label', piece: 'ArmGroupLabel', sourceType: 'TEXT', type: 'text' },
+                ],
+              },
+              {
+                name: 'interventions',
+                piece: 'Intervention',
+                sourceType: 'STRUCT',
+                type: 'Intervention[]',
+                children: [
+                  { name: 'name', piece: 'InterventionName', sourceType: 'TEXT', type: 'text' },
+                ],
+              },
+            ],
+          },
+          {
+            name: 'referencesModule',
+            piece: 'ReferencesModule',
+            sourceType: 'STRUCT',
+            type: 'ReferencesModule',
+            children: [
+              {
+                name: 'references',
+                piece: 'Reference',
+                sourceType: 'STRUCT',
+                type: 'Reference[]',
+                children: [
+                  { name: 'pmid', piece: 'ReferencePMID', sourceType: 'TEXT', type: 'text' },
+                ],
+              },
+            ],
+          },
+          {
+            name: 'contactsLocationsModule',
+            piece: 'ContactsLocationsModule',
+            sourceType: 'STRUCT',
+            type: 'ContactsLocationsModule',
+            children: [
+              {
+                name: 'centralContacts',
+                piece: 'CentralContact',
+                sourceType: 'STRUCT',
+                type: 'Contact[]',
+                children: [
+                  { name: 'name', piece: 'CentralContactName', sourceType: 'TEXT', type: 'text' },
+                ],
+              },
+              {
+                name: 'locations',
+                piece: 'Location',
+                sourceType: 'STRUCT',
+                type: 'Location[]',
+                children: [
+                  { name: 'city', piece: 'LocationCity', sourceType: 'TEXT', type: 'GeoName' },
+                  {
+                    name: 'contacts',
+                    piece: 'LocationContact',
+                    sourceType: 'STRUCT',
+                    type: 'Contact[]',
+                    children: [
+                      {
+                        name: 'name',
+                        piece: 'LocationContactName',
+                        sourceType: 'TEXT',
+                        type: 'text',
+                      },
+                    ],
+                  },
+                  {
+                    name: 'geoPoint',
+                    piece: 'LocationGeoPoint',
+                    sourceType: 'FUNC GeoPoint(LocationCity, LocationState, LocationCountry)',
+                    type: 'GeoPoint',
+                  },
+                ],
+              },
+            ],
+          },
         ],
       },
       {
@@ -8179,6 +8921,62 @@ describe('ClinicalTrialsService', () => {
                 type: 'OutcomeMeasure[]',
                 children: [
                   { name: 'title', piece: 'OutcomeMeasureTitle', sourceType: 'TEXT', type: 'text' },
+                  {
+                    name: 'classes',
+                    piece: 'OutcomeClass',
+                    sourceType: 'STRUCT',
+                    type: 'MeasureClass[]',
+                    children: [
+                      {
+                        name: 'title',
+                        piece: 'OutcomeClassTitle',
+                        sourceType: 'TEXT',
+                        type: 'text',
+                      },
+                      {
+                        name: 'categories',
+                        piece: 'OutcomeCategory',
+                        sourceType: 'STRUCT',
+                        type: 'MeasureCategory[]',
+                        children: [
+                          {
+                            name: 'title',
+                            piece: 'OutcomeCategoryTitle',
+                            sourceType: 'TEXT',
+                            type: 'text',
+                          },
+                          {
+                            name: 'measurements',
+                            piece: 'OutcomeMeasurement',
+                            sourceType: 'STRUCT',
+                            type: 'Measurement[]',
+                            children: [
+                              {
+                                name: 'value',
+                                piece: 'OutcomeMeasurementValue',
+                                sourceType: 'TEXT',
+                                type: 'text',
+                              },
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                  {
+                    name: 'analyses',
+                    piece: 'OutcomeAnalysis',
+                    sourceType: 'STRUCT',
+                    type: 'MeasureAnalysis[]',
+                    children: [
+                      {
+                        name: 'groupIds',
+                        piece: 'OutcomeAnalysisGroupId',
+                        sourceType: 'TEXT',
+                        type: 'text[]',
+                      },
+                    ],
+                  },
                 ],
               },
             ],
@@ -8190,6 +8988,29 @@ describe('ClinicalTrialsService', () => {
             type: 'AdverseEventsModule',
             children: [
               { name: 'timeFrame', piece: 'EventsTimeFrame', sourceType: 'TEXT', type: 'text' },
+              {
+                name: 'seriousEvents',
+                piece: 'SeriousEvent',
+                sourceType: 'STRUCT',
+                type: 'AdverseEvent[]',
+                children: [
+                  { name: 'term', piece: 'SeriousEventTerm', sourceType: 'TEXT', type: 'text' },
+                  {
+                    name: 'stats',
+                    piece: 'SeriousEventStats',
+                    sourceType: 'STRUCT',
+                    type: 'EventStats[]',
+                    children: [
+                      {
+                        name: 'numAffected',
+                        piece: 'SeriousEventStatsNumAffected',
+                        sourceType: 'TEXT',
+                        type: 'integer',
+                      },
+                    ],
+                  },
+                ],
+              },
             ],
           },
         ],
@@ -8275,8 +9096,54 @@ describe('ClinicalTrialsService', () => {
         ['RESULTSSECTION.ADVERSEEVENTSMODULE'],
         'results',
       ],
-      ['a leaf under results', ['NCTId', 'OutcomeMeasureTitle'], 'other'],
-      ['a leaf under results off by case', ['outcomemeasuretitle'], 'other'],
+      // A results leaf under two repeated groups or more; one under a single
+      // group, or none, occurs once per measure, event, or study.
+      ['a results leaf two repeated groups down', ['OutcomeClassTitle'], 'results'],
+      ['a results leaf three repeated groups down', ['OutcomeCategoryTitle'], 'results'],
+      [
+        'a results leaf four repeated groups down, beside a protocol leaf',
+        ['NCTId', 'OutcomeMeasurementValue'],
+        'results',
+      ],
+      ['an event count', ['SeriousEventStatsNumAffected'], 'results'],
+      ['a results leaf that is a list, two groups down', ['OutcomeAnalysisGroupId'], 'results'],
+      ['a nested results leaf off by case', ['outcomemeasurementvalue'], 'results'],
+      [
+        'a nested results leaf by its metadata path off by case, padded',
+        [
+          ' ResultsSection.OutcomeMeasuresModule.OutcomeMeasures.Classes.Categories.Measurements.Value ',
+        ],
+        'results',
+      ],
+      [
+        'a nested results leaf beside a name of every other class',
+        ['NCTId', 'LocationCity', 'StatusModule', 'ProtocolSection', 'OutcomeClassTitle'],
+        'results',
+      ],
+      ['a leaf once per outcome measure', ['NCTId', 'OutcomeMeasureTitle'], 'group'],
+      ['a leaf once per outcome measure off by case', ['outcomemeasuretitle'], 'group'],
+      ['a leaf once per adverse event', ['SeriousEventTerm'], 'group'],
+      ['a results leaf outside every repeated group', ['EventsTimeFrame'], 'group'],
+      ['a study-site leaf', ['NCTId', 'LocationCity'], 'group'],
+      ['a study-site leaf off by case', ['locationcity'], 'group'],
+      [
+        'a study-site leaf by its metadata path',
+        ['protocolSection.contactsLocationsModule.locations.city'],
+        'group',
+      ],
+      ['a site contact leaf, two repeated groups down', ['LocationContactName'], 'group'],
+      ['the site coordinates', ['LocationGeoPoint'], 'group'],
+      ['a planned primary outcome leaf', ['NCTId', 'PrimaryOutcomeMeasure'], 'group'],
+      ['a planned secondary outcome leaf', ['SecondaryOutcomeTimeFrame'], 'group'],
+      ['a planned other outcome leaf', ['OtherOutcomeDescription'], 'group'],
+      ['a reference leaf', ['NCTId', 'ReferencePMID'], 'group'],
+      ['the arm and intervention leaves', ['InterventionName', 'ArmGroupLabel'], 'other'],
+      ['the sites', ['Location'], 'group'],
+      [
+        'the protocol section beside a study-site leaf',
+        ['LocationCity', 'ProtocolSection'],
+        'protocol',
+      ],
       ['the protocol section', ['ProtocolSection'], 'protocol'],
       ['the protocol section off by case', ['protocolsection'], 'protocol'],
       ['the protocol section in capitals', ['PROTOCOLSECTION'], 'protocol'],
@@ -8296,17 +9163,22 @@ describe('ClinicalTrialsService', () => {
         ['resultsSection.adverseEventsModule', 'protocolsection'],
         'results',
       ],
-      ['a protocol module', ['StatusModule'], 'other'],
-      ['a protocol module by its metadata path', ['protocolSection.statusModule'], 'other'],
-      ['a group inside a protocol module', ['ExpandedAccessInfo'], 'other'],
+      ['a protocol module', ['StatusModule'], 'group'],
+      ['a protocol module by its metadata path', ['protocolSection.statusModule'], 'group'],
+      ['a group inside a protocol module', ['ExpandedAccessInfo'], 'group'],
+      ['a protocol leaf beside a module', ['NCTId', 'StatusModule'], 'group'],
       ['a protocol leaf', ['NCTId'], 'other'],
-      ['the derived section', ['DerivedSection'], 'other'],
-      ['the annotation section', ['AnnotationSection'], 'other'],
-      ['the document section', ['DocumentSection'], 'other'],
+      ['a protocol leaf inside a group', ['HasExpandedAccess'], 'other'],
+      ['a protocol leaf that is a list', ['Condition'], 'other'],
+      ['a central contact, which is no study site', ['CentralContactName'], 'other'],
+      ['a legacy label the search renames to a protocol leaf', ['recruitment status'], 'other'],
+      ['the derived section', ['DerivedSection'], 'group'],
+      ['the annotation section', ['AnnotationSection'], 'group'],
+      ['the document section', ['DocumentSection'], 'group'],
       [
         'the three other non-results sections',
         ['DerivedSection', 'AnnotationSection', 'DocumentSection'],
-        'other',
+        'group',
       ],
       ['a name the field index does not hold', ['NotAField'], 'other'],
     ])('classifies %s (fields %j) as %s', async (_label, fields, expected) => {
@@ -8395,6 +9267,73 @@ describe('ClinicalTrialsService', () => {
   describe('singleton accessor', () => {
     it('throws when service not initialized', () => {
       expect(() => getClinicalTrialsService()).toThrow(/not initialized/);
+    });
+  });
+
+  describe('a body that is only `Search error`, through the tools (#246)', () => {
+    const query = 'AREA[StartDate]2024-13-01';
+    const unreadable = {
+      reason: 'query_parse_error',
+      message: /^ClinicalTrials\.gov answered the query with only "Search error"/,
+      hint: /^Write each date in the query as yyyy-MM-dd/,
+    };
+
+    it.each([
+      {
+        tool: 'clinicaltrials_get_study_count',
+        run: () => runToolContract(getStudyCount, { query }),
+        ...unreadable,
+      },
+      {
+        tool: 'clinicaltrials_search_studies',
+        run: () => runToolContract(searchStudies, { query }),
+        ...unreadable,
+      },
+      {
+        tool: 'clinicaltrials_find_eligible',
+        run: () =>
+          runToolContract(findEligible, {
+            age: 55,
+            sex: 'ALL',
+            conditions: [query],
+            location: { country: 'United States' },
+          }),
+        ...unreadable,
+      },
+      {
+        tool: 'clinicaltrials_search_studies, with a page token',
+        run: () => runToolContract(searchStudies, { query: 'asthma', pageToken: 'ZVd75sGOmvk2' }),
+        reason: 'page_token_invalid',
+        message: /^ClinicalTrials\.gov could not continue from this pageToken/,
+        hint: /^Repeat the call with the query, filters, and sort of the page/,
+      },
+    ])('carries its reason and hint on both surfaces: $tool', async (expected) => {
+      mockFetch.mockImplementation((url: string | URL) =>
+        Promise.resolve(
+          String(url).includes('/studies/metadata')
+            ? jsonResponse(RECORD_METADATA)
+            : textResponse('Search error'),
+        ),
+      );
+      initClinicalTrialsService();
+
+      const result = await advanceUntilSettled(expected.run());
+
+      expect(result.isError).toBe(true);
+      const { error } = result.structuredContent as {
+        error: {
+          code: number;
+          data: { reason: string; recovery: { hint: string } };
+          message: string;
+        };
+      };
+      expect(error.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(error.data.reason).toBe(expected.reason);
+      expect(error.message).toMatch(expected.message);
+      expect(error.data.recovery.hint).toMatch(expected.hint);
+      const text = readMarkdown((result.content as { text: string }[])[0]!.text);
+      expect(text).toContain(error.message);
+      expect(text).toContain(`Recovery: ${error.data.recovery.hint}`);
     });
   });
 
@@ -8559,7 +9498,7 @@ describe('ClinicalTrialsService', () => {
 
         expect(err.code).toBe(JsonRpcErrorCode.Timeout);
         expect(err.message).toBe(
-          'ClinicalTrials.gov sent no answer to /studies/NCT12345678 within 2000 ms on every attempt',
+          'ClinicalTrials.gov sent no answer to /studies/NCT12345678 within 2000 ms on the last attempt',
         );
         expect(err.data).toEqual({
           path: '/studies/NCT12345678',
@@ -9582,6 +10521,78 @@ describe('ClinicalTrialsService', () => {
         return s;
       }
 
+      /** Calls whose first request is answered and which have that many milliseconds of their budget left now. */
+      async function aged<T extends number[]>(
+        s: ClinicalTrialsService,
+        ...leftMs: T
+      ): Promise<{ [K in keyof T]: MockContext }> {
+        const oldest = Math.min(...leftMs);
+        const calls = leftMs.map((left) => {
+          const ctx = createMockContext();
+          setTimeout(() => void count(s, 'first', ctx), left - oldest);
+          return ctx;
+        });
+        await vi.advanceTimersByTimeAsync(BUDGET_MS - oldest);
+        return calls as { [K in keyof T]: MockContext };
+      }
+
+      /** Every call that reads the index first, its names in a spelling the index corrects. */
+      const indexed: [string, (s: ClinicalTrialsService, ctx: MockContext) => Promise<unknown>][] =
+        [
+          [
+            'fields',
+            (s, ctx) => s.searchStudies({ queryTerm: 'subject', fields: ['overallstatus'] }, ctx),
+          ],
+          [
+            'sort',
+            (s, ctx) =>
+              s.searchStudies({ queryTerm: 'subject', sort: 'lastupdatepostdate:desc' }, ctx),
+          ],
+          ['value statistics', (s, ctx) => s.getFieldValues(['overallstatus'], ctx)],
+          ['a field search', (s, ctx) => s.searchFieldDefinitions('status', 5, ctx)],
+          ['AREA[] names', (s, ctx) => s.getAreaIndex(ctx)],
+          ['the page cap', (s, ctx) => s.classifyProjection(['protocolsection'], ctx)],
+        ];
+
+      /** The reads calls share, each with a service that holds every read before it and a call of one request behind it. */
+      const reads: {
+        call: (s: ClinicalTrialsService, ctx: MockContext) => Promise<unknown>;
+        name: string;
+        path: string;
+        prepare: () => Promise<ClinicalTrialsService>;
+        route: Route;
+      }[] = [
+        {
+          name: 'the field index',
+          route: 'index',
+          path: '/studies/metadata',
+          prepare: async () => {
+            serve();
+            return make();
+          },
+          call: (s, ctx) => s.searchStudies({ fields: ['overallstatus'] }, ctx),
+        },
+        {
+          name: 'the index-only read',
+          route: 'index-only',
+          path: '/studies/metadata',
+          prepare: warm,
+          call: (s, ctx) => s.getFieldValues(['numlocations'], ctx),
+        },
+        {
+          name: 'the search-areas read',
+          route: 'areas',
+          path: '/studies/search-areas',
+          prepare: async () => {
+            const s = await warm();
+            await advanceUntilSettled(s.getFieldValues(['numlocations'], createMockContext()));
+            await vi.advanceTimersByTimeAsync(1000);
+            return s;
+          },
+          call: (s, ctx) => s.searchStudies({ sort: 'numlocations:desc' }, ctx),
+        },
+      ];
+
       const terms = (n: number, name = 'ahead') =>
         Array.from({ length: n }, (_, i) => `${name}${i}`);
       const everySecond = (n: number) => Array.from({ length: n }, (_, i) => i * 1000);
@@ -9904,6 +10915,123 @@ describe('ClinicalTrialsService', () => {
         });
       });
 
+      describe('a request refused with nothing waiting ahead of it (#239)', () => {
+        const spent = (path = '/studies') => ({
+          code: JsonRpcErrorCode.Timeout,
+          message:
+            "This call's 50000 ms time budget ran out before its next request could be sent.",
+          data: { ...deadline, path },
+        });
+
+        it('ends as retry_deadline_exceeded, never as a full queue', async () => {
+          const s = make();
+          serve();
+          const [ctx] = await aged(s, 1499);
+          const sent = serve();
+
+          // The gap behind a request another call has just started is the one wait.
+          const other = count(s, 'other');
+          const last = await count(s, 'last', ctx);
+          await other;
+
+          expect(last).toMatchObject({ at: 0, err: spent() });
+          expect(last.err?.data).toEqual(spent().data);
+          expect(sent.map((r) => r.term)).toEqual(['other']);
+        });
+
+        it('is sent when the slot leaves the 500 ms reserve', async () => {
+          const s = make();
+          serve();
+          const [ctx] = await aged(s, 1500);
+          const sent = serve();
+
+          const other = count(s, 'other');
+          const last = await advanceUntilSettled(count(s, 'last', ctx));
+          await other;
+
+          expect(last).toEqual({ at: 1000, value: 0 });
+          expect(sent.map((r) => r.term)).toEqual(['other', 'last']);
+        });
+
+        it('stays request_queue_full while another request waits', async () => {
+          const s = make();
+          serve();
+          const [ctx] = await aged(s, 1499);
+          serve();
+
+          const others = queue(s, 2, 'other');
+          const last = await count(s, 'last', ctx);
+          await advanceUntilSettled(Promise.all(others));
+
+          expect(last).toMatchObject({ at: 0, err: refused(2) });
+          expect(last.err?.message).toContain("This server's own request queue is full");
+        });
+
+        it.each([
+          [503, JsonRpcErrorCode.ServiceUnavailable, 'upstream_unavailable'],
+          [504, JsonRpcErrorCode.Timeout, 'upstream_timeout'],
+          [429, JsonRpcErrorCode.RateLimited, 'rate_limited'],
+        ])(
+          'keeps the reason of the attempt before a refused retry, and names the budget: HTTP %i',
+          async (status, code, reason) => {
+            const s = make();
+            serve();
+            const [ctx] = await aged(s, 1200);
+            const sent = serve(() => jsonResponse(null, status));
+
+            const { at, err } = await advanceUntilSettled(count(s, 'last', ctx));
+
+            expect(sent).toHaveLength(1);
+            // The one backoff, of at most 12.5 ms.
+            expect(at).toBeLessThanOrEqual(13);
+            expect(err).toMatchObject({ code, data: { path: '/studies', reason } });
+            expect(err?.data).not.toHaveProperty('retryAfter');
+            expect(err?.message).toBe(
+              `ClinicalTrials.gov answered /studies with HTTP ${status}, and the call's 50000 ms time budget ran out before another attempt could be sent.`,
+            );
+          },
+        );
+
+        it.each(indexed)(
+          'ends the call that needed the field index, its names never sent unchecked: %s',
+          async (_label, call) => {
+            const s = make();
+            serve();
+            const [ctx] = await aged(s, 1400);
+            const sent = serve();
+
+            const other = count(s, 'other');
+            const last = await track(call(s, ctx));
+            await other;
+
+            expect(last).toMatchObject({ at: 0, err: spent('/studies/metadata') });
+            await vi.advanceTimersByTimeAsync(2000);
+            expect(sent.map((r) => r.term)).toEqual(['other']);
+          },
+        );
+
+        it.each(reads)(
+          'leaves a call that joined the refused read to ask on its own budget: $name',
+          async ({ route, path, prepare, call }) => {
+            const s = await prepare();
+            const [ctx] = await aged(s, 1400);
+            const sent = serve();
+
+            const other = count(s, 'other');
+            // One turn of the event loop: the second call joins the read before its refusal is known.
+            const last = track(call(s, ctx));
+            const joiner = track(call(s, createMockContext()));
+            await advanceUntilSettled(Promise.all([other, last, joiner]));
+
+            expect(await last).toMatchObject({ at: 0, err: spent(path) });
+            expect((await joiner).err).toBeUndefined();
+            // The other call's count, the joiner's read, and the joiner's own request.
+            expect(sent.map((r) => r.at)).toEqual([0, 1000, 2000]);
+            expect(sent[1]?.route).toBe(route);
+          },
+        );
+      });
+
       describe('a reference read behind the queue', () => {
         it('checks the names of a search that joins a field-index read queued before it', async () => {
           const sent = serve();
@@ -9931,36 +11059,12 @@ describe('ClinicalTrialsService', () => {
           ).toEqual([[51_000, 'OverallStatus']]);
         });
 
-        /** Every call that reads the index first, its names in a spelling the index corrects. */
-        const indexed: [string, (s: ClinicalTrialsService) => Promise<unknown>][] = [
-          [
-            'fields',
-            (s) =>
-              s.searchStudies(
-                { queryTerm: 'subject', fields: ['overallstatus'] },
-                createMockContext(),
-              ),
-          ],
-          [
-            'sort',
-            (s) =>
-              s.searchStudies(
-                { queryTerm: 'subject', sort: 'lastupdatepostdate:desc' },
-                createMockContext(),
-              ),
-          ],
-          ['value statistics', (s) => s.getFieldValues(['overallstatus'], createMockContext())],
-          ['a field search', (s) => s.searchFieldDefinitions('status', 5, createMockContext())],
-          ['AREA[] names', (s) => s.getAreaIndex(createMockContext())],
-          ['the page cap', (s) => s.classifyProjection(['protocolsection'], createMockContext())],
-        ];
-
         it.each(indexed)('ends the call when the queue refuses it: %s', async (_label, call) => {
           const sent = serve();
           const s = make();
           const ahead = queue(s, 50);
 
-          const outcome = await advanceUntilSettled(track(call(s)));
+          const outcome = await advanceUntilSettled(track(call(s, createMockContext())));
           await advanceUntilSettled(Promise.all(ahead));
 
           expect(outcome).toMatchObject({ at: 0, err: refused(50, '/studies/metadata') });
@@ -9980,7 +11084,7 @@ describe('ClinicalTrialsService', () => {
                 s.searchStudies({ queryTerm: 'opener', fields: ['NCTId'] }, createMockContext()),
               );
               await vi.advanceTimersByTimeAsync(15_000);
-              const joiner = track(call(s));
+              const joiner = track(call(s, createMockContext()));
               await advanceUntilSettled(Promise.all([...ahead, opener, joiner]));
 
               expect(await opener).toMatchObject({ err: refused(1, '/studies/metadata') });
@@ -10117,6 +11221,230 @@ describe('ClinicalTrialsService', () => {
           } finally {
             restore();
           }
+        });
+
+        describe('a call that joins it (#240)', () => {
+          it.each(reads)(
+            'is judged on its own budget, the read staying queued for the rest: $name',
+            async ({ route, path, prepare, call }) => {
+              const s = await prepare();
+              const [old] = await aged(s, 20_000);
+              const sent = serve();
+              const ahead = queue(s, 30);
+
+              const opener = track(call(s, createMockContext()));
+              const tooLate = await track(call(s, old));
+              const inTime = track(call(s, createMockContext()));
+              await advanceUntilSettled(Promise.all([...ahead, opener, inTime]));
+
+              // 29 counts and the read wait behind the count that started: 31 s until they have drained.
+              expect(tooLate).toMatchObject({ at: 0, err: refused(31, path) });
+              expect(tooLate.err?.data).toEqual(refused(31, path).data);
+              expect(tooLate.err?.message).toContain("This server's own request queue is full");
+              expect((await opener).err).toBeUndefined();
+              expect((await inTime).err).toBeUndefined();
+              expect(sent.filter((r) => r.route === route).map((r) => r.at)).toEqual([30_000]);
+              // The counts, the read, and one request for each call it answered.
+              expect(sent).toHaveLength(33);
+            },
+          );
+
+          it.each(reads)(
+            'waits for a slot that leaves it the 500 ms reserve, and for none that leaves less: $name',
+            async ({ path, prepare, call }) => {
+              const s = await prepare();
+              const [short, exact] = await aged(s, 30_499, 30_500);
+              serve();
+              const ahead = queue(s, 30);
+
+              const opener = track(call(s, createMockContext()));
+              const refusedJoiner = track(call(s, short));
+              const waitingJoiner = track(call(s, exact));
+              await advanceUntilSettled(
+                Promise.all([...ahead, opener, refusedJoiner, waitingJoiner]),
+              );
+
+              expect(await refusedJoiner).toMatchObject({ at: 0, err: refused(31, path) });
+              // Answered at 30 s; what is left of its budget then holds no place for its own request.
+              expect((await waitingJoiner).at).toBe(30_000);
+            },
+          );
+
+          it.each(reads)(
+            'ends for its spent budget when nothing waits ahead of the read: $name',
+            async ({ path, prepare, call }) => {
+              const s = await prepare();
+              const [old] = await aged(s, 1400);
+              serve();
+
+              const other = count(s, 'other');
+              const opener = track(call(s, createMockContext()));
+              const joiner = await track(call(s, old));
+              await advanceUntilSettled(Promise.all([other, opener]));
+
+              expect(joiner).toMatchObject({
+                at: 0,
+                err: { code: JsonRpcErrorCode.Timeout, data: { ...deadline, path } },
+              });
+              expect(joiner.err?.message).toBe(
+                "This call's 50000 ms time budget ran out before its next request could be sent.",
+              );
+              expect((await opener).err).toBeUndefined();
+            },
+          );
+
+          it.each(reads)(
+            'keeps the read in its place when the call that queued it is cancelled: $name',
+            async ({ route, path, prepare, call }) => {
+              const s = await prepare();
+              const [old] = await aged(s, 20_000);
+              const sent = serve();
+              const ahead = queue(s, 30);
+              const controller = new AbortController();
+
+              const opener = track(call(s, createMockContext({ signal: controller.signal })));
+              const before = track(call(s, createMockContext()));
+              await vi.advanceTimersByTimeAsync(500);
+              controller.abort();
+              const tooLate = await track(call(s, old));
+              const after = track(call(s, createMockContext()));
+              await advanceUntilSettled(Promise.all([...ahead, before, after]));
+
+              expect(await opener).toMatchObject({
+                at: 500,
+                err: { code: JsonRpcErrorCode.RequestCancelled },
+              });
+              expect(tooLate).toMatchObject({ at: 0, err: refused(31, path) });
+              expect((await before).err).toBeUndefined();
+              expect((await after).err).toBeUndefined();
+              expect(sent.filter((r) => r.route === route).map((r) => r.at)).toEqual([30_000]);
+              expect(sent).toHaveLength(33);
+            },
+          );
+
+          it.each(reads)(
+            'is judged on the slot the read has once a request ahead of it is cancelled: $name',
+            async ({ route, path, prepare, call }) => {
+              const s = await prepare();
+              const [short, exact] = await aged(s, 29_499, 29_500);
+              const sent = serve();
+              const ahead = queue(s, 29);
+              const controller = new AbortController();
+              const leaving = count(s, 'leaving', createMockContext({ signal: controller.signal }));
+              const opener = track(call(s, createMockContext()));
+              await vi.advanceTimersByTimeAsync(0);
+              controller.abort();
+              await leaving;
+
+              const refusedJoiner = track(call(s, short));
+              const waitingJoiner = track(call(s, exact));
+              await advanceUntilSettled(
+                Promise.all([...ahead, opener, refusedJoiner, waitingJoiner]),
+              );
+
+              expect(await refusedJoiner).toMatchObject({ at: 0, err: refused(30, path) });
+              expect((await waitingJoiner).at).toBe(29_000);
+              expect(sent.filter((r) => r.route === route).map((r) => r.at)).toEqual([29_000]);
+            },
+          );
+
+          it.each(reads)(
+            'is never refused over a read already sent, and waits for it to the end of its budget: $name',
+            async ({ route, prepare, call }) => {
+              const s = await prepare();
+              const [old] = await aged(s, 2500);
+              const sent = serve((request) =>
+                request.route === route ? hang(request) : undefined,
+              );
+
+              const opener = track(call(s, createMockContext()));
+              await vi.advanceTimersByTimeAsync(0);
+              expect(sent.map((r) => r.route)).toEqual([route]);
+              const ahead = queue(s, 40);
+              const joiner = await advanceUntilSettled(track(call(s, old)));
+              await advanceUntilSettled(Promise.all([opener, ...ahead]));
+
+              expect(joiner).toMatchObject({ at: 2500, err: { data: deadline } });
+              expect(joiner.err?.message).toContain('ClinicalTrials.gov did not answer');
+              expect(sent.filter((r) => r.route === route)).toHaveLength(1);
+            },
+          );
+
+          it.each(reads)(
+            'asks for nothing once cancelled, when the read it waited on is refused: $name',
+            async ({ route, prepare, call }) => {
+              const s = await prepare();
+              const sent = serve();
+              const restore = gapsRunLate(1);
+              try {
+                const ahead = queue(s, 50);
+                await vi.advanceTimersByTimeAsync(500);
+                const opener = track(call(s, createMockContext()));
+                await vi.advanceTimersByTimeAsync(15_000);
+                const controller = new AbortController();
+                const joiner = track(call(s, createMockContext({ signal: controller.signal })));
+                await vi.advanceTimersByTimeAsync(1000);
+                controller.abort();
+                await advanceUntilSettled(Promise.all([...ahead, opener, joiner]));
+                await vi.advanceTimersByTimeAsync(5000);
+
+                expect((await opener).err?.data).toMatchObject({ reason: 'request_queue_full' });
+                expect((await joiner).err?.code).toBe(JsonRpcErrorCode.RequestCancelled);
+              } finally {
+                restore();
+              }
+              expect(sent.filter((r) => r.route === route)).toEqual([]);
+            },
+          );
+
+          it.each(reads)(
+            'is refused or answered by its own budget, of 40 that join in one turn: $name',
+            async ({ route, path, prepare, call }) => {
+              const s = await prepare();
+              // 5 s to 44 s of budget left, a second apart.
+              const joining = await aged(
+                s,
+                ...Array.from({ length: 40 }, (_, i) => 5000 + i * 1000),
+              );
+              const sent = serve();
+              const ahead = queue(s, 20);
+
+              const opener = track(call(s, createMockContext()));
+              const outcomes = await advanceUntilSettled(
+                Promise.all(joining.map((ctx) => track(call(s, ctx)))),
+              );
+              await advanceUntilSettled(Promise.all([...ahead, opener]));
+
+              // The slot opens in 20 s, so a call needs 20.5 s: the 16 with 5 to 20 s left go without.
+              for (const outcome of outcomes.slice(0, 16)) {
+                expect(outcome).toMatchObject({ at: 0, err: refused(21, path) });
+              }
+              expect(outcomes.slice(16).every((o) => o.at >= 20_000)).toBe(true);
+              expect((await opener).err).toBeUndefined();
+              expect(sent.filter((r) => r.route === route).map((r) => r.at)).toEqual([20_000]);
+            },
+          );
+
+          it.each(reads)(
+            'is told the seconds the queue takes, calls refused in the same turn aside: $name',
+            async ({ path, prepare, call }) => {
+              const s = await prepare();
+              const sent = serve();
+
+              const counts = queue(s, 55);
+              const joining = Array.from({ length: 5 }, () => track(call(s, createMockContext())));
+              const outcomes = await advanceUntilSettled(Promise.all([...counts, ...joining]));
+
+              expect(outcomes.slice(0, 50).every((o) => o.value === 0)).toBe(true);
+              for (const outcome of outcomes.slice(50, 55)) {
+                expect(outcome).toMatchObject({ at: 0, err: refused(50) });
+              }
+              for (const outcome of outcomes.slice(55)) {
+                expect(outcome).toMatchObject({ at: 0, err: refused(50, path) });
+              }
+              expect(sent).toHaveLength(50);
+            },
+          );
         });
 
         it('still fails open when the read was sent and failed', async () => {
@@ -10293,12 +11621,190 @@ describe('ClinicalTrialsService', () => {
           }
         });
 
+        it('refuses a search as it joins an index-only read whose slot opens past its budget (#240)', async () => {
+          initClinicalTrialsService();
+          const sent = serve();
+          const origin = Date.now();
+          const timed = async (call: ReturnType<typeof runToolContract>) => {
+            const result = await call;
+            return { at: Date.now() - origin, result };
+          };
+          const counts = (n: number, name: string) =>
+            Array.from({ length: n }, (_, i) =>
+              runToolContract(getStudyCount, { query: `${name}${i}` }),
+            );
+
+          const first = counts(30, 'first');
+          const search = timed(
+            runToolContract(searchStudies, { fields: ['NCTId'], sort: 'numlocations:desc' }),
+          );
+          await vi.advanceTimersByTimeAsync(15_000);
+          const area = timed(
+            runToolContract(getStudyCount, { advancedFilter: 'AREA[numlocations]RANGE[1, 5]' }),
+          );
+          await vi.advanceTimersByTimeAsync(1000);
+          const rest = counts(22, 'rest');
+          await advanceUntilSettled(Promise.all([...first, search, area, ...rest]));
+
+          const { at, result } = await search;
+          expect(at).toBe(30_000);
+          expect(failureOf(result)).toMatchObject(refused(25, '/studies/metadata'));
+          expect((await area).result.isError).toBeFalsy();
+          expect(sent.filter((r) => r.route === 'index-only').map((r) => r.at)).toEqual([53_000]);
+        });
+
+        it('ends a call of one tool alone on the server for its spent budget, not a full queue (#239)', async () => {
+          const slow = [29_000, 19_900];
+          const refusal = textResponse('Item 1 in parameter `filter.ids` has incorrect format');
+          const sent = serve(() => answerAfter(slow.shift() ?? 0, refusal)());
+          initClinicalTrialsService();
+
+          const result = await advanceUntilSettled(
+            runToolContract(getStudyResults, {
+              nctIds: ['NCT00000001', 'NCT00000002', 'NCT00000003', 'NCT03722472'],
+            }),
+          );
+
+          expect(sent.map((r) => r.at)).toEqual([0, 29_000, 48_900]);
+          expect(failureOf(result)).toEqual({
+            code: JsonRpcErrorCode.Timeout,
+            message:
+              "This call's 50000 ms time budget ran out before its next request could be sent.",
+            data: {
+              ...deadline,
+              path: '/studies',
+              recovery: { hint: RECOVERY_HINTS.retry_deadline_exceeded },
+              retryable: true,
+            },
+          });
+          const text = readMarkdown((result.content as { text: string }[])[0]!.text);
+          expect(text).toContain(
+            "This call's 50000 ms time budget ran out before its next request could be sent.",
+          );
+          expect(text).toContain(`Recovery: ${RECOVERY_HINTS.retry_deadline_exceeded}`);
+          expect(text).toContain('reason retry_deadline_exceeded');
+          expect(JSON.stringify(result)).not.toContain('pacer_shed');
+        });
+
+        /** Each tool's call, and whether it sends another request after one is answered. */
+        const everyTool: [string, () => ReturnType<typeof runToolContract>, boolean][] = [
+          [
+            'clinicaltrials_search_studies',
+            () => runToolContract(searchStudies, { query: 'subject', fields: ['overallstatus'] }),
+            true,
+          ],
+          [
+            'clinicaltrials_get_study_record',
+            () => runToolContract(getStudy, { nctId: 'NCT03722472' }),
+            false,
+          ],
+          [
+            'clinicaltrials_get_study_results',
+            () => runToolContract(getStudyResults, { nctIds: ['NCT00000000', 'NCT03722472'] }),
+            true,
+          ],
+          [
+            'clinicaltrials_get_field_values',
+            () => runToolContract(getFieldValues, { fields: ['overallstatus'] }),
+            true,
+          ],
+          [
+            'clinicaltrials_get_field_definitions',
+            () => runToolContract(getFieldDefinitions, { mode: 'overview' }),
+            false,
+          ],
+          [
+            'clinicaltrials_get_study_count',
+            () =>
+              runToolContract(getStudyCount, { advancedFilter: 'AREA[overallstatus]COMPLETED' }),
+            true,
+          ],
+          [
+            'clinicaltrials_find_eligible',
+            () =>
+              runToolContract(findEligible, { ...eligible, query: 'AREA[overallstatus]COMPLETED' }),
+            true,
+          ],
+        ];
+
+        it.each(everyTool.filter(([, , chained]) => chained))(
+          'reads a spent budget as retry_deadline_exceeded: %s',
+          async (_tool, run) => {
+            serve((request) =>
+              request.params.get('filter.ids')?.includes('NCT00000000')
+                ? textResponse('Item 1 in parameter `filter.ids` has incorrect format')
+                : undefined,
+            );
+            initClinicalTrialsService();
+            // Its first request starts at 49 s, and the next would have to wait a gap.
+            queue(getClinicalTrialsService(), 49);
+
+            const result = await advanceUntilSettled(run());
+
+            expect(failureOf(result)).toMatchObject({
+              code: JsonRpcErrorCode.Timeout,
+              message:
+                "This call's 50000 ms time budget ran out before its next request could be sent.",
+              data: {
+                ...deadline,
+                recovery: { hint: RECOVERY_HINTS.retry_deadline_exceeded },
+                retryable: true,
+              },
+            });
+            expect(failureOf(result)?.data).not.toHaveProperty('retryAfter');
+          },
+        );
+
+        it.each(
+          everyTool.flatMap(([tool, run]) =>
+            (
+              [
+                [503, JsonRpcErrorCode.ServiceUnavailable, 'upstream_unavailable'],
+                [504, JsonRpcErrorCode.Timeout, 'upstream_timeout'],
+                [429, JsonRpcErrorCode.RateLimited, 'rate_limited'],
+              ] as const
+            ).map(([status, code, reason]) => ({ tool, run, status, code, reason })),
+          ),
+        )(
+          'reads a refused retry as its last attempt did: $tool, HTTP $status',
+          async ({ run, status, code, reason }) => {
+            initClinicalTrialsService();
+            const s = getClinicalTrialsService();
+            serve();
+            // Loaded first, since a call goes on without an index it asked for and could not read.
+            await advanceUntilSettled(s.searchFieldDefinitions('status', 1, createMockContext()));
+            await vi.advanceTimersByTimeAsync(1000);
+            serve((request) =>
+              request.term?.startsWith('ahead') ? undefined : jsonResponse(null, status),
+            );
+            const jitter = vi.spyOn(Math, 'random').mockReturnValue(0);
+            try {
+              // Its request starts at 49 s with 1 s of budget left: the retry, 750 ms on, would need 250 ms more.
+              queue(s, 49);
+              const result = await advanceUntilSettled(run());
+
+              expect(failureOf(result)).toMatchObject({
+                code,
+                message: expect.stringMatching(
+                  new RegExp(
+                    `^ClinicalTrials\\.gov answered /st\\S+ with HTTP ${status}, and the call's 50000 ms time budget ran out before another attempt could be sent\\.$`,
+                  ),
+                ),
+                data: { reason, recovery: { hint: RECOVERY_HINTS[reason] }, retryable: true },
+              });
+            } finally {
+              jitter.mockRestore();
+            }
+          },
+        );
+
         /** Calls of several requests, the first of which is served. */
         const chains: [string, Route, () => ReturnType<typeof runToolContract>][] = [
           [
-            'the first count of clinicaltrials_find_eligible',
-            'studies',
-            () => runToolContract(findEligible, eligible),
+            'the search of clinicaltrials_find_eligible behind an AREA[] name in query',
+            'index',
+            () =>
+              runToolContract(findEligible, { ...eligible, query: 'AREA[overallstatus]COMPLETED' }),
           ],
           [
             'the batch clinicaltrials_get_study_results re-sends without a refused ID',

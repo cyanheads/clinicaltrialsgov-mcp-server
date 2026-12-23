@@ -11,9 +11,54 @@ import {
   formatEchoValue,
   formatRemainingStudyFields,
   formatSearchCriteria,
+  inlineText,
+  inlineUrl,
+  proseText,
+  UNCAPPED_FIELDS,
 } from '@/mcp-server/tools/utils/format-helpers.js';
+import { MARKUP_FIELDS } from '@/mcp-server/tools/utils/markup-fields.js';
 import { commonmark, type InlineToken, readMarkdown } from '../../../helpers/commonmark.js';
 import { cpuMicros, expectLinearGrowth, LINE_BREAK_SHAPES } from '../../../helpers/cpu-timing.js';
+import { STUDY_FIELD_TYPES } from '../../../helpers/plain-text.js';
+
+describe('inlineText (#248)', () => {
+  it.each([
+    'HLA-A*24 or A*02-positive',
+    'CYP2C19*2, CYP2C19*17',
+    '>=65 years',
+    '# x',
+    '1. To assess tolerability',
+    'ng*h/mL [log10] <b>x</b> &amp; `y` ~z~ \\',
+    ' edge spaces ',
+  ])('reads back as written: %j', (value) => {
+    expect(readMarkdown(inlineText(value))).toBe(value);
+    expect(readMarkdown(`- **Label:** ${inlineText(value)}`)).toBe(`Label: ${value}`);
+    expect(readMarkdown(`# ${inlineText(value)}`)).toBe(value);
+  });
+
+  it('folds a line break before it escapes, leaving no stray backslash', () => {
+    expect(readMarkdown(inlineText('Arm A\r\n# x'))).toBe('Arm A # x');
+    expect(inlineText('Arm A\n\n  B')).toBe('Arm A B');
+  });
+
+  it('leaves text with nothing to escape as it is', () => {
+    expect(inlineText('Pembrolizumab 200 mg/m2 (Q3W)')).toBe('Pembrolizumab 200 mg/m2 (Q3W)');
+    expect(inlineText('ae_summary')).toBe('ae_summary');
+  });
+});
+
+describe('inlineUrl (#248)', () => {
+  it('leaves a URL the escape would not change bare', () => {
+    const url = 'https://clinicaltrials.gov/study/NCT01949688?tab=results_1';
+    expect(inlineUrl(url)).toBe(url);
+  });
+
+  it('renders any other as a code span, intact in the raw text and the parsed text', () => {
+    const url = 'https://example.org/a*b?x=1&amp;y=[2]';
+    expect(inlineUrl(url)).toBe(`\`${url}\``);
+    expect(readMarkdown(inlineUrl(url))).toBe(url);
+  });
+});
 
 describe('formatRemainingStudyFields', () => {
   it('returns empty array when all fields are already rendered', () => {
@@ -416,6 +461,123 @@ describe('formatRemainingStudyFields', () => {
   });
 });
 
+describe('MARKUP_FIELDS (#248)', () => {
+  it('holds the fields /studies/metadata types as markup, and no other', () => {
+    const typed = [...STUDY_FIELD_TYPES].filter(([, type]) => type === 'markup');
+    expect(typed).toHaveLength(50);
+    expect([...MARKUP_FIELDS]).toEqual(typed.map(([path]) => path));
+  });
+});
+
+describe('formatRemainingStudyFields encodes plain text and leaves markup alone (#248)', () => {
+  const dump = (study: Record<string, unknown>) =>
+    formatRemainingStudyFields(study, new Set(), UNCAPPED_FIELDS);
+
+  // One leaf name is markup in one module and plain text in another.
+  it('tells markup from plain text by full path, not by leaf name', () => {
+    expect(
+      dump({
+        protocolSection: {
+          statusModule: { whyStopped: 'Sponsor \\*decision\\*' },
+          armsInterventionsModule: { armGroups: [{ label: 'HLA-A*24', description: '5 \\> 3' }] },
+          outcomesModule: { primaryOutcomes: [{ measure: 'ng*h/mL', timeFrame: '[Day 1]' }] },
+          referencesModule: { seeAlsoLinks: [{ label: 'Site \\[1\\]' }] },
+          ipdSharingStatementModule: { timeFrame: '6 \\* 2 months' },
+        },
+        documentSection: { largeDocumentModule: { largeDocs: [{ label: 'SAP [v2]' }] } },
+      }),
+    ).toEqual([
+      '  Status > Why Stopped: Sponsor \\*decision\\*',
+      '  Arm Groups > Label: HLA-A\\*24',
+      '  Arm Groups > Description: 5 \\> 3',
+      '  Primary Outcomes > Measure: ng\\*h/mL',
+      '  Primary Outcomes > Time Frame: \\[Day 1\\]',
+      '  See Also Links > Label: Site \\[1\\]',
+      '  Ipd Sharing Statement > Time Frame: 6 \\* 2 months',
+      '  Large Docs > Label: SAP \\[v2\\]',
+    ]);
+  });
+
+  it('reads a markup name rooted anywhere but at a study as plain text', () => {
+    expect(dump({ description: 'a *b*', whyStopped: 'c *d*' })).toEqual([
+      '  Description: a \\*b\\*',
+      '  Why Stopped: c \\*d\\*',
+    ]);
+  });
+
+  it('escapes each line of plain prose and keeps its breaks', () => {
+    const description = 'Failure:\r\n# 1 *late*\n\n> y';
+    const [row] = dump({
+      annotationSection: {
+        annotationModule: { violationAnnotation: { violationEvents: [{ description }] } },
+      },
+    });
+    expect(row).toBe('  Violation Events > Description: Failure:\r\n\\# 1 \\*late\\*\n\n\\> y');
+  });
+
+  it('escapes a list as one value', () => {
+    expect(
+      dump({ protocolSection: { conditionsModule: { keywords: ['CYP2D6*4', 'x &amp'] } } }),
+    ).toEqual(['  Conditions > Keywords: CYP2D6\\*4, x &amp']);
+  });
+
+  it('keeps a URL bare, or as a code span where the escape would change it', () => {
+    expect(
+      dump({
+        protocolSection: {
+          referencesModule: {
+            seeAlsoLinks: [
+              { url: 'https://example.org/a?b=results_1' },
+              { url: 'https://example.org/a*b?x=1&amp;y' },
+            ],
+          },
+        },
+      }),
+    ).toEqual([
+      '  See Also Links[0] > Url: https://example.org/a?b=results_1',
+      '  See Also Links[1] > Url: `https://example.org/a*b?x=1&amp;y`',
+    ]);
+  });
+
+  it('cuts a value before it escapes it, so no escape is cut in half', () => {
+    const [row] = formatRemainingStudyFields({ note: `${'x'.repeat(9)}*tail` }, new Set(), {
+      maxValueLen: 10,
+    });
+    expect(row).toBe(`  Note: ${'x'.repeat(9)}\\*…`);
+  });
+
+  it('leaves numbers, booleans, dates, and enum values as they are', () => {
+    expect(dump({ lat: -33.86, flag: false, date: '2026-12-22', type: 'PHASE2_3' })).toEqual([
+      '  Lat: -33.86',
+      '  Flag: false',
+      '  Date: 2026-12-22',
+      '  Type: PHASE2_3',
+    ]);
+  });
+});
+
+describe('proseText (#248)', () => {
+  it('escapes line by line and keeps every break as written', () => {
+    expect(proseText('a *b*\r\n# c\n\n1. d')).toBe('a \\*b\\*\r\n\\# c\n\n1\\. d');
+    expect(readMarkdown(proseText('a *b*\r\n# c\n- d'))).toBe('a *b*\n# c\n- d');
+    expect(proseText('')).toBe('');
+  });
+
+  describe('stays linear on long upstream text', { timeout: 0 }, () => {
+    it.each([
+      ...LINE_BREAK_SHAPES,
+      ['asterisks', (n: number) => '*'.repeat(n)],
+      ['a hash run', (n: number) => ` ${'#'.repeat(n)}`],
+      ['a line per character', (n: number) => '#\n'.repeat(n / 2)],
+      ['ampersands', (n: number) => '&a'.repeat(n / 2)],
+      ['angle brackets', (n: number) => '<a@'.repeat(n / 3)],
+    ] as const)('%s', (_name, shape) => {
+      expectLinearGrowth(proseText, shape);
+      expectLinearGrowth(inlineText, shape);
+    });
+  });
+});
+
 describe('formatRemainingStudyFields label widening and its cost', () => {
   const dumpAll = (study: Record<string, unknown>) =>
     formatRemainingStudyFields(study, new Set(), {
@@ -724,6 +886,23 @@ describe('contactLine', () => {
     ['nothing for a contact with no keys', {}, ''],
   ])('renders %s', (_name, contact, expected) => {
     expect(contactLine(contact)).toBe(expected);
+  });
+
+  it('escapes each value, never the separator (#248)', () => {
+    const contact = {
+      name: 'J. *Smith* [PI]',
+      role: 'CONTACT',
+      phone: '+ 1 555',
+      phoneExt: '#4*',
+      email: 'a_@test.com',
+    };
+    expect(contactLine(contact)).toBe(
+      'J. \\*Smith\\* \\[PI\\] | CONTACT | \\+ 1 555 ext. #4\\* | a\\_@test.com',
+    );
+    expect(readMarkdown(`- ${contactLine(contact)}`)).toBe(
+      'J. *Smith* [PI] | CONTACT | + 1 555 ext. #4* | a_@test.com',
+    );
+    expect(contactPhone({ phoneExt: '83171\n# x' })).toBe('ext. 83171 # x');
   });
 
   it('joins with a given separator', () => {

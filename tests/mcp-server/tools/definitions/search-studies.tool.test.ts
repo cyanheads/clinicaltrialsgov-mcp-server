@@ -30,8 +30,9 @@ import {
   SEARCH_AREAS,
 } from '../../../helpers/area-metadata.js';
 import { readMarkdown } from '../../../helpers/commonmark.js';
-import { missingLeaves } from '../../../helpers/format-parity.js';
+import { loadStudyFixture, missingLeaves } from '../../../helpers/format-parity.js';
 import { nctIds as ids } from '../../../helpers/nct-ids.js';
+import { completeRecord, MARKDOWN_LOOKALIKES, misreadLines } from '../../../helpers/plain-text.js';
 
 describe('searchStudies', () => {
   const mockService = {
@@ -166,12 +167,17 @@ describe('searchStudies', () => {
       expect(pageSize).toMatchObject({ minimum: 1, default: 10 });
     });
 
-    it('describes pageSize by its default and the cap, stated once, with why it sits below 1000', () => {
-      const { description } = searchStudies.input!.shape.pageSize;
-      expect(description).toMatch(/^Results per page\. Default 10; a larger value returns at most/);
-      expect(description?.match(/\b200\b/g)).toHaveLength(1);
-      expect(description).toContain('tens of KB');
-      expect(description).not.toContain('1–1000');
+    it('describes pageSize by its default and the cap, and fields by the lower caps it earns (#252)', () => {
+      const { fields, pageSize } = searchStudies.input!.shape;
+      expect(pageSize.description).toMatch(
+        /^Results per page\. Default 10; a larger value returns at most the per-page cap .* The cap is 1000, /,
+      );
+      expect(fields.description).toContain(
+        'a module or group (StatusModule), a study-site leaf (LocationCity), a planned-outcome leaf (PrimaryOutcomeMeasure), a reference leaf (ReferencePMID), or a posted-results leaf (OutcomeMeasureTitle) caps the page at 200; ProtocolSection at 75; and ResultsSection, a module or group under it, or a results leaf that repeats within a repeated group (OutcomeMeasurementValue) at 10.',
+      );
+      for (const { description } of [fields, pageSize]) {
+        expect(description).not.toContain("the server's usual cap");
+      }
     });
 
     it('accepts valid pageSize', () => {
@@ -683,6 +689,24 @@ describe('searchStudies', () => {
       expect(renderText(result)).toContain('nextPageToken: tok_no_total');
     });
 
+    it.each(['ZVd75-_GOmvk2_-wRk', '_ZVt07cGHkvI2wRk_'])(
+      'prints a cursor that reads back whole from content[] (%s)',
+      async (nextPageToken) => {
+        mockService.searchStudies.mockResolvedValue({
+          studies: [study('NCT03722472')],
+          totalCount: 40,
+          nextPageToken,
+        });
+        const ctx = createMockContext({ errors: searchStudies.errors });
+        const result = await searchStudies.handler(
+          searchStudies.input!.parse({ query: 'cancer', pageSize: 1 }),
+          ctx,
+        );
+
+        expect(readMarkdown(renderText(result))).toContain(`nextPageToken: ${nextPageToken}`);
+      },
+    );
+
     it('keeps the cursor when the page is a partial slice of the match set', async () => {
       // A 3-ID walk at pageSize 1: pages 2 and 3 hold real data.
       mockService.searchStudies.mockResolvedValue({
@@ -885,9 +909,8 @@ describe('searchStudies', () => {
     });
   });
 
-  // A page whose fields reach into posted results holds at most 10 studies:
-  // 200 heavy results records built a response too large to serialize. Which
-  // names reach results is the service's classification, tabled there.
+  // A page whose fields reach into posted results holds at most 10 studies.
+  // Which names do is the service's classification, tabled there.
   describe('results-page cap (#198)', () => {
     const resultsStudy = (n: number) => ({
       protocolSection: {
@@ -933,7 +956,7 @@ describe('searchStudies', () => {
       });
       expect(sc.studies as unknown[]).toHaveLength(10);
       const notice =
-        "Requested pageSize 200 is above this server's per-page cap of 10 for fields that name ResultsSection or a module or group under it, so this page holds 10 studies. Pass nextPageToken to continue.";
+        "Requested pageSize 200 is above this server's per-page cap of 10 for fields that name ResultsSection, a module or group under it, or a results field that repeats within a repeated group, so this page holds 10 studies. Pass nextPageToken to continue.";
       expect(sc.notice).toBe(notice);
       const text = textOf(result);
       expect(text).toContain(notice);
@@ -998,7 +1021,7 @@ describe('searchStudies', () => {
       },
     );
 
-    it('keeps the server cap for a fields list that reaches no results group', async () => {
+    it('keeps the server cap for leaves that earn no lower one', async () => {
       mockService.searchStudies.mockResolvedValue({
         studies: resultsPage(200),
         totalCount: 4321,
@@ -1006,7 +1029,7 @@ describe('searchStudies', () => {
       });
 
       const result = await runToolContract(searchStudies, {
-        fields: ['NCTId', 'OutcomeMeasureTitle'],
+        fields: ['NCTId', 'LeadSponsorName'],
         pageSize: 500,
       });
 
@@ -1097,10 +1120,9 @@ describe('searchStudies', () => {
     });
   });
 
-  // A page whose fields name the protocol section holds at most 75 studies:
-  // 200 protocol sections render 2 MB or more per surface. Which names reach
-  // it, and that results outranks it in a mixed list, is the service's
-  // classification, tabled there.
+  // A page whose fields name the protocol section holds at most 75 studies.
+  // Which names reach it, and that results outranks it in a mixed list, is the
+  // service's classification, tabled there.
   describe('protocol-page cap (#199)', () => {
     const protocolStudy = (n: number) => ({
       protocolSection: {
@@ -1209,7 +1231,7 @@ describe('searchStudies', () => {
       const sc = result.structuredContent as Record<string, unknown>;
       expect(sc).toMatchObject({ truncated: true, shown: 10, cap: 10 });
       expect(sc.notice).toBe(
-        "Requested pageSize 200 is above this server's per-page cap of 10 for fields that name ResultsSection or a module or group under it, so this page holds 10 studies. Pass nextPageToken to continue.",
+        "Requested pageSize 200 is above this server's per-page cap of 10 for fields that name ResultsSection, a module or group under it, or a results field that repeats within a repeated group, so this page holds 10 studies. Pass nextPageToken to continue.",
       );
     });
 
@@ -1282,6 +1304,482 @@ describe('searchStudies', () => {
       expect(pages[1]).toEqual(allIds.slice(75, 150));
       expect(pages.flat()).toEqual(allIds);
       expect(new Set(pages.flat()).size).toBe(160);
+    });
+  });
+
+  // Leaf lists and the compact index take the server's cap, and a list naming a
+  // module, a study site, or posted results takes a fixed 200. Which names do is
+  // the service's classification, tabled there.
+  describe('page caps by projection (#252)', () => {
+    const page = (count: number) =>
+      ids(count).map((nctId) => ({ protocolSection: { identificationModule: { nctId } } }));
+    const GROUP =
+      ' for fields that name a module or group, or a study-site, planned-outcome, reference, or posted-results field';
+    const FULL =
+      ' for a search whose query and filters leave no room in the request for the compact index’s field list';
+    /** Run a search on a server whose own cap is `maxPageSize`; the mocked service serves a full page. */
+    const search = async (
+      input: Record<string, unknown>,
+      maxPageSize: number,
+      answer: Record<string, unknown> = {},
+    ) => {
+      mockService.maxPageSize = maxPageSize;
+      mockService.searchStudies.mockImplementation(
+        async ({ fullRecordPageSize, pageSize }: Record<string, number | undefined>) => ({
+          studies: page(
+            Math.min(
+              pageSize!,
+              answer.fullRecords ? fullRecordPageSize! : Number.POSITIVE_INFINITY,
+            ),
+          ),
+          totalCount: 4321,
+          nextPageToken: 'tok_page2',
+          ...answer,
+        }),
+      );
+      const result = await runToolContract(searchStudies, input);
+      expect(result.isError).toBeFalsy();
+      const sc = result.structuredContent as Record<string, unknown> & { studies: unknown[] };
+      return {
+        sc,
+        sent: mockService.searchStudies.mock.calls[0]![0] as Record<string, unknown>,
+        seen: readMarkdown(
+          (result.content as { text: string }[]).map((block) => block.text).join('\n'),
+        ),
+      };
+    };
+
+    it.each([
+      { name: 'the compact index', fields: undefined },
+      { name: 'a leaf list', fields: ['NCTId', 'LeadSponsorName'] },
+    ])('serves 1,000 studies of $name with nothing to disclose', async ({ fields }) => {
+      const { sc, sent } = await search({ query: 'x', pageSize: 1000, fields }, 1000);
+
+      expect(sent.pageSize).toBe(1000);
+      expect(sc.studies).toHaveLength(1000);
+      for (const key of ['truncated', 'shown', 'cap', 'notice']) expect(sc).not.toHaveProperty(key);
+      expect(sc.nextPageToken).toBe('tok_page2');
+    });
+
+    it.each([
+      { maxPageSize: 1000, cap: 200, qualifier: GROUP },
+      { maxPageSize: 201, cap: 200, qualifier: GROUP },
+      { maxPageSize: 200, cap: 200, qualifier: '' },
+      { maxPageSize: 50, cap: 50, qualifier: '' },
+    ])(
+      'serves a module, site, or results leaf at $cap under a server cap of $maxPageSize',
+      async ({ maxPageSize, cap, qualifier }) => {
+        mockService.classifyProjection.mockResolvedValue('group');
+        const { sc, seen, sent } = await search(
+          { query: 'x', pageSize: 1000, fields: ['NCTId', 'LocationCity'] },
+          maxPageSize,
+        );
+
+        expect(sent.pageSize).toBe(cap);
+        expect(sc).toMatchObject({ truncated: true, shown: cap, cap });
+        const notice = `Requested pageSize 1000 is above this server's per-page cap of ${cap}${qualifier}, so this page holds ${cap} studies. Pass nextPageToken to continue.`;
+        expect(sc.notice).toBe(notice);
+        expect(seen).toContain(notice);
+      },
+    );
+
+    it.each([
+      { maxPageSize: 1000, cap: 200, qualifier: FULL },
+      { maxPageSize: 200, cap: 200, qualifier: '' },
+      { maxPageSize: 50, cap: 50, qualifier: '' },
+    ])(
+      'discloses $cap for a compact page with no room for its field list, under a server cap of $maxPageSize',
+      async ({ maxPageSize, cap, qualifier }) => {
+        const { sc, seen, sent } = await search({ query: 'x', pageSize: 5000 }, maxPageSize, {
+          fullRecords: true,
+        });
+
+        expect(sent).toMatchObject({ pageSize: maxPageSize, fullRecordPageSize: cap });
+        expect(sc).toMatchObject({ truncated: true, shown: cap, cap });
+        const notice = `Requested pageSize 5000 is above this server's per-page cap of ${cap}${qualifier}, so this page holds ${cap} studies. Pass nextPageToken to continue.`;
+        expect(sc.notice).toBe(notice);
+        expect(seen).toContain(notice);
+        expect(sc).not.toHaveProperty('fullRecords');
+        expect(sc).not.toHaveProperty('requestedFields');
+      },
+    );
+
+    it('has nothing to disclose on such a page at or under its cap', async () => {
+      const { sc } = await search({ query: 'x', pageSize: 200 }, 1000, { fullRecords: true });
+      for (const key of ['truncated', 'shown', 'cap', 'notice']) expect(sc).not.toHaveProperty(key);
+    });
+
+    const COMPACT = [
+      'NCTId',
+      'BriefTitle',
+      'OverallStatus',
+      'HasResults',
+      'StartDate',
+      'PrimaryCompletionDate',
+      'Phase',
+      'EnrollmentCount',
+      'LeadSponsorName',
+      'Condition',
+      'LocationFacility',
+      'LocationCity',
+      'LocationState',
+      'LocationCountry',
+      'LocationStatus',
+    ];
+
+    it.each([
+      { name: 'on its own', input: {}, fields: COMPACT },
+      {
+        name: 'under a geoFilter',
+        input: { geoFilter: 'distance(47.6062,-122.3321,50mi)' },
+        fields: [...COMPACT, 'LocationGeoPoint'],
+      },
+    ])('asks for the leaves the compact index reads, $name', async ({ input, fields }) => {
+      const { sc, sent } = await search({ query: 'x', ...input }, 1000);
+
+      expect(sent).toMatchObject({
+        addSiteGeoPoint: false,
+        fields,
+        fixedFields: true,
+        fullRecordPageSize: 200,
+      });
+      expect(mockService.classifyProjection).not.toHaveBeenCalled();
+      expect(sc).not.toHaveProperty('requestedFields');
+    });
+
+    it('sends a caller’s list to be checked, never as one it can go without', async () => {
+      const { sent } = await search({ query: 'x', fields: ['NCTId'] }, 1000);
+      expect(sent.fields).toEqual(['NCTId']);
+      expect(sent).not.toHaveProperty('fixedFields');
+      expect(sent).not.toHaveProperty('fullRecordPageSize');
+    });
+  });
+
+  /**
+   * Which study each record is comes from the service (`identities`), read off
+   * leaves the caller may not have named; the accounting is the handler's. The
+   * calls are the issue's, answered as ClinicalTrials.gov answered them on
+   * 2026-12-22. input-normalization.test.ts runs them through the real service.
+   */
+  describe('every queried ID accounted for (#247)', () => {
+    const PAIN = { nctId: 'NCT00080912', aliases: ['NCT00797173'] };
+    const TWICE = { nctId: 'NCT00359619', aliases: ['NCT00359502', 'NCT00359528'] };
+    const STEP = { nctId: 'NCT03548935', aliases: [] };
+    const EXCLUDED =
+      'An ID in unmatchedNctIds may be registered and excluded by the other search criteria. Send it in nctIds alone to check.';
+    const UNCHECKED =
+      'The request had no room for the two ID fields that show which nctIds each study answers to, so this search names no unmatched or previous ID. Name fewer fields, or shorten the query or filter text, to make room.';
+
+    type Identity = { aliases: string[]; nctId: string };
+    const record = ({ nctId }: Identity) => ({
+      protocolSection: { identificationModule: { nctId, briefTitle: `Title of ${nctId}` } },
+    });
+    const search = async (
+      input: Record<string, unknown>,
+      identities: Identity[],
+      answer: Record<string, unknown> = {},
+    ) => {
+      mockService.searchStudies.mockResolvedValue({
+        studies: identities.map(record),
+        totalCount: identities.length,
+        identities,
+        ...answer,
+      });
+      const result = await runToolContract(searchStudies, input);
+      expect(result.isError).toBeFalsy();
+      const text = (result.content as { text: string }[]).map((block) => block.text).join('\n');
+      const sc = result.structuredContent as Record<string, unknown> & {
+        notice?: string;
+        studies: Record<string, unknown>[];
+        unmatchedNctIds?: string[];
+      };
+      expect(sc).not.toHaveProperty('identities');
+      return { lines: text.split('\n'), sc, seen: readMarkdown(text) };
+    };
+
+    it('asks the service which study each record is under nctIds, and only there', async () => {
+      await search({ nctIds: 'NCT00797173' }, [PAIN]);
+      await search({ query: 'pain' }, [PAIN]);
+      expect(mockService.searchStudies.mock.calls.map(([p]) => p.identifyStudies)).toEqual([
+        true,
+        false,
+      ]);
+    });
+
+    it('names an ID no study answers to, on both surfaces', async () => {
+      const { lines, sc } = await search(
+        { nctIds: ['NCT03548935', 'NCT99999999', 'NCT00000102'] },
+        [{ nctId: 'NCT00000102', aliases: [] }, STEP],
+      );
+
+      expect(sc.unmatchedNctIds).toEqual(['NCT99999999']);
+      expect(lines).toContain(
+        'Unmatched: 1 queried NCT ID matches no study in this search: NCT99999999',
+      );
+      expect(sc).not.toHaveProperty('notice');
+      expect(sc.studies[0]).toEqual({
+        nctId: 'NCT00000102',
+        briefTitle: 'Title of NCT00000102',
+      });
+    });
+
+    it('lists several in the order they were queried', async () => {
+      const { lines, sc } = await search(
+        { nctIds: ['NCT99999999', 'NCT03548935', 'NCT88888888'] },
+        [STEP],
+      );
+      expect(sc.unmatchedNctIds).toEqual(['NCT99999999', 'NCT88888888']);
+      expect(lines).toContain(
+        'Unmatched: 2 queried NCT IDs match no study in this search: NCT99999999, NCT88888888',
+      );
+    });
+
+    it.each([
+      { name: 'the compact index', fields: undefined },
+      { name: 'requested fields', fields: ['BriefTitle'] },
+    ])('links a previous ID to its study in $name', async ({ fields }) => {
+      const { lines, sc } = await search({ nctIds: ['NCT00797173'], fields }, [PAIN]);
+
+      expect(sc.studies).toEqual([
+        {
+          ...(fields ? record(PAIN) : { nctId: PAIN.nctId, briefTitle: 'Title of NCT00080912' }),
+          requestedAliases: ['NCT00797173'],
+          canonicalNctId: 'NCT00080912',
+        },
+      ]);
+      expect(lines).toContain('- **NCT00080912** (requested as NCT00797173): Title of NCT00080912');
+      expect(lines.join('\n').match(/NCT00797173/g)).toHaveLength(2); // the link and searchCriteria
+      expect(sc).not.toHaveProperty('unmatchedNctIds');
+      expect(sc).not.toHaveProperty('notice');
+    });
+
+    it('leads with the canonical ID when the record itself carries none', async () => {
+      const { lines, sc } = await search(
+        { nctIds: 'NCT00797173', fields: ['HasResults'] },
+        [PAIN],
+        {
+          studies: [{ hasResults: true }],
+        },
+      );
+      expect(sc.studies).toEqual([
+        { hasResults: true, requestedAliases: ['NCT00797173'], canonicalNctId: 'NCT00080912' },
+      ]);
+      expect(lines).toContain('- **NCT00080912** (requested as NCT00797173)');
+      expect(lines.join('\n')).not.toMatch(/Requested Aliases|Canonical N/i);
+    });
+
+    it.each([
+      {
+        name: 'a previous ID beside its own study’s',
+        nctIds: ['NCT00797173', 'NCT00080912'],
+        identities: [PAIN],
+        aliases: [['NCT00797173']],
+      },
+      {
+        name: 'two previous IDs of one study',
+        nctIds: ['NCT00359528', 'NCT00359502'],
+        identities: [TWICE],
+        aliases: [['NCT00359528', 'NCT00359502']],
+      },
+      {
+        name: 'one of a study’s two previous IDs, beside a study with none',
+        nctIds: ['NCT03548935', 'NCT00359502'],
+        identities: [TWICE, STEP],
+        aliases: [['NCT00359502'], undefined],
+      },
+    ])('leaves nothing unmatched for $name', async ({ nctIds, identities, aliases }) => {
+      const { sc } = await search({ nctIds }, identities);
+      expect(sc.studies.map((study) => study.requestedAliases)).toEqual(aliases);
+      expect(sc.studies.map((study) => study.canonicalNctId)).toEqual(
+        identities.map(({ nctId }, i) => (aliases[i] ? nctId : undefined)),
+      );
+      expect(sc).not.toHaveProperty('unmatchedNctIds');
+      expect(sc).not.toHaveProperty('notice');
+    });
+
+    it('says an unmatched ID may be excluded by the other criteria', async () => {
+      const { sc, seen } = await search(
+        { nctIds: ['NCT03548935', 'NCT00797173'], conditionQuery: 'obesity' },
+        [STEP],
+      );
+      expect(sc.unmatchedNctIds).toEqual(['NCT00797173']);
+      expect(sc.notice).toBe(EXCLUDED);
+      expect(seen).toContain(EXCLUDED);
+    });
+
+    it.each([
+      ['no other criteria', {}, 'matched no study, as a current ID or a previous one'],
+      ['other criteria', { statusFilter: 'RECRUITING' }, 'may have excluded them'],
+    ])(
+      'names every ID when nothing matched, beside the no-match notice, with %s',
+      async (_name, other, said) => {
+        const { lines, sc } = await search(
+          { nctIds: ['NCT99999999', 'NCT88888888'], ...other },
+          [],
+        );
+        expect(sc.unmatchedNctIds).toEqual(['NCT99999999', 'NCT88888888']);
+        expect(lines).toContain('No studies matched the search criteria.');
+        expect(sc.notice).toContain(said);
+        expect(sc.notice).not.toContain(EXCLUDED);
+      },
+    );
+
+    it('proves an empty first page unmatched whatever the request had room for', async () => {
+      const { sc } = await search({ nctIds: ['NCT99999999'] }, [], { identities: 'no_room' });
+      expect(sc.unmatchedNctIds).toEqual(['NCT99999999']);
+      expect(sc.notice).not.toContain(UNCHECKED);
+    });
+
+    const SIX = [
+      'NCT00797173',
+      'NCT99999999',
+      'NCT00080912',
+      'NCT00359502',
+      'NCT00359528',
+      'NCT03548935',
+    ];
+
+    it('claims nothing on a page with more to come, and names the page size that settles it', async () => {
+      const { sc, seen } = await search({ nctIds: SIX, pageSize: 2 }, [PAIN, TWICE], {
+        totalCount: 3,
+        nextPageToken: 'tok_page2',
+      });
+      const notice =
+        'This page holds 2 of the 3 studies the 6 queried nctIds match, so some of the IDs match no study or share one, and it does not settle which. Set pageSize to 3, or send a shorter nctIds list, to settle every ID on one page.';
+      expect(sc.notice).toBe(notice);
+      expect(seen).toContain(notice);
+      expect(sc).not.toHaveProperty('unmatchedNctIds');
+      expect(seen).not.toContain('Unmatched:');
+      expect(sc.studies[1]).toMatchObject({ requestedAliases: ['NCT00359502', 'NCT00359528'] });
+    });
+
+    it('settles it at that page size, cursor or not', async () => {
+      const { sc } = await search({ nctIds: SIX, pageSize: 3 }, [PAIN, TWICE, STEP], {
+        nextPageToken: 'tok_empty',
+      });
+      expect(sc.unmatchedNctIds).toEqual(['NCT99999999']);
+      expect(sc).not.toHaveProperty('notice');
+    });
+
+    it('names the ID count when the total was not computed', async () => {
+      const { sc } = await search({ nctIds: SIX, pageSize: 2, countTotal: false }, [PAIN, TWICE], {
+        totalCount: undefined,
+        nextPageToken: 'tok_page2',
+      });
+      expect(sc.notice).toBe(
+        'This page holds 2 of the studies the 6 queried nctIds match, and how many match was not computed, so it does not settle which IDs match no study. Set pageSize to 6, or send a shorter nctIds list, to settle every ID on one page.',
+      );
+      expect(sc).not.toHaveProperty('unmatchedNctIds');
+    });
+
+    it('advises a shorter list alone when no page can hold every match', async () => {
+      mockService.classifyProjection.mockResolvedValue('results');
+      const { sc } = await search(
+        { nctIds: ids(30), fields: ['ResultsSection'], pageSize: 10 },
+        ids(10).map((nctId) => ({ nctId, aliases: [] })),
+        { totalCount: 29, nextPageToken: 'tok_page2' },
+      );
+      expect(sc.notice).toBe(
+        'This page holds 10 of the 29 studies the 30 queried nctIds match, so some of the IDs match no study or share one, and it does not settle which. Send a shorter nctIds list to settle every ID on one page.',
+      );
+    });
+
+    it('says nothing when every ID has a study of its own, or is already on the page', async () => {
+      const partial = await search(
+        { nctIds: ['NCT03548935', 'NCT00797173'], pageSize: 1 },
+        [STEP],
+        {
+          totalCount: 2,
+          nextPageToken: 'tok_page2',
+        },
+      );
+      const uncounted = await search(
+        { nctIds: ['NCT00797173', 'NCT00080912'], pageSize: 1, countTotal: false },
+        [PAIN],
+        { totalCount: undefined, nextPageToken: 'tok_page2' },
+      );
+      for (const { sc } of [partial, uncounted]) {
+        expect(sc).not.toHaveProperty('unmatchedNctIds');
+        expect(sc).not.toHaveProperty('notice');
+      }
+    });
+
+    it.each([
+      ['a last page', {}],
+      ['a middle page', { nextPageToken: 'tok_page3' }],
+      ['a page with no room for the ID leaves', { identities: 'no_room' }],
+    ])('says nothing about the rest of the list on %s of a walk', async (_name, answer) => {
+      const { sc } = await search({ nctIds: SIX, pageSize: 1, pageToken: 'tok_page2' }, [PAIN], {
+        totalCount: undefined,
+        ...answer,
+      });
+      expect(sc).not.toHaveProperty('unmatchedNctIds');
+      expect(sc).not.toHaveProperty('notice');
+      expect(sc.studies[0]?.requestedAliases).toEqual(
+        'identities' in answer ? undefined : ['NCT00797173'],
+      );
+    });
+
+    it('says the IDs were not checked when the request had no room for the ID leaves', async () => {
+      const { sc, seen } = await search(
+        { nctIds: SIX, fields: ['BriefTitle'] },
+        [PAIN, TWICE, STEP],
+        { identities: 'no_room' },
+      );
+      expect(sc.notice).toBe(UNCHECKED);
+      expect(seen).toContain(UNCHECKED);
+      expect(sc).not.toHaveProperty('unmatchedNctIds');
+      expect(sc.studies[0]).not.toHaveProperty('requestedAliases');
+    });
+
+    it('never lists a deferred ID as unmatched', async () => {
+      const { sc } = await search(
+        { nctIds: ['NCT03548935', 'NCT99999999', 'NCT88888888'] },
+        [STEP],
+        {
+          deferredIds: ['NCT88888888'],
+        },
+      );
+      expect(sc.unmatchedNctIds).toEqual(['NCT99999999']);
+      expect(sc.deferredNctIds).toEqual(['NCT88888888']);
+    });
+
+    // ClinicalTrials.gov ignores filter.ids beside query text it looks up by ID (2026-12-22).
+    it('claims nothing about IDs the registry was never asked for', async () => {
+      const { sc } = await search({ query: 'NCT00000102', nctIds: ['NCT03548935'] }, [
+        { nctId: 'NCT00000102', aliases: [] },
+      ]);
+      expect(sc).not.toHaveProperty('unmatchedNctIds');
+      expect(sc.notice).toMatch(/^query holds only NCT IDs.*pass the IDs in nctIds\.$/);
+    });
+
+    it('comes after the page-cap sentences and before the radius cap', async () => {
+      mockService.maxPageSize = 2;
+      const { sc } = await search(
+        { nctIds: SIX, pageSize: 5, geoFilter: 'distance(47.6,-122.9,20000mi)' },
+        [PAIN, TWICE],
+        { totalCount: 3, nextPageToken: 'tok_page2' },
+      );
+      expect(sc.notice).toMatch(
+        /^Requested pageSize 5 is above .*Pass nextPageToken to continue\. This page holds 2 of the 3 studies .*Send a shorter nctIds list to settle every ID on one page\. The geoFilter radius is past 12,451 mi.*coordinates\.$/,
+      );
+    });
+
+    it('changes nothing on a call without nctIds', async () => {
+      const { sc } = await search({ query: 'pain' }, [PAIN], { identities: undefined });
+      expect(sc.studies).toEqual([{ nctId: 'NCT00080912', briefTitle: 'Title of NCT00080912' }]);
+      expect(sc).not.toHaveProperty('unmatchedNctIds');
+      expect(sc).not.toHaveProperty('notice');
+    });
+
+    it('describes both on the input and the output', () => {
+      const input = searchStudies.input!.shape as Record<string, { description?: string }>;
+      const output = searchStudies.output!.shape as Record<string, { description?: string }>;
+      expect(input.nctIds?.description).toContain('unmatchedNctIds');
+      expect(input.nctIds?.description).toContain('about 545');
+      expect(output.studies?.description).toContain('requestedAliases');
+      expect(output.studies?.description).toContain('canonicalNctId');
+      expect(output.unmatchedNctIds?.description).toContain('its absence is not proof');
     });
   });
 
@@ -1367,10 +1865,12 @@ describe('searchStudies', () => {
 
       expect(notice).toBeDefined();
       expect(notice).toContain('NCT ID');
-      // A well-formed but unregistered ID is answered 200-with-nothing, so the
-      // two tools that can settle the question by ID are the way forward.
+      // A well-formed but unregistered ID is answered 200-with-nothing. A
+      // previous ID would have matched its study, so no other tool resolves
+      // one this lookup missed (#247).
+      expect(notice).toContain('as a current ID or a previous one');
       expect(notice).toContain('clinicaltrials_get_study_record');
-      expect(notice).toContain('clinicaltrials_get_study_results');
+      expect(notice).not.toContain('clinicaltrials_get_study_results');
       // Nothing to broaden — no query or filter was in play.
       expect(notice).not.toContain('broaden');
     });
@@ -1441,6 +1941,49 @@ describe('searchStudies', () => {
   // Upstream gives nothing to tell them apart — an exhausted page carries
   // neither totalCount nor nextPageToken — so the call's own input is the only
   // signal, and both channels have to carry the distinction.
+  // The wiring both tools share is tested in get-study-count.tool.test.ts.
+  describe('text ClinicalTrials.gov looks up by ID (#250)', () => {
+    it.each([
+      ['another query', { conditionQuery: 'melanoma' }],
+      ['advancedFilter', { advancedFilter: 'AREA[Phase]PHASE2' }],
+      ['phaseFilter', { phaseFilter: 'PHASE2' }],
+      ['geoFilter', { geoFilter: 'distance(47.6,-122.9,50mi)' }],
+      ['nctIds', { nctIds: 'NCT03722472' }],
+    ])('points at nctIds when %s was ignored', async (_name, other) => {
+      mockService.searchStudies.mockResolvedValue({
+        studies: [{ protocolSection: {} }],
+        totalCount: 1,
+      });
+      const ctx = createMockContext({ errors: searchStudies.errors });
+      await searchStudies.handler(
+        searchStudies.input!.parse({ titleQuery: 'nct00000102, NCT00000104', ...other }),
+        ctx,
+      );
+      expect(getEnrichment(ctx).notice).toBe(
+        'titleQuery holds only NCT IDs, which ClinicalTrials.gov looks up by ID, ignoring every other filter in the call. To apply the filters as well, pass the IDs in nctIds.',
+      );
+    });
+
+    it('puts the sentences in order, the radius cap last', async () => {
+      mockService.searchStudies.mockResolvedValue({
+        studies: [{ protocolSection: {} }],
+        totalCount: 1,
+      });
+      const ctx = createMockContext({ errors: searchStudies.errors });
+      await searchStudies.handler(
+        searchStudies.input!.parse({
+          query: 'NCT00000102',
+          locationQuery: 'México',
+          geoFilter: 'distance(47.6,-122.9,20000mi)',
+        }),
+        ctx,
+      );
+      expect(getEnrichment(ctx).notice).toMatch(
+        /^query holds only NCT IDs.*"México", not "Mexico", in locationQuery\..*is past 12,451 mi.*coordinates\.$/,
+      );
+    });
+  });
+
   describe('exhausted continuation pages (#122)', () => {
     const renderText = (result: Parameters<NonNullable<typeof searchStudies.format>>[0]) =>
       (searchStudies.format!(result)[0] as { text: string }).text;
@@ -1530,6 +2073,16 @@ describe('searchStudies', () => {
       expect(entry).not.toHaveProperty('retryable', true);
       expect(entry?.recovery).toMatch(/without pageToken/);
       expect(entry?.recovery).toMatch(/nextPageToken/);
+    });
+
+    it('ties a token to the sort it was issued under, in the contract and the input (#246)', () => {
+      const entry = searchStudies.errors?.find((e) => e.reason === 'page_token_invalid');
+      expect(entry?.when).toContain('or sent with a sort other than the one it was issued under');
+      const { description } = searchStudies.input!.shape.pageToken;
+      expect(description).toContain('with the same query, filters, and sort');
+      expect(description).toContain(
+        'a different sort with the same number of keys returns a normal page from the wrong place, which the server cannot detect',
+      );
     });
 
     it.each([
@@ -1758,7 +2311,8 @@ describe('searchStudies', () => {
       expect(mockService.searchStudies).toHaveBeenCalledWith(
         expect.objectContaining({
           queryTerm: undefined,
-          fields: undefined,
+          fields: expect.arrayContaining(['NCTId']),
+          fixedFields: true,
           filterOverallStatus: undefined,
           filterAdvanced: undefined,
           filterGeo: undefined,
@@ -2297,8 +2851,8 @@ describe('searchStudies', () => {
       'distance(47.6,-122.9,-50mi)',
       'distance(147.6,-122.9,50mi)',
       'distance(47.6,-222.9,50mi)',
-      'distance(47.6,-122.9,50MI)',
-      'distance( 47.6 , -122.9 , 50mi )',
+      'distance(47.6,-122.9,50 meters)',
+      'distance(47.6,-122.9,1 000mi)',
       'Seattle, WA',
     ] as const;
 
@@ -2341,6 +2895,28 @@ describe('searchStudies', () => {
         expect.objectContaining({ filterGeo: geoFilter }),
         ctx,
       );
+    });
+
+    it('re-ranks sites from a center written in a spelling it rewrites (#249)', async () => {
+      const site = (city: string, lat: number) => ({ city, geoPoint: { lat, lon: -122.9 } });
+      mockService.searchStudies.mockResolvedValue({
+        studies: [
+          {
+            protocolSection: {
+              contactsLocationsModule: { locations: [site('Far', 40), site('Near', 47.6)] },
+            },
+          },
+        ],
+        totalCount: 1,
+      });
+      const ctx = createMockContext({ errors: searchStudies.errors });
+      const result = await searchStudies.handler(
+        searchStudies.input!.parse({ geoFilter: 'DISTANCE( 47.6, \u2212122.9, 1000 miles )' }),
+        ctx,
+      );
+      expect(result.studies[0]).toMatchObject({
+        locations: { total: 2, nearest: { city: 'Near', distanceMi: 0 } },
+      });
     });
 
     it('still answers a blank geoFilter with blank_value, not geo_invalid (#99)', async () => {
@@ -2640,6 +3216,172 @@ describe('searchStudies', () => {
       const text = (blocks[0] as { text: string }).text;
       expect(text).toContain('Site: Boston Site, Boston, MA, United States (1 of 3 sites)');
       expect(text).not.toContain('Nearest site:');
+    });
+  });
+
+  describe('registry text reads back as structuredContent holds it (#248)', () => {
+    /** The three ways a study renders: its lead site, its nearest site, and its requested fields. */
+    const MODES = [
+      ['index', {}],
+      ['index under a geoFilter', { geoFilter: 'distance(47.6,-122.3,50mi)' }],
+      ['requested fields', { fields: ['NCTId'] }],
+    ] as const;
+    const run = async (study: Record<string, unknown>, input: Record<string, unknown>) => {
+      mockService.searchStudies.mockResolvedValue({
+        studies: [structuredClone(study)],
+        totalCount: 1,
+      });
+      const ctx = createMockContext({ errors: searchStudies.errors });
+      return searchStudies.handler(searchStudies.input!.parse(input), ctx);
+    };
+    const textOf = (result: Awaited<ReturnType<typeof run>>) =>
+      (searchStudies.format!(result)[0] as { text: string }).text;
+
+    it.each(
+      MODES.flatMap(([mode, input]) =>
+        ['nct03722472', 'nct06323538', 'nct07062965'].map(
+          (fixture) => [mode, fixture, input] as const,
+        ),
+      ),
+    )(
+      'reads every plain value of a real record back unchanged (%s, %s)',
+      async (_mode, fixture, input) => {
+        const render = async (study: Record<string, unknown>) => textOf(await run(study, input));
+        expect(await misreadLines(loadStudyFixture(fixture), render)).toEqual([]);
+      },
+    );
+
+    it.each(
+      MODES.flatMap(([mode, input]) =>
+        MARKDOWN_LOOKALIKES.map((value, offset) => [mode, value, offset, input] as const),
+      ),
+    )(
+      'reads every plain field it renders back unchanged (%s, %j leading)',
+      async (mode, _value, offset, input) => {
+        const { record } = completeRecord(offset);
+        const render = async (study: Record<string, unknown>) => textOf(await run(study, input));
+        expect(await misreadLines(record, render)).toEqual([]);
+
+        const [study] = (await run(record, input)).studies;
+        if (mode === 'requested fields') {
+          expect(study).toStrictEqual(record);
+          return;
+        }
+        const protocol = record.protocolSection as Record<string, Record<string, unknown>>;
+        const [site] = protocol.contactsLocationsModule!.locations as Record<string, unknown>[];
+        expect(study).toMatchObject({
+          briefTitle: protocol.identificationModule!.briefTitle,
+          leadSponsor: (protocol.sponsorCollaboratorsModule!.leadSponsor as { name: string }).name,
+          conditions: protocol.conditionsModule!.conditions,
+          locations: {
+            total: 1,
+            nearest: {
+              facility: site!.facility,
+              city: site!.city,
+              state: site!.state,
+              country: site!.country,
+            },
+          },
+        });
+      },
+    );
+
+    it('renders every markup field as the registry escaped it', async () => {
+      const { markup, record } = completeRecord(0);
+      const text = textOf(await run(record, { fields: ['NCTId'] }));
+      expect(markup.size).toBe(50);
+      expect([...markup].filter(([, value]) => !text.includes(value))).toEqual([]);
+    });
+
+    it('escapes the title, intervention, and baseline category of requested fields', async () => {
+      const study = {
+        protocolSection: {
+          identificationModule: {
+            nctId: 'NCT01949688',
+            briefTitle: 'Treat HLA-A*24 or A*02-positive Advanced Solid Tumors',
+          },
+          armsInterventionsModule: { interventions: [{ name: 'CYP2C19*2, CYP2C19*17' }] },
+        },
+        resultsSection: {
+          baselineCharacteristicsModule: {
+            measures: [{ classes: [{ categories: [{ title: '>=65 years' }] }] }],
+          },
+        },
+      };
+      const result = await run(study, {
+        fields: ['NCTId', 'BriefTitle', 'InterventionName', 'BaselineCategoryTitle'],
+      });
+      expect(result.studies).toStrictEqual([study]);
+      const text = textOf(result);
+      expect(text).toContain(
+        '- **NCT01949688**: Treat HLA-A\\*24 or A\\*02-positive Advanced Solid Tumors\n',
+      );
+      expect(readMarkdown(text).split('\n').slice(-3)).toEqual([
+        'NCT01949688: Treat HLA-A*24 or A*02-positive Advanced Solid Tumors',
+        'Interventions > Name: CYP2C19*2, CYP2C19*17',
+        'Categories > Title: >=65 years',
+      ]);
+    });
+
+    it('escapes each part of the headline, meta, and site lines, never what joins them', async () => {
+      const site = {
+        facility: '1. Clinic *A*',
+        city: 'Seoul',
+        state: 'Seoul-teukbyeolsi [seoul]',
+        country: 'South Korea',
+        zip: '_06351_',
+        status: 'RECRUITING',
+        geoPoint: { lat: 47.6, lon: -122.3 },
+      };
+      const study = {
+        protocolSection: {
+          identificationModule: { nctId: 'NCT07062965', briefTitle: '>= 2 *lines* of care' },
+          statusModule: { overallStatus: 'RECRUITING' },
+          designModule: { phases: ['PHASE2', 'PHASE3'], enrollmentInfo: { count: 80 } },
+          sponsorCollaboratorsModule: { leadSponsor: { name: 'Sponsor [EU]' } },
+          conditionsModule: { conditions: ['# HER2*', 'B_'] },
+          contactsLocationsModule: { locations: [site, { status: 'COMPLETED' }] },
+        },
+      };
+      const headline = [
+        '- **NCT07062965**: \\>= 2 \\*lines\\* of care [RECRUITING]',
+        '  PHASE2/PHASE3 | N=80 | Sponsor \\[EU\\] | \\# HER2\\*, B\\_',
+      ];
+      const place = '1\\. Clinic \\*A\\*, Seoul, Seoul-teukbyeolsi \\[seoul\\], South Korea';
+      const linesOf = async (input: Record<string, unknown>) =>
+        textOf(await run(study, input))
+          .split('\n')
+          .slice(1);
+
+      expect(await linesOf({})).toEqual([
+        ...headline,
+        `  Site: ${place} [RECRUITING] (1 of 2 sites)`,
+      ]);
+      expect(await linesOf({ geoFilter: 'distance(47.6,-122.3,50mi)' })).toEqual([
+        ...headline,
+        `  Nearest site: ${place} [RECRUITING] (0.0 mi from geoFilter center of 2 sites)`,
+      ]);
+      expect((await linesOf({ fields: ['NCTId'] })).slice(1)).toEqual([
+        ...headline,
+        '  Locations (2):',
+        `    - ${place}, \\_06351\\_ [RECRUITING] @47.6,-122.3`,
+        '    - (unnamed site) [COMPLETED]',
+      ]);
+    });
+
+    it('folds a line break before it escapes, leaving no stray backslash', async () => {
+      const study = {
+        protocolSection: {
+          identificationModule: { nctId: 'NCT12345678', briefTitle: 'Arm A\r\n# x' },
+          conditionsModule: { conditions: ['Asthma\n- y'] },
+          contactsLocationsModule: { locations: [{ facility: 'Clinic\n> z' }] },
+        },
+      };
+      expect(
+        textOf(await run(study, {}))
+          .split('\n')
+          .slice(1),
+      ).toEqual(['- **NCT12345678**: Arm A # x', '  Asthma - y', '  Site: Clinic > z']);
     });
   });
 
@@ -3363,10 +4105,12 @@ describe('searchStudies', () => {
       );
     });
 
-    it('sends no fields param upstream on the default path', async () => {
+    it('asks for its two dates and the results flag on the default path', async () => {
       await run([record('NCT02000031', {}, true)]);
       expect(mockService.searchStudies).toHaveBeenCalledTimes(1);
-      expect(mockService.searchStudies.mock.calls[0]?.[0]?.fields).toBeUndefined();
+      expect(mockService.searchStudies.mock.calls[0]?.[0]?.fields).toEqual(
+        expect.arrayContaining(['HasResults', 'StartDate', 'PrimaryCompletionDate']),
+      );
     });
 
     it('describes the new index keys and the HasResults advanced filter', () => {
@@ -3522,9 +4266,10 @@ describe('searchStudies', () => {
       expect(siteLines(text)).toEqual([
         '  Nearest site: University of Washington Medical Center, Seattle, Washington, United States [NOT_YET_RECRUITING] (0.0 mi from geoFilter center of 36 sites)',
       ]);
-      // Projection only: one request, and still no fields parameter upstream.
       expect(mockService.searchStudies).toHaveBeenCalledTimes(1);
-      expect(mockService.searchStudies.mock.calls[0]?.[0]?.fields).toBeUndefined();
+      expect(mockService.searchStudies.mock.calls[0]?.[0]?.fields).toEqual(
+        expect.arrayContaining(['LocationStatus', 'LocationGeoPoint']),
+      );
       expect(mockService.searchStudies.mock.calls[0]?.[0]?.filterGeo).toBe(seattleGeo);
     });
 
@@ -3543,7 +4288,7 @@ describe('searchStudies', () => {
       expect(siteLines(text)).toEqual([
         '  Site: Mayo Clinic, Rochester, Minnesota, United States [ACTIVE_NOT_RECRUITING] (1 of 36 sites)',
       ]);
-      expect(mockService.searchStudies.mock.calls[0]?.[0]?.fields).toBeUndefined();
+      expect(mockService.searchStudies.mock.calls[0]?.[0]?.fields).toContain('LocationStatus');
     });
 
     it('reads the bracket as literal text, not Markdown', async () => {
@@ -4049,7 +4794,7 @@ describe('searchStudies', () => {
       const result = await runToolContract(searchStudies, { query: 'baxdrostat', fields: null });
       expect(result.isError).toBeFalsy();
       expect(mockService.searchStudies).toHaveBeenCalledWith(
-        expect.objectContaining({ fields: undefined }),
+        expect.objectContaining({ fixedFields: true }),
         expect.anything(),
       );
       expect(result.structuredContent).not.toHaveProperty('requestedFields');

@@ -31,9 +31,9 @@ const ServerConfigSchema = z.object({
     .int()
     .min(1)
     .transform((n) => Math.min(n, UPSTREAM_MAX_PAGE_SIZE))
-    .default(200)
+    .default(UPSTREAM_MAX_PAGE_SIZE)
     .describe(
-      `Most studies one clinicaltrials_search_studies page returns; values above ${UPSTREAM_MAX_PAGE_SIZE} clamp to it`,
+      `Most studies one clinicaltrials_search_studies page returns; values above ${UPSTREAM_MAX_PAGE_SIZE} clamp to it, and some fields lists take a fixed lower cap`,
     ),
 });
 

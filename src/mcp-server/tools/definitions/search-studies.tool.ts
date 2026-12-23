@@ -9,14 +9,19 @@ import { UPSTREAM_MAX_PAGE_SIZE } from '@/config/server-config.js';
 import {
   getClinicalTrialsService,
   type ProjectionClass,
+  type SearchStudiesResult,
+  type StudyIdentity,
 } from '@/services/clinical-trials/clinical-trials-service.js';
 import { normalizeAreaNames } from '@/services/clinical-trials/field-search.js';
 import type { RawStudyShape, StudyLocation } from '@/services/clinical-trials/types.js';
 import { nctIdSchema } from '../utils/_schemas.js';
+import { quoteSexAll } from '../utils/expression-syntax.js';
 import {
   contactLine,
   formatRemainingStudyFields,
   formatSearchCriteria,
+  inlineText,
+  inlineUrl,
   oneLine,
   UNCAPPED_FIELDS,
 } from '../utils/format-helpers.js';
@@ -25,6 +30,7 @@ import {
   describeGeoFilterRejection,
   haversineMi,
   type LocationWithDistance,
+  normalizeGeoFilter,
   parseGeoFilterCenter,
   radiusCapNotice,
   roundMi,
@@ -44,6 +50,13 @@ import {
   splitListEntries,
   toArray,
 } from '../utils/query-helpers.js';
+import {
+  accentNotice,
+  idLookupNotice,
+  impossibleDateRejection,
+  mapQueryTexts,
+  readQueryTexts,
+} from '../utils/query-text.js';
 import { RECOVERY_HINTS } from '../utils/recovery-hints.js';
 
 /**
@@ -62,51 +75,154 @@ import { RECOVERY_HINTS } from '../utils/recovery-hints.js';
 const NCT_ID_ENTRY_CEILING = 1000;
 
 /**
- * Most studies one page carries when `fields` reaches into posted results, or
- * cannot be checked for them (#198), unless the server's own cap is lower. A
- * typical results-bearing record is ~30 KB and a heavy one runs past 1 MB, so
- * ten typical records render about 1 MB per surface, where a page of 200 heavy
- * ones built a response too large for Node to serialize.
+ * Most studies one page carries when `fields` names posted results, a group
+ * under them, or a results leaf nested in two or more repeated groups, or cannot
+ * be checked for them (#198, #252), unless the server's own cap is lower.
  */
 const RESULTS_PAGE_CAP = 10;
 
 /**
- * Most studies one page carries when `fields` names the protocol section
- * itself and nothing that takes the results cap (#199), unless the server's
- * own cap is lower. A typical page of 200 protocol sections renders 2.0–2.6 MB
- * per surface, and 75 render 0.8–0.9 MB, near the 1 MB the results cap is
- * sized to. Its modules and leaves keep the server's cap: the largest module,
- * OutcomesModule, renders at most 0.69 MB at 200.
+ * Most studies one page carries when `fields` names the protocol section itself
+ * and nothing that takes the results cap (#199), unless the server's own cap is
+ * lower.
  */
 const PROTOCOL_PAGE_CAP = 75;
+
+/**
+ * Most studies one page carries when `fields` names any other module or group, a
+ * study-site, planned-outcome, or reference leaf, or any other results leaf, and
+ * of whole records when a compact search has no room for COMPACT_INDEX_FIELDS
+ * (#252), unless the server's own cap is lower.
+ */
+const GROUP_PAGE_CAP = 200;
 
 /** The cap each projection class earns before the server's own; `other` earns none. */
 const PROJECTION_PAGE_CAP = {
   other: Number.POSITIVE_INFINITY,
+  group: GROUP_PAGE_CAP,
   protocol: PROTOCOL_PAGE_CAP,
   results: RESULTS_PAGE_CAP,
   unclassifiable: RESULTS_PAGE_CAP,
 } satisfies Record<ProjectionClass, number>;
 
 /**
- * Which cap a page is served under: the server's own, or the one its `fields`
- * list earns where that is lower — the results cap for a list that reaches
- * into posted results or that the field metadata could not check, the
- * protocol cap for one that names the protocol section.
+ * Which cap a page is served under: the server's own, or, where that is higher,
+ * the one its `fields` list earns or the one for whole records.
  */
-type PageCapBasis = Exclude<ProjectionClass, 'other'> | 'server';
+type PageCapBasis = Exclude<ProjectionClass, 'other'> | 'fullRecords' | 'server';
 
 /** The notice on a page served at `cap` studies in place of the `requested` pageSize. */
 function pageCapNotice(requested: number, cap: number, shown: number, basis: PageCapBasis): string {
   const held = `${shown} ${shown === 1 ? 'study' : 'studies'}`;
   const qualifier = {
     server: '',
+    fullRecords:
+      ' for a search whose query and filters leave no room in the request for the compact index’s field list',
+    group:
+      ' for fields that name a module or group, or a study-site, planned-outcome, reference, or posted-results field',
     protocol: ' for fields that name ProtocolSection',
-    results: ' for fields that name ResultsSection or a module or group under it',
+    results:
+      ' for fields that name ResultsSection, a module or group under it, or a results field that repeats within a repeated group',
     unclassifiable:
       ' for fields it could not check for results groups (the field metadata could not be read)',
   } satisfies Record<PageCapBasis, string>;
   return `Requested pageSize ${requested} is above this server's per-page cap of ${cap}${qualifier[basis]}, so this page holds ${held}.`;
+}
+
+/**
+ * The leaves the compact index reads (projectStudyIndex, pickNearest), requested
+ * in place of whole records when the caller names no `fields`. A leaf either of
+ * them starts reading joins the list.
+ */
+const COMPACT_INDEX_FIELDS = [
+  'NCTId',
+  'BriefTitle',
+  'OverallStatus',
+  'HasResults',
+  'StartDate',
+  'PrimaryCompletionDate',
+  'Phase',
+  'EnrollmentCount',
+  'LeadSponsorName',
+  'Condition',
+  'LocationFacility',
+  'LocationCity',
+  'LocationState',
+  'LocationCountry',
+  'LocationStatus',
+];
+
+/** The notice sentence when an unmatched ID may be a study the rest of the search left out. */
+const EXCLUDED_IDS_NOTICE =
+  'An ID in unmatchedNctIds may be registered and excluded by the other search criteria. Send it in nctIds alone to check.';
+
+/** The notice sentence when the request had no room for the leaves that say which IDs a study answers to. */
+const UNCHECKED_IDS_NOTICE =
+  'The request had no room for the two ID fields that show which nctIds each study answers to, so this search names no unmatched or previous ID. Name fewer fields, or shorten the query or filter text, to make room.';
+
+/** A first page of an nctIds search, as far as accounting for the IDs goes. */
+interface QueriedIdsPage {
+  /** Whether a query or filter other than nctIds narrowed the search. */
+  hasOtherCriteria: boolean;
+  holdsEveryMatch: boolean;
+  identities: SearchStudiesResult['identities'] | undefined;
+  pageCap: number;
+  /** Studies on the page. */
+  shown: number;
+  totalCount: number | undefined;
+}
+
+/** The notice sentence for a page that holds only some of the matches of `queried` IDs. */
+function unsettledIdsNotice(queried: number, { pageCap, shown, totalCount }: QueriedIdsPage) {
+  const held =
+    totalCount === undefined
+      ? `This page holds ${shown} of the studies the ${queried} queried nctIds match, and how many match was not computed, so it does not settle which IDs match no study.`
+      : `This page holds ${shown} of the ${totalCount} studies the ${queried} queried nctIds match, so some of the IDs match no study or share one, and it does not settle which.`;
+  const covering = totalCount ?? queried;
+  const advice =
+    covering <= pageCap
+      ? `Set pageSize to ${covering}, or send a shorter nctIds list, to settle every ID on one page.`
+      : 'Send a shorter nctIds list to settle every ID on one page.';
+  return `${held} ${advice}`;
+}
+
+/**
+ * What a first page settles about the IDs it was queried with: the ones no study
+ * in the search answers to, or the notice saying why it cannot tell.
+ *
+ * An ID is unmatched only when the page holds every match and none carries it, as
+ * its own ID or a previous one; an empty page proves that of every ID. While
+ * matches remain, an ID missing here can be on a later page. An ID, previous or
+ * current, names exactly one study, so a total equal to the IDs queried means
+ * each has a study of its own and nothing is open.
+ */
+function accountForIds(
+  queried: string[],
+  page: QueriedIdsPage,
+): { notice?: string; unmatched: string[] } {
+  const identities = page.shown === 0 ? [] : page.identities;
+  if (identities === undefined) return { unmatched: [] };
+  if (identities === 'no_room') return { notice: UNCHECKED_IDS_NOTICE, unmatched: [] };
+  const answered = new Set(identities.flatMap(({ aliases, nctId }) => [nctId, ...aliases]));
+  const open = queried.filter((id) => !answered.has(id));
+  if (open.length === 0) return { unmatched: [] };
+  if (page.holdsEveryMatch) {
+    return { unmatched: open, ...(page.hasOtherCriteria ? { notice: EXCLUDED_IDS_NOTICE } : {}) };
+  }
+  if (page.totalCount !== undefined && page.totalCount >= queried.length) return { unmatched: [] };
+  return { notice: unsettledIdsNotice(queried.length, page), unmatched: [] };
+}
+
+/** On a record matched through a previous ID: the queried IDs it used to have, and its current one. */
+interface AliasLink {
+  canonicalNctId?: string | undefined;
+  requestedAliases?: string[] | undefined;
+}
+
+/** The link for a study some of the `queried` IDs are previous IDs of; nothing for any other. */
+function aliasLink(queried: string[], { aliases, nctId }: StudyIdentity): AliasLink {
+  const requestedAliases = queried.filter((id) => aliases.includes(id));
+  return requestedAliases.length > 0 ? { requestedAliases, canonicalNctId: nctId } : {};
 }
 
 /**
@@ -123,9 +239,12 @@ const SITES_ORDER_NOTICE =
  *
  * Keep the fallback open to unrendered siblings such as `enrollmentInfo.type`,
  * `leadSponsor.class` and any new contact fields (#120). The path omits array
- * indices, so each contact leaf applies to every contact at every site.
+ * indices, so each contact leaf applies to every contact at every site. The two
+ * AliasLink keys are the handler's own, rendered in the headline.
  */
 const SEARCH_RENDERED = new Set([
+  'requestedAliases',
+  'canonicalNctId',
   'protocolSection.identificationModule.nctId',
   'protocolSection.identificationModule.briefTitle',
   'protocolSection.statusModule.overallStatus',
@@ -203,7 +322,7 @@ interface NearestSite {
  * projection and inline record reads (which yield explicit `undefined`) satisfy
  * it under exactOptionalPropertyTypes.
  */
-interface StudyHeaderFields {
+interface StudyHeaderFields extends AliasLink {
   briefTitle?: string | undefined;
   conditions?: string[] | undefined;
   enrollmentCount?: number | undefined;
@@ -217,7 +336,8 @@ interface StudyHeaderFields {
  * Compact per-study index projection returned when the caller passes no explicit
  * `fields`. It carries exactly what `format()` renders — no more — so a client
  * reading only `structuredContent` and one reading only `content[]` see the same
- * data. The full ~70KB record is intentionally NOT carried: search is an index.
+ * data. The full ~70KB record is not carried, and is not requested either when
+ * the request has room for COMPACT_INDEX_FIELDS: search is an index.
  * Callers who need specific leaves at full fidelity pass `fields`; callers who
  * need one complete record use clinicaltrials_get_study_record.
  */
@@ -245,7 +365,8 @@ function pickNearest(loc: LocationWithDistance): NearestSite {
 }
 
 /**
- * Project a full study record to the compact index entry the formatter renders.
+ * Project a study record to the compact index entry the formatter renders. Reads
+ * the leaves in COMPACT_INDEX_FIELDS, whether the record holds only those or all.
  * Only keys with a value are set, mirroring the get-study `applyFilters()` /
  * `summarizeResults()` structural-projection style. With an active geoFilter the
  * handler has already re-ranked `locations[]`, so `locations[0]` is the nearest
@@ -289,21 +410,28 @@ function projectStudyIndex(study: RawStudyShape): Record<string, unknown> {
 
 /**
  * Render the shared `- **NCT**: title [status]` headline + meta line.
- * `extraMeta` appends caller-specific segments to the meta line. Each of the
- * two lines is folded on its own, so registry text cannot add a third.
+ * `extraMeta` appends caller-specific segments to the meta line. The title,
+ * sponsor, and conditions are plain registry text, each escaped on its own so
+ * what joins them stays as written (#248). Each of the two lines is folded too,
+ * since an NCT ID or enum value could hold a break, so neither can add a third.
  */
 function renderStudyHeaderLine(e: StudyHeaderFields, extraMeta: string[] = []): string {
-  const nctId = e.nctId ?? 'Unknown';
-  const titleStr = e.briefTitle ? `: ${e.briefTitle}` : '';
+  // A record matched through a previous ID names its current one even where the
+  // requested fields do not.
+  const nctId = e.nctId ?? e.canonicalNctId ?? 'Unknown';
+  const aliasStr = e.requestedAliases?.length
+    ? ` (requested as ${e.requestedAliases.join(', ')})`
+    : '';
+  const titleStr = e.briefTitle ? `: ${inlineText(e.briefTitle)}` : '';
   const statusStr = e.overallStatus ? ` [${e.overallStatus}]` : '';
   const meta: string[] = [];
   if (e.phases?.length) meta.push(e.phases.join('/'));
   if (e.enrollmentCount != null) meta.push(`N=${e.enrollmentCount}`);
-  if (e.leadSponsor) meta.push(e.leadSponsor);
-  if (e.conditions?.length) meta.push(e.conditions.join(', '));
+  if (e.leadSponsor) meta.push(inlineText(e.leadSponsor));
+  if (e.conditions?.length) meta.push(inlineText(e.conditions.join(', ')));
   meta.push(...extraMeta);
   const metaStr = meta.length ? `\n  ${oneLine(meta.join(' | '))}` : '';
-  return `${oneLine(`- **${nctId}**${titleStr}${statusStr}`)}${metaStr}`;
+  return `${oneLine(`- **${nctId}**${aliasStr}${titleStr}${statusStr}`)}${metaStr}`;
 }
 
 /** Render one compact index entry (the default, no-`fields` search projection). */
@@ -326,7 +454,7 @@ function renderIndexEntry(entry: StudyIndexEntry): string[] {
   const near = entry.locations?.nearest;
   if (near) {
     const place =
-      [near.facility, near.city, near.state, near.country].filter(Boolean).join(', ') ||
+      inlineText([near.facility, near.city, near.state, near.country].filter(Boolean).join(', ')) ||
       '(unnamed site)';
     const statusNote = near.status ? ` [${near.status}]` : '';
     const total = entry.locations?.total ?? 0;
@@ -352,16 +480,16 @@ function renderIndexEntry(entry: StudyIndexEntry): string[] {
 function renderSiteLines(locations: LocationWithDistance[]): string[] {
   const lines = [`  Locations (${locations.length}):`];
   for (const loc of locations) {
-    const place = [loc.facility, loc.city, loc.state, loc.country, loc.zip]
-      .filter(Boolean)
-      .join(', ');
+    const place = inlineText(
+      [loc.facility, loc.city, loc.state, loc.country, loc.zip].filter(Boolean).join(', '),
+    );
     const statusNote = loc.status ? ` [${loc.status}]` : '';
     const distNote = loc.distanceMi != null ? ` (${loc.distanceMi.toFixed(1)} mi)` : '';
     const geoNote = loc.geoPoint ? ` @${loc.geoPoint.lat},${loc.geoPoint.lon}` : '';
     lines.push(oneLine(`    - ${place || '(unnamed site)'}${statusNote}${distNote}${geoNote}`));
     for (const contact of loc.contacts ?? []) {
       const line = contactLine(contact);
-      if (line) lines.push(oneLine(`      Contact: ${line}`));
+      if (line) lines.push(`      Contact: ${line}`);
     }
   }
   return lines;
@@ -375,10 +503,12 @@ function renderSiteLines(locations: LocationWithDistance[]): string[] {
  * truncation cap lifted, so content[] mirrors the record leaf-for-leaf.
  */
 function renderRequestedFieldsStudy(study: Record<string, unknown>): string[] {
-  const s = study as RawStudyShape;
+  const s = study as AliasLink & RawStudyShape;
   const ps = s.protocolSection;
   const lines: string[] = [
     renderStudyHeaderLine({
+      canonicalNctId: s.canonicalNctId,
+      requestedAliases: s.requestedAliases,
       nctId: ps?.identificationModule?.nctId,
       briefTitle: ps?.identificationModule?.briefTitle,
       overallStatus: ps?.statusModule?.overallStatus,
@@ -403,7 +533,7 @@ function renderRequestedFieldsStudy(study: Record<string, unknown>): string[] {
 
 export const searchStudies = tool('clinicaltrials_search_studies', {
   description:
-    'Search for clinical trial studies from ClinicalTrials.gov. Supports full-text and field-specific queries, status/phase/geographic filters, pagination, sorting, and field selection. Returns a compact per-study index by default; pass the fields parameter to get specific leaves at full fidelity — full study records are ~70KB each. Query syntax, in query, the *Query parameters, and advancedFilter: words separated by spaces or `,` must all match, themselves or as a synonym of the concept they name together (heart attack also finds myocardial infarction); uppercase AND, OR, and NOT combine terms, AND binding before OR, and `( )` group them; `[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value, AREA[FieldName]RANGE[min, max], or SEARCH[Location](…), and a bracket anywhere else fails unless quoted or backslash-escaped. Double quotes keep a term from being read as syntax, so quote one that would be: "ALL" (bare, it matches every study) or "HER2(+)" (bare, it matches none).',
+    'Search for clinical trial studies from ClinicalTrials.gov. Supports full-text and field-specific queries, status/phase/geographic filters, pagination, sorting, and field selection. Returns a compact per-study index by default; pass the fields parameter to get specific leaves at full fidelity — full study records are ~70KB each. Query syntax, in query, the *Query parameters, and advancedFilter: words separated by spaces or `,` must all match, themselves or as a synonym of the concept they name together (heart attack also finds myocardial infarction); uppercase AND, OR, and NOT combine terms, AND binding before OR, and `( )` group them; `[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value, AREA[FieldName]RANGE[min, max], or SEARCH[Location](…), and a bracket anywhere else fails unless quoted. Double quotes keep a term from being read as syntax, so quote one that would be: "ALL" (bare, it matches every study) or "HER2(+)" (bare, it matches none).',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -414,7 +544,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     {
       reason: 'blank_value',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A parameter was supplied with a whitespace-only value, an empty list, or a list carrying a blank entry. A fields, statusFilter, or phaseFilter entry of only delimiters or invisible format characters (zero-width space) is blank, and so is a phaseFilter entry of only quotes. An empty string on a text or list parameter other than nctIds is read as that parameter omitted.',
+      when: 'A parameter was supplied with a whitespace-only value, an empty list, or a list carrying a blank entry. A query parameter or advancedFilter of only invisible format characters (zero-width space) is blank, and so are a fields, statusFilter, or phaseFilter entry of only those or delimiters and a phaseFilter entry of only quotes. An empty string on a text or list parameter other than nctIds is read as that parameter omitted.',
       recovery: RECOVERY_HINTS.blank_value,
     },
     {
@@ -440,14 +570,13 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     {
       reason: 'query_parse_error',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A free-text query or advancedFilter expression uses syntax the upstream Essie parser rejects — typically a `[` or `]` that is not the argument of an operator such as AREA[…], RANGE[…], or SEARCH[Location](…), an unmatched `(` / `)`, or an unterminated quote in a query/conditionQuery/etc. value — or carries a DISTANCE[] operand it cannot read: a latitude or longitude that is not a number or is out of range, a radius under 1, past 500 mi or 805 km, or with no mi or km unit, or no radius at all. It is also the reason when ClinicalTrials.gov names no cause and only repeats an expression that holds no SEARCH[Location](…).',
+      when: 'A free-text query or advancedFilter expression uses syntax the upstream Essie parser rejects — typically a `[` or `]` that is not the argument of an operator such as AREA[…], RANGE[…], or SEARCH[Location](…), an unmatched `(` / `)`, or an unterminated quote in a query/conditionQuery/etc. value — or carries a DISTANCE[] operand it cannot read: a latitude or longitude that is not a number or is out of range, a radius under 1, past 500 mi or 805 km, or with no mi or km unit, or no radius at all — or a RANGE[] bound that is not a date on the calendar, such as 2024-13-01. It is also the reason when ClinicalTrials.gov names no cause: it only repeats an expression that holds no SEARCH[Location](…), or answers a bare “Search error”.',
       recovery: RECOVERY_HINTS.query_parse_error,
-      thrownBy: 'service',
     },
     {
       reason: 'geo_invalid',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'geoFilter is not a well-formed distance(lat,lon,radius) expression.',
+      when: 'geoFilter is not a distance(lat,lon,radius) expression with its radius in miles or kilometers, or its latitude, longitude, or radius is out of range.',
       recovery: RECOVERY_HINTS.geo_invalid,
     },
     {
@@ -460,7 +589,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     {
       reason: 'page_token_invalid',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'ClinicalTrials.gov rejected pageToken as malformed (not a token it issued), or as unresumable (issued before a data refresh, or altered after issue).',
+      when: 'ClinicalTrials.gov rejected pageToken as malformed (not a token it issued), or as unresumable (issued before a data refresh, altered after issue, or sent with a sort other than the one it was issued under).',
       recovery: RECOVERY_HINTS.page_token_invalid,
       thrownBy: 'service',
     },
@@ -490,7 +619,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     {
       reason: 'retry_deadline_exceeded',
       code: JsonRpcErrorCode.Timeout,
-      when: 'ClinicalTrials.gov did not answer within the call’s time budget, which covers every request, retry, and wait the call makes.',
+      when: 'ClinicalTrials.gov did not answer within the call’s time budget, which covers every request, retry, and wait the call makes, or too little of that budget was left to send the next request.',
       recovery: RECOVERY_HINTS.retry_deadline_exceeded,
       retryable: true,
       thrownBy: 'service',
@@ -498,7 +627,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     {
       reason: 'upstream_timeout',
       code: JsonRpcErrorCode.Timeout,
-      when: 'ClinicalTrials.gov answered HTTP 504 (gateway timeout) or 408 (request timeout), or sent no answer within the per-attempt timeout, on every attempt.',
+      when: 'ClinicalTrials.gov answered the last attempt with HTTP 504 (gateway timeout) or 408 (request timeout), or sent no answer to it within the per-attempt timeout, and no other could follow: the retries were spent, or this server’s own request queue had no place for another within the call’s time budget.',
       recovery: RECOVERY_HINTS.upstream_timeout,
       retryable: true,
       thrownBy: 'service',
@@ -506,7 +635,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     {
       reason: 'upstream_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'Every attempt failed on ClinicalTrials.gov’s side — HTTP 500, 502, or 503, a dropped connection or one the network gave up opening, or a 200 body that is not the JSON the route serves (an HTML page, unparseable text, the wrong shape) — or it answered with another 5xx, such as 505, or the connection was refused or its host name did not resolve, none of which is retried.',
+      when: 'The last attempt failed on ClinicalTrials.gov’s side — HTTP 500, 502, or 503, a dropped connection or one the network gave up opening, or a 200 body that is not the JSON the route serves (an HTML page, unparseable text, the wrong shape) — and no other could follow: the retries were spent, or this server’s own request queue had no place for another within the call’s time budget. Also when ClinicalTrials.gov answered with another 5xx, such as 505, or the connection was refused or its host name did not resolve, none of which is retried.',
       recovery: RECOVERY_HINTS.upstream_unavailable,
       retryable: true,
       thrownBy: 'service',
@@ -621,13 +750,13 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
         .string()
         .optional()
         .describe(
-          `Advanced filter using AREA[FieldName]value syntax. Examples: "AREA[StudyType]INTERVENTIONAL", "AREA[EnrollmentCount]RANGE[100, 1000]", "AREA[Phase]PHASE2 AND AREA[StudyType]INTERVENTIONAL", "(AREA[Phase]PHASE3 OR AREA[Phase]PHASE4) AND AREA[StudyType]INTERVENTIONAL". "AREA[HasResults]true" restricts to studies with posted results. AND/OR/NOT join complete AREA[FieldName]value expressions; parentheses group them. Call clinicaltrials_get_field_definitions to find AREA[]-compatible field names. A field name — a record field, an index-only piece such as NumLocations, or a search area such as ConditionSearch — that differs from the spelling AREA[] accepts only by case (AREA[overallstatus]) is corrected before the request, here and in the query parameters, and searchCriteria shows the expression as sent.`,
+          `Advanced filter using AREA[FieldName]value syntax. Examples: "AREA[StudyType]INTERVENTIONAL", "AREA[EnrollmentCount]RANGE[100, 1000]", "AREA[Phase]PHASE2 AND AREA[StudyType]INTERVENTIONAL", "(AREA[Phase]PHASE3 OR AREA[Phase]PHASE4) AND AREA[StudyType]INTERVENTIONAL". "AREA[HasResults]true" restricts to studies with posted results. AND/OR/NOT join complete AREA[FieldName]value expressions; parentheses group them. Call clinicaltrials_get_field_definitions to find AREA[]-compatible field names. A field name — a record field, an index-only piece such as NumLocations, or a search area such as ConditionSearch — that differs from the spelling AREA[] accepts only by case (AREA[overallstatus]) is corrected before the request, here and in the query parameters, and searchCriteria shows the expression as sent. Write each date in RANGE[] as yyyy-MM-dd: a date with slashes is read month first (MM/dd/yyyy), and one not on the calendar is rejected.`,
         ),
       geoFilter: z
         .string()
         .optional()
         .describe(
-          `Geographic proximity filter. Format: distance(lat,lon,radius), where radius carries a \`mi\` or \`km\` suffix — e.g. "distance(47.6062,-122.3321,50mi)" for studies within 50 miles of Seattle. The suffix is required: a radius with no unit is rejected, as are a non-positive radius, a latitude outside [-90, 90], and a longitude outside [-180, 180]. No two points on Earth lie more than 12,451 mi (20,039 km) apart, so a larger radius is sent as 12451mi (20039km), which reaches the same sites; searchCriteria.geoFilter shows the value sent and the notice says so. When set, each study's locations are re-sorted by proximity to the center so the nearest matched site leads, annotated with its distance in miles; the full location list is preserved. With fields that name site fields but not LocationGeoPoint, the sites are sorted too: when the field metadata can be read, the server requests LocationGeoPoint beside them for the sort and leaves it out of the result; when the request has no room for it, sites keep registration order and the notice says so.`,
+          `Geographic proximity filter. Format: distance(lat,lon,radius), where radius carries a \`mi\` or \`km\` suffix — e.g. "distance(47.6062,-122.3321,50mi)" for studies within 50 miles of Seattle. Spaces, letter case, and spelled-out units (100 miles, 160 kilometers) are accepted and sent in that form. The unit is required: a radius with no unit is rejected, as are any other unit, a non-positive radius, a latitude outside [-90, 90], and a longitude outside [-180, 180]. No two points on Earth lie more than 12,451 mi (20,039 km) apart, so a larger radius is sent as 12451mi (20039km), which reaches the same sites; searchCriteria.geoFilter shows the value sent and the notice says so. When set, each study's locations are re-sorted by proximity to the center so the nearest matched site leads, annotated with its distance in miles; the full location list is preserved. With fields that name site fields but not LocationGeoPoint, the sites are sorted too: when the field metadata can be read, the server requests LocationGeoPoint beside them for the sort and leaves it out of the result; when the request has no room for it, sites keep registration order and the notice says so.`,
         ),
       nctIds: z
         .union([
@@ -641,7 +770,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
         ])
         .optional()
         .describe(
-          `Filter to specific NCT IDs for batch lookups. Omit to search every study — an empty list is rejected, not treated as "no filter". Repeated IDs collapse to one, first occurrence kept. One request carries as many leading IDs as fit ClinicalTrials.gov's URL length limit beside the other parameters — about 560 when nothing else is set, fewer beside long queries or field lists — and the rest come back unqueried in deferredNctIds, in order, for a follow-up call; every page of a walk queries the same IDs. A list over ${NCT_ID_ENTRY_CEILING} entries, repeats included, is rejected. Supplying this lifts the default unknown-enrollment exclusion, so an ID you name is never filtered out of its own lookup.`,
+          `Filter to specific NCT IDs for batch lookups. Omit to search every study — an empty list is rejected, not treated as "no filter". Repeated IDs collapse to one, first occurrence kept. A previous (alias) ID finds its current study, whose record then carries requestedAliases and canonicalNctId, and an ID no study answers to is listed in unmatchedNctIds by a first page that holds every match. One request carries as many leading IDs as fit ClinicalTrials.gov's URL length limit beside the other parameters — about 545 when nothing else is set, fewer beside long queries or field lists — and the rest come back unqueried in deferredNctIds, in order, for a follow-up call; every page of a walk queries the same IDs. A list over ${NCT_ID_ENTRY_CEILING} entries, repeats included, is rejected. Supplying this lifts the default unknown-enrollment exclusion, so an ID you name is never filtered out of its own lookup.`,
         ),
       /**
        * A lone string is wrapped as a one-element list here, comma or not, so the
@@ -659,7 +788,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
         }, z.array(z.string()).optional())
         .optional()
         .describe(
-          `PascalCase piece names to return, leaves or groups (a group such as StatusModule returns all of its fields). Full study records are ~70KB. Omit for the compact index projection — an empty list is rejected, not treated as omission. A comma- or pipe-joined entry ("NCTId,BriefTitle") is split into separate names, and a full path as clinicaltrials_get_field_definitions prints it ("protocolSection.statusModule.overallStatus") is sent as its piece name. Common leaves: NCTId, BriefTitle, BriefSummary, OverallStatus, Phase, LeadSponsorName, Condition. Call clinicaltrials_get_field_definitions with a concept query (e.g., "adverse events", "eligibility") to find the exact leaf for any concept. Naming ResultsSection, or a module or group under it (OutcomeMeasuresModule, AdverseEventsModule), caps the page at 10 studies, since one record with posted results can run past 1 MB; a leaf under it (OutcomeMeasureTitle) keeps the server's usual cap. Naming ProtocolSection caps the page at 75, since a page of 200 runs past 2 MB; a module or leaf under it (StatusModule, BriefTitle) keeps the server's usual cap. A list takes the lowest cap any of its names earns.`,
+          `PascalCase piece names to return, leaves or groups (a group such as StatusModule returns all of its fields). Full study records are ~70KB. Omit for the compact index projection — an empty list is rejected, not treated as omission. A comma- or pipe-joined entry ("NCTId,BriefTitle") is split into separate names, and a full path as clinicaltrials_get_field_definitions prints it ("protocolSection.statusModule.overallStatus") is sent as its piece name. Common leaves: NCTId, BriefTitle, BriefSummary, OverallStatus, Phase, LeadSponsorName, Condition. Call clinicaltrials_get_field_definitions with a concept query (e.g., "adverse events", "eligibility") to find the exact leaf for any concept. The names set the page cap. Most leaves take the server's own, as the compact index does; a module or group (StatusModule), a study-site leaf (LocationCity), a planned-outcome leaf (PrimaryOutcomeMeasure), a reference leaf (ReferencePMID), or a posted-results leaf (OutcomeMeasureTitle) caps the page at 200; ProtocolSection at 75; and ResultsSection, a module or group under it, or a results leaf that repeats within a repeated group (OutcomeMeasurementValue) at 10. A list takes the lowest cap any of its names earns.`,
         ),
       sort: z
         .string()
@@ -673,13 +802,13 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
         .min(1)
         .default(10)
         .describe(
-          `Results per page. Default 10; a larger value returns at most this server's per-page cap (200 unless the operator changed it; 10 when fields names ResultsSection or a module or group under it, or cannot be checked for one; otherwise 75 when it names ProtocolSection; the operator's cap when that is lower) and says so in truncated/shown/cap. Use nextPageToken when present. The cap sits below ClinicalTrials.gov's own page maximum of ${UPSTREAM_MAX_PAGE_SIZE} because full study records run to tens of KB each, and one with posted results can run past 1 MB.`,
+          `Results per page. Default 10; a larger value returns at most the per-page cap and says so in truncated/shown/cap. The cap is ${UPSTREAM_MAX_PAGE_SIZE}, ClinicalTrials.gov's own page maximum, unless the operator set a lower one; some fields lists take a fixed lower cap (200, 75, or 10 — see fields), 10 also applies when they cannot be checked, and 200 when query and filter text leaves no room in the request for the compact index's field list. Use nextPageToken when present.`,
         ),
       pageToken: z
         .string()
         .optional()
         .describe(
-          "Pagination cursor: a previous response's nextPageToken, passed back unchanged with the same criteria. Tokens expire when ClinicalTrials.gov refreshes its data.",
+          "Pagination cursor: a previous response's nextPageToken, passed back unchanged with the same query, filters, and sort. A token sent under a different sort with the same number of keys returns a normal page from the wrong place, which the server cannot detect. pageSize and fields may change between pages. Tokens expire when ClinicalTrials.gov refreshes its data.",
         ),
       countTotal: z
         .boolean()
@@ -711,7 +840,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     studies: z
       .array(z.record(z.string(), z.unknown()))
       .describe(
-        "Matching studies. By default each entry is a COMPACT index projection — nctId, briefTitle, overallStatus, phases, enrollmentCount, leadSponsor, conditions, hasResults, startDate and primaryCompletionDate (YYYY-MM or YYYY-MM-DD, as registered), and a bounded locations summary ({ total, nearest: { facility, city, state, country, status, distanceMi } }). nearest is the site closest to the geoFilter center, carrying distanceMi, or the lead registered site when no geoFilter is set; its status is that one site's own recruitment status, which can differ from the study's overallStatus, and is absent when the site publishes none. Keys the study does not publish are omitted — mirroring the rendered result, NOT the full ~70KB record. Pass the fields parameter to receive exactly the requested leaves at full fidelity instead (e.g. all locations). Fetch a full single record with clinicaltrials_get_study_record.",
+        "Matching studies. By default each entry is a COMPACT index projection — nctId, briefTitle, overallStatus, phases, enrollmentCount, leadSponsor, conditions, hasResults, startDate and primaryCompletionDate (YYYY-MM or YYYY-MM-DD, as registered), and a bounded locations summary ({ total, nearest: { facility, city, state, country, status, distanceMi } }). nearest is the site closest to the geoFilter center, carrying distanceMi, or the lead registered site when no geoFilter is set; its status is that one site's own recruitment status, which can differ from the study's overallStatus, and is absent when the site publishes none. Keys the study does not publish are omitted — mirroring the rendered result, NOT the full ~70KB record. Pass the fields parameter to receive exactly the requested leaves at full fidelity instead (e.g. all locations). Either way, a study matched through a previous (alias) ID in nctIds also carries requestedAliases, the queried IDs it used to have, and canonicalNctId, its current one. Fetch a full single record with clinicaltrials_get_study_record.",
       ),
     totalCount: z
       .number()
@@ -741,6 +870,12 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
       .describe(
         'IDs from nctIds that did not fit in one ClinicalTrials.gov request beside the other parameters, deduplicated, in first-occurrence order. Not queried — studies and totalCount cover only the IDs that went out; pass these as nctIds in a follow-up call with the same criteria. Every page of a walk defers the same IDs. Absent when every requested ID was queried.',
       ),
+    unmatchedNctIds: z
+      .array(z.string())
+      .optional()
+      .describe(
+        'IDs from nctIds that no study in this search answers to, by its current ID or a previous one, in queried order. Only a first page that holds every match lists them, so its absence is not proof that every ID matched: the notice on a first page says when some are not settled. With other criteria set, a listed ID may be registered and excluded by them. An ID in deferredNctIds was not queried and is never listed here.',
+      ),
   }),
 
   // Agent-facing context — query echo and empty-result guidance, disjoint from output.
@@ -755,13 +890,13 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
       .string()
       .optional()
       .describe(
-        'Recovery guidance when no studies matched — echoes the constraint and suggests how to broaden, and names nctIds as part of the unmatched criteria when an ID list was supplied. On a capped page, states the requested and served page sizes and which cap applied. If the next page would exceed the request length limit, explains how to shorten the search and restart. On a geoFilter page of studies whose fields reach the sites without LocationGeoPoint, when the request had no room to add it, a sentence says the sites keep registration order without distanceMi. When the geoFilter radius was past 12,451 mi (20,039 km), a closing sentence says it was sent at that cap, on every page. Otherwise absent on other pages with results, and on an exhausted continuation page, where the cohort already matched and there is nothing to broaden.',
+        'Recovery guidance when no studies matched — echoes the constraint and suggests how to broaden, and names nctIds as part of the unmatched criteria when an ID list was supplied. On a capped page, states the requested and served page sizes and which cap applied. If the next page would exceed the request length limit, explains how to shorten the search and restart. On a geoFilter page of studies whose fields reach the sites without LocationGeoPoint, when the request had no room to add it, a sentence says the sites keep registration order without distanceMi. On a first page under nctIds, a sentence says when an unmatched ID may be excluded by the other criteria, when the page does not settle which IDs are unmatched and what would, or when the request had no room to check. On every page, closing sentences say when a query parameter holding only NCT IDs made ClinicalTrials.gov ignore the other criteria, name each accented word sent without its unaccented spelling, which can match different studies, and say when the geoFilter radius was past 12,451 mi (20,039 km) and sent at that cap. Otherwise absent on other pages with results, and on an exhausted continuation page, where the cohort already matched and there is nothing to broaden.',
       ),
     truncated: z
       .boolean()
       .optional()
       .describe(
-        "True when pageSize was above the per-page cap this page was served under — the server's, 10 for fields that name ResultsSection or a group under it or cannot be checked for one, or 75 for fields that name ProtocolSection — and the registry returned a cursor beyond the cap, even if it exceeds the request length limit. Absent when the first page covers the reported total. Without a total to check against (countTotal: false, or a continuation page), that next page can be empty. Absent otherwise.",
+        'True when pageSize was above the per-page cap this page was served under (see cap) and the registry returned a cursor past this page, even one whose request would exceed the length limit. Absent when the first page covers the reported total. Without a total to check against (countTotal: false, or a continuation page), that next page can be empty. Absent otherwise.',
       ),
     shown: z
       .number()
@@ -775,7 +910,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
       .positive()
       .optional()
       .describe(
-        "The per-page cap this page was served under, in place of the requested pageSize, when truncated is true: the server's own, 10 for fields that name ResultsSection or a group under it or cannot be checked for one, or 75 for fields that name ProtocolSection (the server's own when lower). The notice says which.",
+        "The per-page cap this page was served under, in place of the requested pageSize, when truncated is true: the server's own, or a fixed one where that is lower — 200, 75, or 10 by what fields names (see fields), 10 for fields that could not be checked, or 200 when the request had no room for the compact index's field list. The notice says which.",
       ),
   },
 
@@ -801,6 +936,8 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     // List entries are split on `,`/`|` before the check, so `[","]` is judged
     // blank rather than as a field named ",".
     const input = omitEmptyStrings(rawInput);
+    // Everything below, searchCriteria included, reads the text as it is sent.
+    const texts = readQueryTexts(input);
     const fields = splitListEntries(input.fields);
     const statusFilter = normalizeStatusFilter(input.statusFilter);
     const phaseFilter = normalizePhaseFilter(input.phaseFilter);
@@ -809,14 +946,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     const filterIds = input.nctIds === undefined ? undefined : [...new Set(toArray(input.nctIds))];
     const blankParam =
       firstBlankParam({
-        query: input.query,
-        conditionQuery: input.conditionQuery,
-        interventionQuery: input.interventionQuery,
-        locationQuery: input.locationQuery,
-        sponsorQuery: input.sponsorQuery,
-        titleQuery: input.titleQuery,
-        outcomeQuery: input.outcomeQuery,
-        advancedFilter: input.advancedFilter,
+        ...texts,
         geoFilter: input.geoFilter,
         sort: input.sort,
         pageToken: input.pageToken,
@@ -862,8 +992,9 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     // A radius past every distance on Earth reaches the same sites as the cap,
     // and upstream refuses one too large to hold in meters, so the value sent,
     // and echoed, carries the cap; the notice says so (#211).
-    const cappedGeo = input.geoFilter ? capGeoFilterRadius(input.geoFilter) : undefined;
-    const geoFilter = cappedGeo?.geoFilter ?? input.geoFilter;
+    const givenGeo = input.geoFilter && normalizeGeoFilter(input.geoFilter);
+    const cappedGeo = givenGeo ? capGeoFilterRadius(givenGeo) : undefined;
+    const geoFilter = cappedGeo?.geoFilter ?? givenGeo;
     const radiusCap = cappedGeo && radiusCapNotice('The geoFilter radius', cappedGeo.unit);
 
     // An ID-targeted lookup must never silently filter the caller's selection,
@@ -874,45 +1005,49 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     // filter actually reaching upstream, matching buildSearchQuery's own test.
     const includeUnknownEnrollment = input.includeUnknownEnrollment || Boolean(filterIds?.length);
 
+    // Upstream reads an impossible lower bound as a later date and answers a
+    // question the caller did not ask, so it is refused before any request.
+    const badDate = impossibleDateRejection(texts);
+    if (badDate) {
+      const { param, value, message, hint, literals } = badDate;
+      throw ctx.fail(
+        'query_parse_error',
+        message,
+        { param, value, recovery: { hint } },
+        { literals },
+      );
+    }
+
     const service = getClinicalTrialsService();
     // Upstream matches AREA[] field names case-sensitively; a name that misses
     // only by case is corrected here, in the caller's own text, so it is what
     // gets sent, what the ID fit measures, and what searchCriteria echoes.
     const essie = await normalizeAreaNames(
-      {
-        query: input.query,
-        conditionQuery: input.conditionQuery,
-        interventionQuery: input.interventionQuery,
-        locationQuery: input.locationQuery,
-        sponsorQuery: input.sponsorQuery,
-        titleQuery: input.titleQuery,
-        outcomeQuery: input.outcomeQuery,
-        advancedFilter: input.advancedFilter,
-      },
+      mapQueryTexts(texts, quoteSexAll),
       () => service.getAreaIndex(ctx),
       ctx.log,
     );
     // The per-call page cap applies to this caller-facing page only, and is
     // the one bound on pageSize: the schema sets no maximum above it. A fields
-    // list takes the cap its projection earns when that is the lower one: the
-    // results cap where it reaches into posted results or the field metadata
-    // cannot check it, the protocol cap where it names the protocol section.
-    // A tie goes to the server's cap and notice. The capped size goes upstream
-    // as the page size, so nextPageToken continues at it.
-    const projection = fields?.length ? await service.classifyProjection(fields, ctx) : 'other';
-    const projectionCap = PROJECTION_PAGE_CAP[projection];
-    const capBasis: PageCapBasis =
-      projection === 'other' || service.maxPageSize <= projectionCap ? 'server' : projection;
-    const pageCap = Math.min(service.maxPageSize, projectionCap);
+    // list takes the cap its projection earns when that is the lower one
+    // (PROJECTION_PAGE_CAP); the compact index's own leaves earn none. A tie goes
+    // to the server's cap and notice. The capped size goes upstream as the page
+    // size, so nextPageToken continues at it.
+    const projection = fields ? await service.classifyProjection(fields, ctx) : 'other';
+    const projectionCap = Math.min(service.maxPageSize, PROJECTION_PAGE_CAP[projection]);
+    const fullRecordCap = Math.min(service.maxPageSize, GROUP_PAGE_CAP);
     // The proximity re-rank below reads each site's coordinates, so under a
-    // geoFilter the service adds LocationGeoPoint to a fields list that reaches
-    // the sites without it, when the request has room, and says whether it did.
+    // geoFilter the compact index asks for LocationGeoPoint, and the service adds
+    // it to a fields list that reaches the sites without it, when the request has
+    // room, and says whether it did.
     const geoCenter = parseGeoFilterCenter(geoFilter);
     // The service sends the leading IDs that fit one request and names the rest;
     // the same criteria fit the same IDs on every page of a walk.
     const {
       continuationTooLong,
       deferredIds = [],
+      fullRecords,
+      identities,
       siteGeoPoint,
       ...result
     } = await service.searchStudies(
@@ -928,16 +1063,27 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
         filterGeo: geoFilter,
         filterIds,
         filterAdvanced: buildAdvancedFilter(phaseFilter, essie.advancedFilter),
-        fields,
+        ...(fields
+          ? { fields }
+          : {
+              fields: [...COMPACT_INDEX_FIELDS, ...(geoCenter ? ['LocationGeoPoint'] : [])],
+              fixedFields: true,
+              fullRecordPageSize: fullRecordCap,
+            }),
         sort: input.sort,
         countTotal: input.countTotal,
-        pageSize: Math.min(input.pageSize, pageCap),
+        pageSize: Math.min(input.pageSize, projectionCap),
         pageToken: input.pageToken,
         includeUnknownEnrollment,
-        addSiteGeoPoint: geoCenter !== undefined,
+        addSiteGeoPoint: fields !== undefined && geoCenter !== undefined,
+        identifyStudies: filterIds !== undefined,
       },
       ctx,
     );
+    const pageCap = fullRecords ? fullRecordCap : projectionCap;
+    const earned = fullRecords ? 'fullRecords' : projection;
+    const capBasis: PageCapBasis =
+      earned === 'other' || pageCap === service.maxPageSize ? 'server' : earned;
     const queriedIds = filterIds?.slice(0, filterIds.length - deferredIds.length);
     ctx.log.info('Search completed', {
       count: result.studies.length,
@@ -965,18 +1111,12 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     // unknown-enrollment exclusion, which silently drops EnrollmentCount=99999999
     // studies from RANGE/EnrollmentCount:desc queries. Query and advancedFilter
     // text is echoed as sent, AREA[] name corrections included.
-    const criteria: Record<string, unknown> = {};
-    if (essie.query) criteria.query = essie.query;
-    if (essie.conditionQuery) criteria.conditionQuery = essie.conditionQuery;
-    if (essie.interventionQuery) criteria.interventionQuery = essie.interventionQuery;
-    if (essie.locationQuery) criteria.locationQuery = essie.locationQuery;
-    if (essie.sponsorQuery) criteria.sponsorQuery = essie.sponsorQuery;
-    if (essie.titleQuery) criteria.titleQuery = essie.titleQuery;
-    if (essie.outcomeQuery) criteria.outcomeQuery = essie.outcomeQuery;
+    const { advancedFilter, ...queries } = essie;
+    const criteria: Record<string, unknown> = { ...queries };
     // The canonical status and phase values actually sent, in the caller's scalar/list shape.
     if (statusFilter) criteria.statusFilter = inCallerShape(input.statusFilter, statusFilter);
     if (phaseFilter) criteria.phaseFilter = inCallerShape(input.phaseFilter, phaseFilter);
-    if (essie.advancedFilter) criteria.advancedFilter = essie.advancedFilter;
+    if (advancedFilter) criteria.advancedFilter = advancedFilter;
     if (geoFilter) criteria.geoFilter = geoFilter;
     // The IDs actually queried — deferred ones are named in deferredNctIds instead.
     if (queriedIds) criteria.nctIds = inCallerShape(input.nctIds, queriedIds);
@@ -992,11 +1132,70 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     // or cross-call state is needed to read it.
     const pageExhausted = input.pageToken !== undefined && result.studies.length === 0;
 
+    // Upstream emits nextPageToken whenever a page fills to pageSize, without
+    // looking ahead — so a first page that already holds every match still gets
+    // a cursor whose next page is empty, and both channels then promise more
+    // results (#98). Drop it only where exhaustion is provable: a fresh search
+    // (no incoming pageToken) whose computed totalCount this page already
+    // covers. A continuation page is out of reach — totalCount is first-page
+    // only and the upstream cursor is opaque, so there is no consumed count to
+    // compare against, and firing there would strand real results.
+    const { nextPageToken, ...page } = result;
+    const exhausted =
+      input.pageToken === undefined &&
+      result.totalCount !== undefined &&
+      result.studies.length >= result.totalCount;
+    const hasCursor = nextPageToken !== undefined && !exhausted;
+
+    const hasQuery = Boolean(
+      input.query ||
+        input.conditionQuery ||
+        input.interventionQuery ||
+        input.titleQuery ||
+        input.outcomeQuery ||
+        input.sponsorQuery,
+    );
+    const hasFilter = Boolean(
+      input.statusFilter ||
+        input.phaseFilter ||
+        input.advancedFilter ||
+        input.geoFilter ||
+        input.locationQuery,
+    );
+
+    // Text of only NCT IDs is looked up by ID with every other parameter
+    // ignored, which the echo above cannot show.
+    const idLookup = idLookupNotice(
+      essie,
+      Boolean(statusFilter || phaseFilter || geoFilter || filterIds),
+      'To apply the filters as well, pass the IDs in nctIds.',
+    );
+
+    // Only a first page can say which queried IDs no study answers to: a
+    // continuation page cannot see the ones before it. A lookup by query text
+    // sent the registry no nctIds at all, so it settles none of them (#247).
+    const account =
+      queriedIds && input.pageToken === undefined && !idLookup
+        ? accountForIds(queriedIds, {
+            hasOtherCriteria: hasQuery || hasFilter,
+            holdsEveryMatch: !hasCursor,
+            identities,
+            pageCap,
+            shown: result.studies.length,
+            totalCount: result.totalCount,
+          })
+        : { unmatched: [] };
+
     // The sentences that close whichever notice this page carries, the radius
-    // cap last (#153's rule): on a page of studies whose sites the request had
-    // no room to fetch coordinates for, that they keep registration order; then
-    // the radius cap.
+    // cap last (#153's rule), after what the page leaves open about nctIds, what
+    // the query text itself was read as and, on a page of studies whose sites the
+    // request had no room to fetch coordinates for, that they keep registration
+    // order. A page with no studies says why in the no-match notice instead of
+    // the nctIds sentence.
     const closing = [
+      result.studies.length > 0 ? account.notice : undefined,
+      idLookup,
+      accentNotice(essie),
       siteGeoPoint === 'no_room' && result.studies.length > 0 ? SITES_ORDER_NOTICE : undefined,
       radiusCap,
     ].filter((sentence) => sentence !== undefined);
@@ -1004,22 +1203,9 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     // Recovery guidance only when nothing matched. Withheld on an exhausted
     // continuation: that cohort already matched on earlier pages, so telling
     // the caller to broaden the query misreads finished pagination as failure.
-    const noMatch = result.studies.length === 0 && !pageExhausted;
+    // Withheld on a lookup by ID too, which no filter took part in.
+    const noMatch = result.studies.length === 0 && !pageExhausted && !idLookup;
     if (noMatch) {
-      const hasQuery =
-        input.query ||
-        input.conditionQuery ||
-        input.interventionQuery ||
-        input.titleQuery ||
-        input.outcomeQuery ||
-        input.sponsorQuery;
-      const hasFilter =
-        input.statusFilter ||
-        input.phaseFilter ||
-        input.advancedFilter ||
-        input.geoFilter ||
-        input.locationQuery;
-
       const noticeParts: string[] = [];
       if (hasQuery && hasFilter)
         noticeParts.push('Try removing filters to broaden results, or use broader search terms.');
@@ -1036,14 +1222,14 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
       // well-formed but unregistered ID with an empty 200, so nothing upstream
       // distinguishes "no such study" from "the study exists but the other
       // criteria excluded it" — and settling that costs a request this handler
-      // does not make. So the ID-only case points at the two tools that resolve
-      // an ID directly, and the combined case names the combination without
-      // asserting anything about whether the IDs exist.
+      // does not make. So the combined case names the combination without
+      // asserting anything about whether the IDs exist. An ID-only miss is
+      // final: the filter resolves a previous ID to its study too.
       if (filterIds?.length) {
         noticeParts.push(
           hasQuery || hasFilter
             ? 'The nctIds filter combined with the other search criteria matched no study — the ID(s) may not exist, or the other criteria may have excluded them. Drop the other filters and query terms to check the ID(s) alone.'
-            : 'The listed NCT ID(s) matched no study. Verify each ID at clinicaltrials.gov, or confirm a single ID with clinicaltrials_get_study_record — a previous (alias) ID resolves to its canonical study through clinicaltrials_get_study_results.',
+            : 'The listed NCT ID(s) matched no study, as a current ID or a previous one. Verify each ID at clinicaltrials.gov, or confirm a single ID with clinicaltrials_get_study_record.',
         );
       }
 
@@ -1058,25 +1244,17 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     // not a full ~70KB record in one channel and a summary in the other. With
     // explicit fields the caller opted into a projection — upstream already
     // trimmed each record to the requested leaves, so those flow through at full
-    // fidelity and format() renders all of them.
-    const studies: Record<string, unknown>[] = fields?.length
-      ? result.studies
-      : (result.studies as RawStudyShape[]).map(projectStudyIndex);
+    // fidelity and format() renders all of them. In either shape, a study matched
+    // through a previous ID carries the link to the ID that was asked for.
+    const links = Array.isArray(identities) ? identities : [];
+    const studies = result.studies.map((study, i): Record<string, unknown> => {
+      const identity = links[i];
+      return {
+        ...(fields ? study : projectStudyIndex(study as RawStudyShape)),
+        ...(queriedIds && identity ? aliasLink(queriedIds, identity) : {}),
+      };
+    });
 
-    // Upstream emits nextPageToken whenever a page fills to pageSize, without
-    // looking ahead — so a first page that already holds every match still gets
-    // a cursor whose next page is empty, and both channels then promise more
-    // results (#98). Drop it only where exhaustion is provable: a fresh search
-    // (no incoming pageToken) whose computed totalCount this page already
-    // covers. A continuation page is out of reach — totalCount is first-page
-    // only and the upstream cursor is opaque, so there is no consumed count to
-    // compare against, and firing there would strand real results.
-    const { nextPageToken, ...page } = result;
-    const exhausted =
-      input.pageToken === undefined &&
-      result.totalCount !== undefined &&
-      result.studies.length >= result.totalCount;
-    const hasCursor = nextPageToken !== undefined && !exhausted;
     if (hasCursor && continuationTooLong) {
       closing.unshift(
         'The next page would exceed the ClinicalTrials.gov request length limit. Shorten the query, filters or fields list and restart the search.',
@@ -1101,9 +1279,10 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
       ...page,
       studies,
       ...(hasCursor && !continuationTooLong ? { nextPageToken } : {}),
-      ...(fields?.length ? { requestedFields: fields } : {}),
+      ...(fields ? { requestedFields: fields } : {}),
       ...(pageExhausted ? { pageExhausted } : {}),
       ...(deferredIds.length > 0 ? { deferredNctIds: deferredIds } : {}),
+      ...(account.unmatched.length > 0 ? { unmatchedNctIds: account.unmatched } : {}),
     };
   },
 
@@ -1116,6 +1295,13 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
       const one = deferred.length === 1;
       lines.push(
         `Deferred: ${deferred.length} NCT ${one ? 'ID' : 'IDs'} did not fit in one ClinicalTrials.gov request beside the other parameters and ${one ? 'was' : 'were'} not queried — the studies and total below cover only the IDs that went out. Pass ${one ? 'it' : 'them'} as nctIds in a follow-up call with the same criteria: ${deferred.join(', ')}\n`,
+      );
+    }
+    if (result.unmatchedNctIds?.length) {
+      const unmatched = result.unmatchedNctIds;
+      const noun = unmatched.length === 1 ? 'NCT ID matches' : 'NCT IDs match';
+      lines.push(
+        `Unmatched: ${unmatched.length} queried ${noun} no study in this search: ${unmatched.join(', ')}`,
       );
     }
     const count = result.studies.length;
@@ -1155,7 +1341,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
 
     if (result.nextPageToken) {
       lines.push('\n(More results available — pass pageToken to paginate)');
-      lines.push(`nextPageToken: ${result.nextPageToken}`);
+      lines.push(`nextPageToken: ${inlineUrl(result.nextPageToken)}`);
     }
     return [{ type: 'text', text: lines.join('\n') }];
   },

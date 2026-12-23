@@ -15,10 +15,9 @@ import { applyFilters, summarizeResults } from '../../tools/utils/study-filters.
 
 /**
  * Fixed cap on each of the study's three unbounded protocol lists — locations,
- * secondary/other outcomes, references. Deliberately below the per-list maxima
- * clinicaltrials_get_study_record accepts (500 / 100 / 100): that tool is the
- * retrieval path for a caller who wants more, and it can be asked for the full
- * list. A read of this resource cannot.
+ * secondary/other outcomes, references. clinicaltrials_get_study_record is the
+ * retrieval path for a caller who wants more: it caps none of them unless asked
+ * to. A read of this resource takes no arguments, so it cannot be asked.
  */
 const LIST_LIMIT = 50;
 
@@ -53,7 +52,7 @@ export const studyResource = resource('clinicaltrials://{nctId}', {
     {
       reason: 'retry_deadline_exceeded',
       code: JsonRpcErrorCode.Timeout,
-      when: 'ClinicalTrials.gov did not answer within the read’s time budget, which covers every attempt and wait the read makes.',
+      when: 'ClinicalTrials.gov did not answer within the read’s time budget, which covers every attempt and wait the read makes, or too little of that budget was left to send the next request.',
       recovery: RECOVERY_HINTS.retry_deadline_exceeded,
       retryable: true,
       thrownBy: 'service',
@@ -61,7 +60,7 @@ export const studyResource = resource('clinicaltrials://{nctId}', {
     {
       reason: 'upstream_timeout',
       code: JsonRpcErrorCode.Timeout,
-      when: 'ClinicalTrials.gov answered HTTP 504 (gateway timeout) or 408 (request timeout), or sent no answer within the per-attempt timeout, on every attempt.',
+      when: 'ClinicalTrials.gov answered the last attempt with HTTP 504 (gateway timeout) or 408 (request timeout), or sent no answer to it within the per-attempt timeout, and no other could follow: the retries were spent, or this server’s own request queue had no place for another within the read’s time budget.',
       recovery: RECOVERY_HINTS.upstream_timeout,
       retryable: true,
       thrownBy: 'service',
@@ -69,7 +68,7 @@ export const studyResource = resource('clinicaltrials://{nctId}', {
     {
       reason: 'upstream_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'Every attempt failed on ClinicalTrials.gov’s side — HTTP 500, 502, or 503, a dropped connection or one the network gave up opening, or a 200 body that is not the JSON the route serves (an HTML page, unparseable text, the wrong shape) — or it answered with another 5xx, such as 505, or the connection was refused or its host name did not resolve, none of which is retried.',
+      when: 'The last attempt failed on ClinicalTrials.gov’s side — HTTP 500, 502, or 503, a dropped connection or one the network gave up opening, or a 200 body that is not the JSON the route serves (an HTML page, unparseable text, the wrong shape) — and no other could follow: the retries were spent, or this server’s own request queue had no place for another within the read’s time budget. Also when ClinicalTrials.gov answered with another 5xx, such as 505, or the connection was refused or its host name did not resolve, none of which is retried.',
       recovery: RECOVERY_HINTS.upstream_unavailable,
       retryable: true,
       thrownBy: 'service',
@@ -88,7 +87,11 @@ export const studyResource = resource('clinicaltrials://{nctId}', {
   }),
 
   output: z.object({
-    nctId: z.string().describe('NCT identifier of the study read.'),
+    nctId: z
+      .string()
+      .describe(
+        'Current NCT identifier of the study read. A previous (alias) ID in the URI resolves to its study, which names that ID in protocolSection.identificationModule.nctIdAliases.',
+      ),
     study: z
       .record(z.string(), z.unknown())
       .describe(
@@ -179,6 +182,8 @@ export const studyResource = resource('clinicaltrials://{nctId}', {
   async handler(params, ctx) {
     const service = getClinicalTrialsService();
     const raw = (await service.getStudy(params.nctId, ctx)) as RawStudyShape;
+    // A previous (alias) ID is answered with its study's record, under its current ID.
+    const nctId = raw.protocolSection?.identificationModule?.nctId ?? params.nctId;
 
     const { study, meta } = applyFilters(raw, {
       locationLimit: LIST_LIMIT,
@@ -195,10 +200,10 @@ export const studyResource = resource('clinicaltrials://{nctId}', {
     delete studyOut.resultsSection;
 
     const truncated = droppedResults || Object.keys(meta).length > 0;
-    ctx.log.info('Study fetched', { nctId: params.nctId, truncated });
+    ctx.log.info('Study fetched', { nctId, truncated });
 
     return {
-      nctId: params.nctId,
+      nctId,
       study: studyOut,
       ...(resultsSummary ? { resultsSummary } : {}),
       filtersApplied: meta,
@@ -206,7 +211,7 @@ export const studyResource = resource('clinicaltrials://{nctId}', {
       ...(truncated
         ? {
             retrieval: {
-              nctId: params.nctId,
+              nctId,
               studyRecordTool: 'clinicaltrials_get_study_record',
               studyResultsTool: 'clinicaltrials_get_study_results',
             },

@@ -33,7 +33,12 @@ import {
 import { readMarkdown } from '../../../helpers/commonmark.js';
 
 describe('getStudyCount', () => {
-  const mockService = { countStudies: vi.fn(), getAreaIndex: vi.fn(), searchStudies: vi.fn() };
+  const mockService = {
+    countStudies: vi.fn(),
+    getAreaIndex: vi.fn(),
+    maxPageSize: 200,
+    searchStudies: vi.fn(),
+  };
 
   beforeEach(() => {
     vi.clearAllMocks();
@@ -555,7 +560,7 @@ describe('getStudyCount', () => {
       ['get_study_count', getStudyCount],
     ] as const)('%s states the query syntax once, in its own description (#235)', (_name, tool) => {
       const rule =
-        'Query syntax, in query, the *Query parameters, and advancedFilter: words separated by spaces or `,` must all match, themselves or as a synonym of the concept they name together (heart attack also finds myocardial infarction); uppercase AND, OR, and NOT combine terms, AND binding before OR, and `( )` group them; `[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value, AREA[FieldName]RANGE[min, max], or SEARCH[Location](…), and a bracket anywhere else fails unless quoted or backslash-escaped. Double quotes keep a term from being read as syntax, so quote one that would be: "ALL" (bare, it matches every study) or "HER2(+)" (bare, it matches none).';
+        'Query syntax, in query, the *Query parameters, and advancedFilter: words separated by spaces or `,` must all match, themselves or as a synonym of the concept they name together (heart attack also finds myocardial infarction); uppercase AND, OR, and NOT combine terms, AND binding before OR, and `( )` group them; `[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value, AREA[FieldName]RANGE[min, max], or SEARCH[Location](…), and a bracket anywhere else fails unless quoted. Double quotes keep a term from being read as syntax, so quote one that would be: "ALL" (bare, it matches every study) or "HER2(+)" (bare, it matches none).';
       const shape = tool.input!.shape as Record<string, { description?: string }>;
 
       expect(tool.description.split(rule)).toHaveLength(2);
@@ -907,10 +912,184 @@ describe('getStudyCount', () => {
     });
   });
 
+  // What each rule does to a text is tabled beside the rule, in
+  // query-text.test.ts and expression-syntax.test.ts.
+  describe.each([
+    { name: 'search_studies', definition: searchStudies, request: 'searchStudies' as const },
+    { name: 'get_study_count', definition: getStudyCount, request: 'countStudies' as const },
+  ])('$name prepares every query-syntax parameter', ({ definition, request }) => {
+    type Reply = {
+      error?: { code: number; message: string; data?: Record<string, unknown> };
+      notice?: string;
+      searchCriteria?: Record<string, unknown>;
+    };
+    const run = async (args: Record<string, unknown>, total = 12) => {
+      mockService.countStudies.mockResolvedValue(total);
+      mockService.searchStudies.mockResolvedValue({
+        studies: total === 0 ? [] : [{ protocolSection: {} }],
+        totalCount: total,
+      });
+      const result = await runToolContract(definition as typeof getStudyCount, args as never);
+      return {
+        reply: result.structuredContent as Reply,
+        seen: readMarkdown((result.content as { text: string }[]).map((b) => b.text).join('\n')),
+        sent: mockService[request].mock.lastCall?.[0] as Record<string, unknown> | undefined,
+      };
+    };
+    const PARAMS = [
+      ['query', 'queryTerm'],
+      ['conditionQuery', 'queryCond'],
+      ['interventionQuery', 'queryIntr'],
+      ['locationQuery', 'queryLocn'],
+      ['sponsorQuery', 'querySpons'],
+      ['titleQuery', 'queryTitles'],
+      ['outcomeQuery', 'queryOutc'],
+      ['advancedFilter', 'filterAdvanced'],
+    ] as const;
+
+    it.each(PARAMS)('sends and echoes %s as rewritten (#242, #243)', async (param, key) => {
+      const { reply, seen, sent } = await run({
+        [param]: 'Crohn’s AND AREA[Se\u00adx](ALL OR FEMALE)',
+      });
+      const text = 'Crohn\'s AND AREA[Sex]("ALL" OR FEMALE)';
+      expect(sent?.[key]).toBe(text);
+      expect(reply.searchCriteria?.[param]).toBe(text);
+      expect(seen).toContain(`${param}: ${text}`);
+    });
+
+    it.each(PARAMS)('refuses %s of only invisible characters as blank (#243)', async (param) => {
+      for (const text of ['\u200b', '\u2060\ufeff']) {
+        const { reply, sent } = await run({ [param]: text });
+        expect(reply.error?.data).toMatchObject({ reason: 'blank_value', param });
+        expect(sent).toBeUndefined();
+      }
+    });
+
+    it.each(PARAMS)('refuses an impossible date in %s before any request (#246)', async (param) => {
+      const { reply, seen, sent } = await run({
+        [param]: 'AREA[StartDate]RANGE[15/01/2024,31/12/2024]',
+      });
+      expect(reply.error?.code).toBe(JsonRpcErrorCode.ValidationError);
+      expect(reply.error?.data).toMatchObject({
+        reason: 'query_parse_error',
+        param,
+        value: '15/01/2024',
+        recovery: { hint: expect.stringContaining('yyyy-MM-dd') },
+      });
+      expect(seen).toContain(`Invalid date in \`${param}\`: '15/01/2024'`);
+      expect(seen).toContain('Write the date as yyyy-MM-dd');
+      expect(sent).toBeUndefined();
+      expect(mockService.getAreaIndex).not.toHaveBeenCalled();
+    });
+
+    it('sends a date ClinicalTrials.gov reads correctly as written (#246)', async () => {
+      const advancedFilter = 'AREA[StartDate]RANGE[2024-04-01, 2024-04-31]';
+      const { reply, sent } = await run({ advancedFilter });
+      expect(sent?.filterAdvanced).toBe(advancedFilter);
+      expect(reply.error).toBeUndefined();
+    });
+
+    it('names the date rule where a caller writes a RANGE[] (#246)', () => {
+      const shape = definition.input!.shape as Record<string, { description?: string }>;
+      expect(shape.advancedFilter?.description).toContain(
+        'Write each date in RANGE[] as yyyy-MM-dd',
+      );
+      expect(shape.advancedFilter?.description).toContain('month first');
+    });
+
+    it('tells of an accented word, on any count, and sends it unchanged (#244)', async () => {
+      const sentence =
+        'ClinicalTrials.gov can match different studies for a word written with and without its accents, and only one spelling was sent: "México", not "Mexico", in locationQuery. Join the two spellings with OR to cover both.';
+      const { reply, seen, sent } = await run({ locationQuery: 'México' });
+      expect(sent?.queryLocn).toBe('México');
+      expect(reply.notice).toBe(sentence);
+      expect(seen).toContain(sentence);
+
+      const none = await run({ locationQuery: 'México' }, 0);
+      expect(none.reply.notice).toMatch(/^Try /);
+      expect(none.reply.notice?.endsWith(sentence)).toBe(true);
+    });
+
+    it('says nothing when both spellings are there (#244)', async () => {
+      const { reply } = await run({ conditionQuery: '"Sjögren" OR "Sjogren"' });
+      expect(reply).not.toHaveProperty('notice');
+    });
+
+    it.each([
+      ['distance(39.7392, -104.9903, 100mi)', 'distance(39.7392,-104.9903,100mi)'],
+      ['DISTANCE(39.7392,-104.9903,160 Kilometers)', 'distance(39.7392,-104.9903,160km)'],
+    ])('sends and echoes geoFilter %s as %s (#249)', async (geoFilter, sent) => {
+      const call = await run({ geoFilter });
+      expect(call.sent?.filterGeo).toBe(sent);
+      expect(call.reply.searchCriteria?.geoFilter).toBe(sent);
+      expect(call.reply).not.toHaveProperty('notice');
+    });
+
+    it('caps a radius written in a spelling it rewrites (#249)', async () => {
+      const call = await run({ geoFilter: 'Distance(39.7392, -104.9903, 20000 Miles)' });
+      expect(call.sent?.filterGeo).toBe('distance(39.7392,-104.9903,12451mi)');
+      expect(call.reply.notice).toContain('is past 12,451 mi');
+    });
+
+    it.each(['100', '100m', '100 meters', '100 nmi', '1,000mi', '1 000mi'])(
+      'refuses the radius %s, telling only a bare one it is read as meters (#249)',
+      async (radius) => {
+        const { reply, seen, sent } = await run({
+          geoFilter: `distance(39.7392, -104.9903, ${radius})`,
+        });
+        expect(reply.error?.data?.reason).toBe('geo_invalid');
+        expect(seen.includes('read as meters')).toBe(radius === '100');
+        expect(sent).toBeUndefined();
+      },
+    );
+
+    it('says that a lone NCT ID switched the filters off (#250)', async () => {
+      const { reply, sent } = await run({ query: 'NCT00000102', statusFilter: 'RECRUITING' }, 1);
+      expect(sent).toMatchObject({
+        queryTerm: 'NCT00000102',
+        filterOverallStatus: ['RECRUITING'],
+      });
+      expect(reply.notice).toMatch(
+        /^query holds only NCT IDs, which ClinicalTrials\.gov looks up by ID, ignoring every other filter in the call\. To apply the filters as well, /,
+      );
+    });
+
+    it('does not advise fewer filters when a lookup that ignored them finds nothing (#250)', async () => {
+      const { reply } = await run({ query: 'NCT99999999', statusFilter: 'RECRUITING' }, 0);
+      expect(reply.notice).toMatch(/^query holds only NCT IDs/);
+      expect(reply.notice).not.toMatch(/broad|fewer|[Rr]emov/);
+    });
+
+    it.each([
+      ['an ID alone', { query: 'NCT00000102' }],
+      ['an ID in parentheses', { query: '(NCT00000102)', statusFilter: 'RECRUITING' }],
+    ])('says nothing for %s (#250)', async (_case, args) => {
+      const { reply } = await run(args, 1);
+      expect(reply).not.toHaveProperty('notice');
+    });
+  });
+
+  // Only query and conditionQuery index the NCT ID: in parentheses it matches nothing in the other five.
+  it('sends the IDs of a titleQuery lookup to query, in parentheses (#250)', async () => {
+    mockService.countStudies.mockResolvedValue(1);
+    const result = await runToolContract(getStudyCount, {
+      titleQuery: 'NCT00000102',
+      statusFilter: 'RECRUITING',
+    });
+    expect((result.structuredContent as { notice?: string }).notice).toBe(
+      'titleQuery holds only NCT IDs, which ClinicalTrials.gov looks up by ID, ignoring every other filter in the call. To apply the filters as well, put the IDs in query in parentheses, as in (NCT00000102).',
+    );
+  });
+
   describe('format', () => {
     it('shows count for non-zero results', () => {
       const blocks = getStudyCount.format!({ totalCount: 42 });
       expect((blocks[0] as { text: string }).text).toBe('42 studies match the specified criteria.');
+    });
+
+    it('agrees with a count of one', () => {
+      const blocks = getStudyCount.format!({ totalCount: 1 });
+      expect((blocks[0] as { text: string }).text).toBe('1 study matches the specified criteria.');
     });
 
     it('shows count for zero results', () => {

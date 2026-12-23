@@ -20,7 +20,10 @@ import {
   countLabel,
   formatReferenceLines,
   formatRemainingStudyFields,
+  inlineText,
+  inlineUrl,
   oneLine,
+  proseText,
   UNCAPPED_FIELDS,
 } from '../utils/format-helpers.js';
 import type { LocationWithDistance } from '../utils/geo-helpers.js';
@@ -55,12 +58,16 @@ function labeledParts(pairs: Array<[string, boolean | string | undefined]>): str
 /**
  * Render an identifier struct (`orgStudyIdInfo`, `secondaryIdInfos[]`) with its
  * registry provenance — `domain` names the issuing registry and `link` resolves
- * the ID there, so both are part of the identifier, not decoration.
+ * the ID there, so both are part of the identifier, not decoration. `after` is
+ * the separator that follows it in a list, escaped together with the text it
+ * touches: a bare `;` would complete an entity the ID ends in (`&amp`).
  */
-function idWithProvenance(info: StudyIdInfo): string {
+function idWithProvenance(info: StudyIdInfo, after = ''): string {
   const core = [info.type, info.id].filter(Boolean).join(': ');
-  const extras = [info.domain, info.link].filter(Boolean);
-  return extras.length ? `${core} (${extras.join(' — ')})` : core;
+  const extras = [inlineText(info.domain), inlineUrl(info.link)].filter(Boolean);
+  return extras.length
+    ? `${inlineText(core)} (${extras.join(' — ')})${after}`
+    : inlineText(`${core}${after}`);
 }
 
 /**
@@ -79,7 +86,7 @@ function renderBrowseModule(
   const meshes = (mod.meshes ?? [])
     .map((m) => [m.term, m.id ? `(${m.id})` : ''].filter(Boolean).join(' '))
     .filter(Boolean);
-  if (meshes.length) lines.push(oneLine(`**MeSH ${plural}:** ${meshes.join(', ')}`));
+  if (meshes.length) lines.push(`**MeSH ${plural}:** ${inlineText(meshes.join(', '))}`);
 
   const leaves = (mod.browseLeaves ?? [])
     .map((l) => {
@@ -87,17 +94,19 @@ function renderBrowseModule(
       return [l.name, notes.length ? `(${notes.join(', ')})` : ''].filter(Boolean).join(' ');
     })
     .filter(Boolean);
-  if (leaves.length) lines.push(oneLine(`**${noun} Browse Terms:** ${leaves.join(', ')}`));
+  if (leaves.length) lines.push(`**${noun} Browse Terms:** ${inlineText(leaves.join(', '))}`);
 
   const ancestors = (mod.ancestors ?? [])
     .map((a) => [a.term, a.id ? `(${a.id})` : ''].filter(Boolean).join(' '))
     .filter(Boolean);
-  if (ancestors.length) lines.push(oneLine(`**${noun} MeSH Ancestors:** ${ancestors.join(', ')}`));
+  if (ancestors.length)
+    lines.push(`**${noun} MeSH Ancestors:** ${inlineText(ancestors.join(', '))}`);
 
   const branches = (mod.browseBranches ?? [])
     .map((b) => [b.name, b.abbrev ? `(${b.abbrev})` : ''].filter(Boolean).join(' '))
     .filter(Boolean);
-  if (branches.length) lines.push(oneLine(`**${noun} Browse Branches:** ${branches.join(', ')}`));
+  if (branches.length)
+    lines.push(`**${noun} Browse Branches:** ${inlineText(branches.join(', '))}`);
 }
 
 /**
@@ -149,7 +158,7 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
     {
       reason: 'retry_deadline_exceeded',
       code: JsonRpcErrorCode.Timeout,
-      when: 'ClinicalTrials.gov did not answer within the call’s time budget, which covers every request, retry, and wait the call makes.',
+      when: 'ClinicalTrials.gov did not answer within the call’s time budget, which covers every request, retry, and wait the call makes, or too little of that budget was left to send the next request.',
       recovery: RECOVERY_HINTS.retry_deadline_exceeded,
       retryable: true,
       thrownBy: 'service',
@@ -157,7 +166,7 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
     {
       reason: 'upstream_timeout',
       code: JsonRpcErrorCode.Timeout,
-      when: 'ClinicalTrials.gov answered HTTP 504 (gateway timeout) or 408 (request timeout), or sent no answer within the per-attempt timeout, on every attempt.',
+      when: 'ClinicalTrials.gov answered the last attempt with HTTP 504 (gateway timeout) or 408 (request timeout), or sent no answer to it within the per-attempt timeout, and no other could follow: the retries were spent, or this server’s own request queue had no place for another within the call’s time budget.',
       recovery: RECOVERY_HINTS.upstream_timeout,
       retryable: true,
       thrownBy: 'service',
@@ -165,7 +174,7 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
     {
       reason: 'upstream_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'Every attempt failed on ClinicalTrials.gov’s side — HTTP 500, 502, or 503, a dropped connection or one the network gave up opening, or a 200 body that is not the JSON the route serves (an HTML page, unparseable text, the wrong shape) — or it answered with another 5xx, such as 505, or the connection was refused or its host name did not resolve, none of which is retried.',
+      when: 'The last attempt failed on ClinicalTrials.gov’s side — HTTP 500, 502, or 503, a dropped connection or one the network gave up opening, or a 200 body that is not the JSON the route serves (an HTML page, unparseable text, the wrong shape) — and no other could follow: the retries were spent, or this server’s own request queue had no place for another within the call’s time budget. Also when ClinicalTrials.gov answered with another 5xx, such as 505, or the connection was refused or its host name did not resolve, none of which is retried.',
       recovery: RECOVERY_HINTS.upstream_unavailable,
       retryable: true,
       thrownBy: 'service',
@@ -362,27 +371,31 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
     // Header
     const nctId = id.nctId ?? 'Unknown';
     const title = id.briefTitle ?? id.officialTitle ?? 'Untitled';
-    // Every single-line slot is folded with oneLine, so a line break in registry
-    // text cannot end the line and forge a heading, bullet, or row. A prose
-    // field under its own heading or label keeps its breaks; a description
-    // sharing a bullet with other values (an arm, an intervention) folds (#180).
-    lines.push(oneLine(`# Study ${nctId}: ${title}`));
-    if (id.acronym) lines.push(oneLine(`**Acronym:** ${id.acronym}`));
+    // Plain registry text goes through inlineText, which folds its line breaks
+    // and escapes it, so it cannot forge a heading, bullet, or row and reads back
+    // as structuredContent holds it (#180, #248). The MARKUP_FIELDS arrive
+    // escaped and stay as they are: one under its own heading or label keeps its
+    // breaks, one sharing a line with other values (an arm's description) is
+    // folded with that line by oneLine, as enum values and dates are.
+    lines.push(`# ${inlineText(`Study ${nctId}: ${title}`)}`);
+    if (id.acronym) lines.push(`**Acronym:** ${inlineText(id.acronym)}`);
     // Only surface officialTitle when briefTitle is the primary — otherwise
     // the header already shows officialTitle and duplicating would be noise.
     if (id.briefTitle && id.officialTitle && id.officialTitle !== id.briefTitle)
-      lines.push(oneLine(`**Official Title:** ${id.officialTitle}`));
+      lines.push(`**Official Title:** ${inlineText(id.officialTitle)}`);
     if (id.nctIdAliases?.length)
-      lines.push(oneLine(`**Previous NCT IDs:** ${id.nctIdAliases.join(', ')}`));
+      lines.push(`**Previous NCT IDs:** ${inlineText(id.nctIdAliases.join(', '))}`);
     const orgStudyId = id.orgStudyIdInfo ? idWithProvenance(id.orgStudyIdInfo) : '';
-    if (orgStudyId) lines.push(oneLine(`**Org Study ID:** ${orgStudyId}`));
+    if (orgStudyId) lines.push(`**Org Study ID:** ${orgStudyId}`);
     if (id.organization?.fullName) {
       const orgClass = id.organization.class ? ` (${id.organization.class})` : '';
-      lines.push(oneLine(`**Organization:** ${id.organization.fullName}${orgClass}`));
+      lines.push(oneLine(`**Organization:** ${inlineText(id.organization.fullName)}${orgClass}`));
     }
-    if (id.secondaryIdInfos?.length) {
-      const parts = id.secondaryIdInfos.map(idWithProvenance).filter(Boolean);
-      if (parts.length) lines.push(oneLine(`**Secondary IDs:** ${parts.join('; ')}`));
+    const secondaryIds = (id.secondaryIdInfos ?? []).filter((info) => idWithProvenance(info));
+    if (secondaryIds.length) {
+      const last = secondaryIds.length - 1;
+      const parts = secondaryIds.map((info, i) => idWithProvenance(info, i < last ? ';' : ''));
+      lines.push(`**Secondary IDs:** ${parts.join(' ')}`);
     }
 
     // Status / Design
@@ -424,7 +437,8 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
       if (maskingInfo?.maskingDescription)
         lines.push(`**Masking Description:** ${maskingInfo.maskingDescription}`);
     }
-    if (design.targetDuration) lines.push(oneLine(`**Target Duration:** ${design.targetDuration}`));
+    if (design.targetDuration)
+      lines.push(`**Target Duration:** ${inlineText(design.targetDuration)}`);
     if (design.patientRegistry != null)
       lines.push(`**Patient Registry:** ${yesNo(design.patientRegistry)}`);
     if (design.bioSpec) {
@@ -494,13 +508,13 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
     // Sponsor + collaborators
     if (sponsor.leadSponsor?.name) {
       const cls = sponsor.leadSponsor.class ? ` (${sponsor.leadSponsor.class})` : '';
-      lines.push(oneLine(`**Sponsor:** ${sponsor.leadSponsor.name}${cls}`));
+      lines.push(oneLine(`**Sponsor:** ${inlineText(sponsor.leadSponsor.name)}${cls}`));
     }
     if (sponsor.collaborators?.length) {
       const parts = sponsor.collaborators
         .map((c) => (c.class ? `${c.name} (${c.class})` : c.name))
         .filter(Boolean);
-      if (parts.length) lines.push(oneLine(`**Collaborators:** ${parts.join(', ')}`));
+      if (parts.length) lines.push(`**Collaborators:** ${inlineText(parts.join(', '))}`);
     }
     const responsibleParty = sponsor.responsibleParty;
     if (responsibleParty) {
@@ -511,14 +525,16 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
         responsibleParty.investigatorAffiliation,
         responsibleParty.oldNameTitle,
         responsibleParty.oldOrganization,
-      ].filter(Boolean);
-      if (parts.length) lines.push(oneLine(`**Responsible Party:** ${parts.join(' | ')}`));
+      ]
+        .map((part) => inlineText(part))
+        .filter(Boolean);
+      if (parts.length) lines.push(`**Responsible Party:** ${parts.join(' | ')}`);
     }
 
     // Conditions + keywords
     if (cond.conditions?.length)
-      lines.push(oneLine(`**Conditions:** ${cond.conditions.join(', ')}`));
-    if (cond.keywords?.length) lines.push(oneLine(`**Keywords:** ${cond.keywords.join(', ')}`));
+      lines.push(`**Conditions:** ${inlineText(cond.conditions.join(', '))}`);
+    if (cond.keywords?.length) lines.push(`**Keywords:** ${inlineText(cond.keywords.join(', '))}`);
 
     // MeSH-normalized terms from derivedSection.
     renderBrowseModule('Condition', 'Conditions', s.derivedSection?.conditionBrowseModule, lines);
@@ -558,11 +574,11 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
     // Eligibility — the heading renders only over a line: a withheld record
     // publishes no eligibilityModule at all.
     const eligLines: string[] = [];
-    const minAge = elig.minimumAge;
-    const maxAge = elig.maximumAge;
-    if (minAge && maxAge) eligLines.push(oneLine(`**Age:** ${minAge} – ${maxAge}`));
-    else if (minAge) eligLines.push(oneLine(`**Age:** ≥ ${minAge}`));
-    else if (maxAge) eligLines.push(oneLine(`**Age:** ≤ ${maxAge}`));
+    const minAge = inlineText(elig.minimumAge);
+    const maxAge = inlineText(elig.maximumAge);
+    if (minAge && maxAge) eligLines.push(`**Age:** ${minAge} – ${maxAge}`);
+    else if (minAge) eligLines.push(`**Age:** ≥ ${minAge}`);
+    else if (maxAge) eligLines.push(`**Age:** ≤ ${maxAge}`);
     if (elig.sex) eligLines.push(oneLine(`**Sex:** ${elig.sex}`));
     if (elig.genderBased != null) eligLines.push(`**Gender Based:** ${yesNo(elig.genderBased)}`);
     if (elig.genderDescription) eligLines.push(`**Gender Description:** ${elig.genderDescription}`);
@@ -584,11 +600,13 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
       for (const interv of armsInterv.interventions) {
         // The description shares the bullet's line, so it folds with it.
         const desc2 = interv.description ? ` — ${interv.description}` : '';
-        lines.push(oneLine(`- **${interv.type ?? 'Intervention'}:** ${interv.name}${desc2}`));
+        lines.push(
+          oneLine(`- **${interv.type ?? 'Intervention'}:** ${inlineText(interv.name)}${desc2}`),
+        );
         if (interv.otherNames?.length)
-          lines.push(oneLine(`  Other names: ${interv.otherNames.join(', ')}`));
+          lines.push(`  Other names: ${inlineText(interv.otherNames.join(', '))}`);
         if (interv.armGroupLabels?.length)
-          lines.push(oneLine(`  Arms: ${interv.armGroupLabels.join(', ')}`));
+          lines.push(`  Arms: ${inlineText(interv.armGroupLabels.join(', '))}`);
       }
     }
 
@@ -599,9 +617,9 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
       for (const arm of armsInterv.armGroups) {
         const type = arm.type ? ` (${arm.type})` : '';
         const description = arm.description ? `: ${arm.description}` : '';
-        lines.push(oneLine(`- **${arm.label}**${type}${description}`));
+        lines.push(oneLine(`- **${inlineText(arm.label)}**${type}${description}`));
         if (arm.interventionNames?.length)
-          lines.push(oneLine(`  Interventions: ${arm.interventionNames.join(', ')}`));
+          lines.push(`  Interventions: ${inlineText(arm.interventionNames.join(', '))}`);
       }
     }
 
@@ -617,7 +635,8 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
           `Left out by outcomeLimit=${meta.outcomeLimit}. Omit outcomeLimit to see all ${total}.`,
         );
       for (const o of list) {
-        lines.push(oneLine(`- ${o.measure}${o.timeFrame ? ` [${o.timeFrame}]` : ''}`));
+        const timeFrame = o.timeFrame ? ` [${inlineText(o.timeFrame)}]` : '';
+        lines.push(`- ${inlineText(o.measure)}${timeFrame}`);
         if (o.description) lines.push(`  ${o.description.trim()}`);
       }
     };
@@ -663,7 +682,7 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
       lines.push('');
       lines.push('## Contacts');
       for (const c of contacts.centralContacts) {
-        lines.push(oneLine(`- ${contactLine(c)}`));
+        lines.push(`- ${contactLine(c)}`);
       }
     }
 
@@ -672,8 +691,10 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
       lines.push('');
       lines.push('## Overall Officials');
       for (const official of contacts.overallOfficials) {
-        const parts = [official.name, official.role, official.affiliation].filter(Boolean);
-        if (parts.length) lines.push(oneLine(`- ${parts.join(' | ')}`));
+        const parts = [official.name, official.role, official.affiliation]
+          .map((part) => inlineText(part))
+          .filter(Boolean);
+        if (parts.length) lines.push(`- ${parts.join(' | ')}`);
       }
     }
 
@@ -731,10 +752,10 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
         const statusNote = loc.status ? ` [${loc.status}]` : '';
         const geoNote = loc.geoPoint ? ` (${loc.geoPoint.lat}, ${loc.geoPoint.lon})` : '';
         const distNote = loc.distanceMi != null ? ` (${loc.distanceMi.toFixed(1)} mi)` : '';
-        lines.push(oneLine(`- ${parts.join(', ')}${statusNote}${geoNote}${distNote}`));
+        lines.push(oneLine(`- ${inlineText(parts.join(', '))}${statusNote}${geoNote}${distNote}`));
         for (const c of loc.contacts ?? []) {
           const line = contactLine(c);
-          if (line) lines.push(oneLine(`  Contact: ${line}`));
+          if (line) lines.push(`  Contact: ${line}`);
         }
       }
     }
@@ -754,7 +775,7 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
       if (ipd.infoTypes?.length) lines.push(oneLine(`**Info Types:** ${ipd.infoTypes.join(', ')}`));
       if (ipd.timeFrame) lines.push(oneLine(`**Time Frame:** ${ipd.timeFrame}`));
       if (ipd.accessCriteria) lines.push(`**Access Criteria:** ${ipd.accessCriteria}`);
-      if (ipd.url) lines.push(oneLine(`**URL:** ${ipd.url}`));
+      if (ipd.url) lines.push(`**URL:** ${inlineUrl(ipd.url)}`);
       if (ipd.description) lines.push(ipd.description.trim());
     }
 
@@ -775,15 +796,15 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
         const label = d.label ?? d.typeAbbrev ?? d.filename ?? 'Document';
         const kindStr = kinds.length ? ` (${kinds.join('+')})` : '';
         const date = d.uploadDate ? ` [${d.uploadDate}]` : '';
-        lines.push(oneLine(`- ${label}${kindStr}${date}`));
+        lines.push(oneLine(`- ${inlineText(label)}${kindStr}${date}`));
         const detail = [
-          d.typeAbbrev && d.typeAbbrev !== label ? `type: ${d.typeAbbrev}` : '',
+          d.typeAbbrev && d.typeAbbrev !== label ? `type: ${inlineText(d.typeAbbrev)}` : '',
           d.date ? `document date: ${d.date}` : '',
-          d.filename && d.filename !== label ? `file: ${d.filename}` : '',
+          d.filename && d.filename !== label ? `file: ${inlineText(d.filename)}` : '',
           d.size != null ? `${d.size} bytes` : '',
-          // Verbatim, not shortened or linkified: the URL is the retrieval path
-          // a content[]-only client has, and it has to survive as literal text.
-          d.downloadUrl ? `download: ${d.downloadUrl}` : '',
+          // Whole, not shortened or linkified: the URL is the retrieval path a
+          // content[]-only client has, and it has to survive as literal text.
+          d.downloadUrl ? `download: ${inlineUrl(d.downloadUrl)}` : '',
         ].filter(Boolean);
         if (detail.length) lines.push(`  ${oneLine(detail.join(' | '))}`);
       }
@@ -809,12 +830,16 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
         );
       for (const r of references.references ?? []) lines.push(...formatReferenceLines(r));
       for (const link of references.seeAlsoLinks ?? []) {
-        lines.push(
-          oneLine(`- See also: ${link.label ?? link.url}${link.url ? ` — ${link.url}` : ''}`),
-        );
+        const url = inlineUrl(link.url);
+        lines.push(oneLine(`- See also: ${link.label ?? url}${url ? ` — ${url}` : ''}`));
       }
       for (const availIpd of references.availIpds ?? []) {
-        const parts = [availIpd.type, availIpd.id, availIpd.url, availIpd.comment].filter(Boolean);
+        const parts = [
+          inlineText(availIpd.type),
+          inlineText(availIpd.id),
+          inlineUrl(availIpd.url),
+          availIpd.comment,
+        ].filter(Boolean);
         if (parts.length) lines.push(oneLine(`- Available IPD: ${parts.join(' — ')}`));
       }
     }
@@ -829,7 +854,9 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
       lines.push('');
       lines.push('## Annotations');
       if (unposted?.unpostedResponsibleParty)
-        lines.push(oneLine(`**Unposted Responsible Party:** ${unposted.unpostedResponsibleParty}`));
+        lines.push(
+          `**Unposted Responsible Party:** ${inlineText(unposted.unpostedResponsibleParty)}`,
+        );
       for (const event of unposted?.unpostedEvents ?? []) {
         const parts = [event.type, event.date, event.dateUnknown ? 'date unknown' : ''].filter(
           Boolean,
@@ -847,14 +874,14 @@ export const getStudy = tool('clinicaltrials_get_study_record', {
           event.dateUnknown ? 'date unknown' : '',
         ].filter(Boolean);
         lines.push(oneLine(`- Violation: ${parts.join(' | ')}`));
-        if (event.description) lines.push(`  ${event.description.trim()}`);
+        if (event.description) lines.push(`  ${proseText(event.description.trim())}`);
       }
     }
 
     // Registry submission tracking from derivedSection.
     const misc = s.derivedSection?.miscInfoModule;
     if (misc?.removedCountries?.length)
-      lines.push(oneLine(`**Removed Countries:** ${misc.removedCountries.join(', ')}`));
+      lines.push(`**Removed Countries:** ${inlineText(misc.removedCountries.join(', '))}`);
     const tracking = misc?.submissionTracking;
     if (tracking) {
       const trackingParts = labeledParts([

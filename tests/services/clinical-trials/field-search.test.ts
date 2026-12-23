@@ -33,6 +33,7 @@ import {
   AREA_METADATA,
   areaIndex,
   INDEXED_METADATA,
+  LIVE_DEFINITIONS,
   LIVE_INDEX_ONLY,
   LIVE_RECORD_PIECES,
   LIVE_SEARCH_AREAS,
@@ -221,6 +222,20 @@ describe('flattenMetadata', () => {
     expect(briefTitle.description).toBeUndefined();
   });
 
+  it('copies the registry title, and leaves the key off a node without one (#253)', () => {
+    const [count, plain] = flattenMetadata([
+      { name: 'count', piece: 'EnrollmentCount', title: 'Enrollment' },
+      { name: 'reasons', piece: 'FlowReason' },
+    ]);
+    expect(count).toEqual({
+      name: 'count',
+      piece: 'EnrollmentCount',
+      path: 'count',
+      title: 'Enrollment',
+    });
+    expect(plain).not.toHaveProperty('title');
+  });
+
   it('handles nodes with no children property', () => {
     const tree: FieldNode[] = [{ name: 'leaf', piece: 'Leaf', type: 'STRING' }];
     const entries = flattenMetadata(tree);
@@ -353,7 +368,7 @@ describe('searchFields', () => {
 
   it('returns empty entries for empty query string', () => {
     const e = flattenMetadata(sampleTree);
-    // scoreEntry returns 0 for empty query, so nothing passes the filter
+    // searchFields answers a blank query before it scores any entry
     expect(searchFields('', e, 5).entries).toEqual([]);
   });
 
@@ -424,6 +439,176 @@ describe('searchFields', () => {
     const e = flattenMetadata(sampleTree);
     const longQuery = 'enrollment'.repeat(100);
     expect(() => searchFields(longQuery, e, 5)).not.toThrow();
+  });
+
+  /** An entry whose path adds no word of its own to its piece name. */
+  const field = (piece: string, title?: string, description?: string): FieldIndexEntry => ({
+    piece,
+    path: piece,
+    name: piece,
+    ...(title && { title }),
+    ...(description && { description }),
+  });
+  const ranked = (query: string, entries: FieldIndexEntry[]) =>
+    searchFields(query, entries, 1000).entries.map((e) => e.piece);
+
+  it('ranks a whole name, then its start, then its inside, then a name the query holds, then shared words', () => {
+    const entries = [
+      field('SponsorClassOther'),
+      field('SponsorName'),
+      field('LeadSponsorName'),
+      field('SponsorNameType'),
+    ];
+    expect(ranked('SponsorName', entries)).toEqual([
+      'SponsorName',
+      'SponsorNameType',
+      'LeadSponsorName',
+      'SponsorClassOther',
+    ]);
+    expect(ranked('phase xyz sponsor', [field('SponsorClass'), field('Phase')])).toEqual([
+      'Phase',
+      'SponsorClass',
+    ]);
+  });
+
+  // The titles and descriptions of LIVE_DEFINITIONS are the registry's own.
+  describe('titles and descriptions (#253)', () => {
+    it.each([
+      ['delayed results certification', 'DispFirstSubmitDate'],
+      ['location status', 'LocationStatus'],
+      ['reference type', 'ReferenceType'],
+      ['intervention name', 'InterventionName'],
+      ["the sponsor's name", 'LeadSponsorName'],
+      ['reason a study stopped', 'WhyStopped'],
+    ])('answers %j with %s first', (query, piece) => {
+      expect(ranked(query, LIVE_DEFINITIONS)[0]).toBe(piece);
+    });
+
+    it.each([
+      ['number of participants', 'EnrollmentCount'],
+      ['termination reason', 'WhyStopped'],
+      ['publications', 'Reference'],
+    ])('finds, for %j, %s, whose name and path share no word with it', (query, piece) => {
+      expect(ranked(query, LIVE_DEFINITIONS)).toContain(piece);
+    });
+
+    it('ranks every piece first for its own name, as written and as separate words', () => {
+      const entries = [...LIVE_DEFINITIONS, ...LIVE_RECORD_PIECES.map((piece) => field(piece))];
+      for (const { piece } of entries) {
+        const words = piece.replace(/([a-z])(?=[A-Z])|([A-Z])(?=[A-Z][a-z])/g, '$1$2 ');
+        for (const query of [
+          piece,
+          piece.toLowerCase(),
+          words,
+          ` ${words.toUpperCase()} `,
+          words.replaceAll(' ', '-'),
+          words.replaceAll(' ', '_'),
+          `"${words}"`,
+        ]) {
+          expect(ranked(query, entries)[0], query).toBe(piece);
+        }
+      }
+    });
+
+    it('keeps the five tiers apart, however well a lower one scores', () => {
+      const entries = [
+        field('Sponsor'),
+        field('Other', 'Lead Sponsor'),
+        field('SomeLeadSponsorContactOfTheResponsibleParty'),
+        field('LeadSponsorContactOfTheResponsiblePartyInvestigator'),
+        field('LeadSponsor'),
+        field('Leading'),
+      ];
+      expect(ranked('LeadSponsor', entries)).toEqual([
+        'LeadSponsor',
+        'LeadSponsorContactOfTheResponsiblePartyInvestigator',
+        'SomeLeadSponsorContactOfTheResponsibleParty',
+        'Other',
+        'Sponsor',
+        'Leading',
+      ]);
+    });
+
+    it('takes each word of the query from the name, the title, or the description, never the path', () => {
+      const entries: FieldIndexEntry[] = [
+        field('Phase'),
+        { ...field('Leaf'), path: 'trialModule.phase' },
+        field('TrialPart', undefined, 'The phase it covers.'),
+        field('Part', 'Trial part', 'The phase it covers.'),
+      ];
+      // Phase is a name the query contains, so it leads whatever holds only some of the words.
+      expect(ranked('trial phase', entries)).toEqual(['TrialPart', 'Part', 'Phase', 'Leaf']);
+    });
+
+    it('ranks by the title words found, then by the share of the title they make', () => {
+      const entries = [
+        field('A1', 'Dose of the drug given to each group'),
+        field('B2', undefined, 'The dose.'),
+        field('C3', 'The Dose'),
+      ];
+      expect(ranked('dose', entries)).toEqual(['C3', 'A1', 'B2']);
+    });
+
+    it('keeps a field that matches one word of a query, however many words it has', () => {
+      const query = `dose ${Array.from({ length: 5000 }, (_, i) => `q${i}`).join(' ')}`;
+      expect(ranked(query, [field('B2', undefined, 'The dose.')])).toEqual(['B2']);
+    });
+
+    it('drops function words while another word remains', () => {
+      const entries = [
+        field('AgeUnit', undefined, 'The unit of an age.'),
+        field('Location', undefined, 'A place of care.'),
+      ];
+      for (const query of ['age', 'the age', 'age of the', 'Age of a']) {
+        expect(ranked(query, entries), query).toEqual(['AgeUnit']);
+      }
+      // Alone, they are the query.
+      expect(ranked('of', entries)).toEqual(['AgeUnit', 'Location']);
+      expect(ranked('of the', entries)).toEqual(['AgeUnit', 'Location']);
+    });
+
+    it('reads a possessive as the word it is made from', () => {
+      const entries = [
+        field('Alias', 'Sponsor alias', 'Other name(s).'),
+        field('LeadSponsorName', 'Lead Sponsor Name'),
+        field('Site', "Each site's phone"),
+      ];
+      for (const query of ["sponsor's name", 'sponsor’s name']) {
+        expect(ranked(query, entries)[0], query).toBe('LeadSponsorName');
+      }
+      expect(ranked('site phone', entries)[0]).toBe('Site');
+    });
+
+    it('ignores no letter of the query, so a name is never found by dropping an accent', () => {
+      expect(ranked('Phasé', [field('Phas'), field('Phase')])[0]).toBe('Phas');
+      expect(ranked('é', [field('Phase')])).toEqual([]);
+      expect(ranked('?!', [field('Phase', 'Phase?!', '?!')])).toEqual([]);
+    });
+  });
+
+  describe('stays linear on a caller-sized query', { timeout: 0 }, () => {
+    /** `n` characters of six-character words, no two alike. */
+    const distinctWords = (n: number) =>
+      Array.from({ length: Math.floor(n / 6) }, (_, i) =>
+        (i + 26 ** 4).toString(26).replace(/\d/g, (d) => 'qrstuvwxyz'.charAt(Number(d))),
+      ).join(' ');
+
+    it.each([
+      ...LINE_BREAK_SHAPES,
+      ['words no two alike', distinctWords],
+      ['one capital run before a digit', (n: number) => `${'Q'.repeat(n - 1)}7`],
+      ['capitals and digits in turn', (n: number) => 'Q7'.repeat(n / 2)],
+      ['possessives run together', (n: number) => "'s".repeat(n / 2)],
+      ['one long run of punctuation', (n: number) => '-'.repeat(n)],
+    ] as const)('%s', (_name, shape) => {
+      // Each shape must reach the word split and every entry: a real last word proves it did.
+      expectLinearGrowth((input) => {
+        const { entries } = searchFields(`${input} enrollment`, LIVE_DEFINITIONS, 1000);
+        if (!entries.some((e) => e.piece === 'EnrollmentCount')) {
+          throw new Error(`EnrollmentCount not found at ${input.length} chars`);
+        }
+      }, shape);
+    });
   });
 });
 
@@ -512,6 +697,36 @@ describe('nearestPieces', () => {
       },
     ];
     expect(nearestPieces('MyField', e, 3)).toEqual([]);
+  });
+
+  it('suggests the same names whatever titles and descriptions the entries carry (#253)', () => {
+    const bare = LIVE_DEFINITIONS.map(
+      ({ title: _title, description: _description, ...entry }) => entry,
+    );
+    const inputs = [
+      'SponsorName',
+      'ParticipantCount',
+      'NumberOfParticipants',
+      'TerminationReason',
+      'DelayedResults',
+      'CertificationDate',
+      'InterventionTitle',
+      'SiteStatus',
+      'EnrolmentCount',
+      'Bogus',
+    ];
+    const suggested = inputs.map((input) => nearestPieces(input, bare, 3));
+    // Some input is answered and some is not, so the comparison is not of empty lists alone.
+    expect(suggested[0]?.[0]).toBe('LeadSponsorName');
+    expect(suggested.at(-1)).toEqual([]);
+    expect(inputs.map((input) => nearestPieces(input, LIVE_DEFINITIONS, 3))).toEqual(suggested);
+
+    const loaded = bare.map((entry) => ({
+      ...entry,
+      title: inputs.join(' '),
+      description: inputs.join(' ').replace(/([a-z])(?=[A-Z])/g, '$1 '),
+    }));
+    expect(inputs.map((input) => nearestPieces(input, loaded, 3))).toEqual(suggested);
   });
 
   it('ranks the short canonical field above longer fields sharing one token (#60)', () => {

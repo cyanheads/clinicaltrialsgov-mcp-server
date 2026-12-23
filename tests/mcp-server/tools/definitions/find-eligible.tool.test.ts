@@ -32,14 +32,13 @@ vi.mock('@cyanheads/mcp-ts-core/utils', async (importOriginal) => ({
   },
 }));
 
-import {
-  conditionMatchScore,
-  findEligible,
-  placeWords,
-} from '@/mcp-server/tools/definitions/find-eligible.tool.js';
+import { findEligible, placeWords } from '@/mcp-server/tools/definitions/find-eligible.tool.js';
+import { searchStudies } from '@/mcp-server/tools/definitions/search-studies.tool.js';
+import { AREA_METADATA, areaIndex } from '../../../helpers/area-metadata.js';
 import { readMarkdown } from '../../../helpers/commonmark.js';
 import { expectLinearGrowth, LINE_BREAK_SHAPES } from '../../../helpers/cpu-timing.js';
 import { loadStudyFixture, missingLeaves } from '../../../helpers/format-parity.js';
+import { completeRecord, MARKDOWN_LOOKALIKES, misreadLines } from '../../../helpers/plain-text.js';
 
 /** The counter the statically imported tool records to (#213). */
 const ageAbove120Counter = counters.get('clinicaltrials.find_eligible.age_above_120');
@@ -82,11 +81,17 @@ const BASE_LOCATION_QUERY =
   'SEARCH[Location](Seattle AND (AREA[LocationState]"Washington" OR AREA[LocationState]MISSING) AND AREA[LocationCountry]"United States")';
 
 describe('findEligible', () => {
-  const mockService = { countStudies: vi.fn(), searchStudies: vi.fn() };
+  const mockService = {
+    countStudies: vi.fn(),
+    getAreaIndex: vi.fn(),
+    searchFits: vi.fn(),
+    searchStudies: vi.fn(),
+  };
 
   beforeEach(() => {
     vi.clearAllMocks();
     mockGetService.mockReturnValue(mockService as never);
+    mockService.searchFits.mockReturnValue(true);
     // Tests that read the funnel set their own counts.
     mockService.countStudies.mockResolvedValue(0);
   });
@@ -331,8 +336,26 @@ describe('findEligible', () => {
       await findEligible.handler(findEligible.input!.parse({ ...baseInput, sex: 'FEMALE' }), ctx);
 
       const call = mockService.searchStudies.mock.calls[0]![0];
-      expect(call.filterAdvanced).toContain('AREA[Sex]ALL OR AREA[Sex]FEMALE');
+      expect(call.filterAdvanced).toContain('(AREA[Sex]"ALL" OR AREA[Sex]FEMALE)');
     });
+
+    // Bare, ALL is "every study": the filter let a FEMALE request match male-only trials (#242).
+    it.each(['FEMALE', 'MALE'] as const)(
+      'quotes the ALL of the %s filter on the search and in the replay',
+      async (sex) => {
+        mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 0 });
+        const result = await runToolContract(findEligible, { ...baseInput, sex });
+        const filter = `(AREA[MinimumAge]RANGE[MIN, 30 years] OR AREA[MinimumAge]MISSING) AND (AREA[MaximumAge]RANGE[30 years, MAX] OR AREA[MaximumAge]MISSING) AND (AREA[Sex]"ALL" OR AREA[Sex]${sex})`;
+
+        expect(mockService.searchStudies.mock.calls[0]![0].filterAdvanced).toBe(filter);
+        expect(result.structuredContent).toMatchObject({
+          searchCriteria: { advancedFilter: filter },
+        });
+        expect(
+          readMarkdown((result.content as { text: string }[]).map((b) => b.text).join('\n')),
+        ).toContain(`advancedFilter=${filter}`);
+      },
+    );
 
     it('omits sex filter when sex is All', async () => {
       mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 0 });
@@ -398,7 +421,7 @@ describe('findEligible', () => {
       const call = mockService.searchStudies.mock.calls[0]![0];
       expect(call.filterAdvanced).toContain('AREA[HealthyVolunteers]true');
       expect(call.filterAdvanced).not.toContain('AREA[HealthyVolunteers]MISSING');
-      expect(call.filterAdvanced).toContain('(AREA[Sex]ALL OR AREA[Sex]FEMALE)');
+      expect(call.filterAdvanced).toContain('(AREA[Sex]"ALL" OR AREA[Sex]FEMALE)');
       expect(call.filterAdvanced).not.toContain('AREA[Sex]MISSING');
     });
 
@@ -505,7 +528,7 @@ describe('findEligible', () => {
       // recruitingOnly=false → no status filter applied, so none is echoed.
       expect(sc.statusFilter).toBeUndefined();
       expect(sc.conditionQuery).toBe('"Type 2 Diabetes"');
-      expect(sc.advancedFilter).toContain('(AREA[Sex]ALL OR AREA[Sex]FEMALE)');
+      expect(sc.advancedFilter).toContain('(AREA[Sex]"ALL" OR AREA[Sex]FEMALE)');
       expect(sc.advancedFilter).toContain('AREA[HealthyVolunteers]true');
     });
 
@@ -654,7 +677,7 @@ describe('findEligible', () => {
           const { notice } = await run(everyLaterHint);
 
           expect(notice).toBe(
-            'No studies found for "qqzxvw nonexistent disorder" matching the specified criteria. No study matches the condition alone, before any location, age, sex, healthy-volunteer, or status filter, so relaxing those cannot help. Add a synonym, a broader term, or a MeSH term as another conditions entry (entries are ORed), or use fewer words: an entry with spaces matches as a phrase.',
+            'No studies found for "qqzxvw nonexistent disorder" matching the specified criteria. No study matches the condition alone, before any location, age, sex, healthy-volunteer, or status filter, so relaxing those cannot help. Add a synonym, a broader term, or a MeSH term as another conditions entry (entries are ORed), or use fewer words: an entry with spaces matches as a phrase. A biomarker or treatment named in the same entry belongs in query, which is combined with conditions by AND.',
           );
         });
 
@@ -1438,6 +1461,672 @@ describe('findEligible', () => {
 
     it('declares the blank_value reason on the tool contract', () => {
       expect(findEligible.errors?.map((e) => e.reason)).toContain('blank_value');
+    });
+  });
+
+  describe('text as ClinicalTrials.gov indexes it (#243)', () => {
+    beforeEach(() => {
+      mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 0 });
+    });
+
+    // One case per kind of rewrite; query-text.test.ts holds the full table.
+    it.each([
+      ['a curly apostrophe', 'Crohn\u2019s disease', "Crohn's disease", '"Crohn\'s disease"'],
+      ['a byte order mark at the end', 'lung cancer\uFEFF', 'lung cancer', '"lung cancer"'],
+      ['a soft hyphen', 'can\u00ADcer', 'cancer', 'cancer'],
+      ['a zero-width space between words', 'lung\u200Bcancer', 'lung cancer', '"lung cancer"'],
+      ['a zero-width space after an operator word', 'ALL\u200B', 'ALL ', '"ALL "'],
+      ['an operator name', 'AREA[Cond\u00ADition]x', 'AREA[Condition]x', 'AREA[Condition]x'],
+    ])(
+      'rewrites %s in a condition for every request and the echo',
+      async (_what, given, text, sent) => {
+        const result = await runToolContract(findEligible, { ...baseInput, conditions: [given] });
+
+        expect(mockService.searchStudies.mock.calls.map(([p]) => p.queryCond)).toEqual([sent]);
+        expect(mockService.countStudies.mock.calls.map(([p]) => p.queryCond)).toEqual([
+          sent,
+          sent,
+          sent,
+        ]);
+        expect(result.structuredContent).toMatchObject({
+          searchCriteria: { conditions: [text], conditionQuery: sent },
+        });
+        expect((result.structuredContent as { notice: string }).notice).toContain(
+          `No studies found for "${text}"`,
+        );
+      },
+    );
+
+    it('rewrites city, state, and country', async () => {
+      const result = await runToolContract(findEligible, {
+        ...baseInput,
+        location: {
+          city: 'L\u2019Aquila',
+          state: 'Hawai\u02BBi',
+          country: 'Lao People\u2019s\uFEFF',
+        },
+      });
+      const sent =
+        'SEARCH[Location]("L\'Aquila" AND (AREA[LocationState]"Hawai\'i" OR AREA[LocationState]MISSING) AND AREA[LocationCountry]"Lao People\'s")';
+
+      expect(mockService.searchStudies.mock.calls[0]![0].queryLocn).toBe(sent);
+      expect(result.structuredContent).toMatchObject({ searchCriteria: { location: sent } });
+    });
+
+    // A variation selector is a mark, not a format character, so only the rewrite sees it.
+    it.each([
+      ['conditions', { conditions: ['\uFE0F'] }],
+      ['conditions', { conditions: ['ALS', '\u200B\uFE0F'] }],
+      ['location.country', { location: { country: '\uFE0F\u{E0100}' } }],
+    ])(
+      'rejects %s holding only invisible characters with no request sent',
+      async (param, overrides) => {
+        const ctx = createMockContext({ errors: findEligible.errors });
+        await expect(
+          findEligible.handler(findEligible.input!.parse({ ...baseInput, ...overrides }), ctx),
+        ).rejects.toMatchObject({ data: { reason: 'blank_value', param } });
+        expect(mockService.searchStudies).not.toHaveBeenCalled();
+      },
+    );
+
+    it('leaves a city and state of only invisible characters unset, beside location.near too', async () => {
+      const location = { city: '\uFE0F', state: '\u{E0100}\u200B', country: 'France' };
+      await runToolContract(findEligible, { ...baseInput, location });
+      const near = { lat: 48.86, lon: 2.35, radiusMi: 25 };
+      const underNear = await runToolContract(findEligible, {
+        ...baseInput,
+        location: { ...location, near },
+      });
+
+      expect(underNear.isError).toBeFalsy();
+      expect(mockService.searchStudies.mock.calls.map(([p]) => p.queryLocn)).toEqual([
+        'SEARCH[Location](AREA[LocationCountry]"France")',
+        'SEARCH[Location](AREA[LocationCountry]"France")',
+      ]);
+    });
+  });
+
+  describe('both spellings of an accented condition (#244)', () => {
+    beforeEach(() => {
+      mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 0 });
+    });
+
+    /** The one condition query of a call, asserted equal on every request and the echo. */
+    const conditionQueryOf = async (conditions: string[]) => {
+      const result = await runToolContract(findEligible, { ...baseInput, conditions });
+      const { conditionQuery } = (
+        result.structuredContent as { searchCriteria: { conditionQuery: string } }
+      ).searchCriteria;
+      const sent = [
+        ...mockService.searchStudies.mock.calls,
+        ...mockService.countStudies.mock.calls,
+      ];
+      expect(sent.map(([p]) => p.queryCond)).toEqual(Array(4).fill(conditionQuery));
+      expect(
+        readMarkdown((result.content as { text: string }[]).map((b) => b.text).join('\n')),
+      ).toContain(`conditionQuery=${conditionQuery}`);
+      return conditionQuery;
+    };
+
+    it.each([
+      [["Sjögren's syndrome"], `"Sjögren's syndrome" OR "Sjogren's syndrome"`],
+      [["Sjøgren's syndrome"], `"Sjøgren's syndrome" OR "Sjogren's syndrome"`],
+      [['Sjo\u0308gren'], 'Sjögren OR Sjogren'],
+      [
+        ['Asthma', 'Ménière disease', 'COPD'],
+        'Asthma OR "Ménière disease" OR "Meniere disease" OR COPD',
+      ],
+      // Each spelling is quoted on its own: unaccented, this one is an operator word.
+      [['ÀLL'], 'ÀLL OR "ALL"'],
+    ])('sends %j with its unaccented spelling', async (conditions, expected) => {
+      expect(await conditionQueryOf(conditions)).toBe(expected);
+    });
+
+    it.each([
+      // Already given, in either order and any case.
+      [
+        ["Sjögren's syndrome", "Sjogren's syndrome"],
+        `"Sjögren's syndrome" OR "Sjogren's syndrome"`,
+      ],
+      [
+        ["sjogren's syndrome", "Sjögren's Syndrome"],
+        `"sjogren's syndrome" OR "Sjögren's Syndrome"`,
+      ],
+      // Two entries with one unaccented spelling share it.
+      [['Sjögren', 'Sjógren'], 'Sjögren OR Sjogren OR Sjógren'],
+      // Nothing to take off: another script, a transliteration, a plain name.
+      [['β-thalassemia', '糖尿病', 'Sjoegren'], 'β-thalassemia OR 糖尿病 OR Sjoegren'],
+      // Repeats a caller sent stay as sent.
+      [['Asthma', 'Asthma'], 'Asthma OR Asthma'],
+    ])('adds nothing to %j that it already holds', async (conditions, expected) => {
+      expect(await conditionQueryOf(conditions)).toBe(expected);
+    });
+
+    it('sends an expression as written and names its accented word in the notice', async () => {
+      const result = await runToolContract(findEligible, {
+        ...baseInput,
+        conditions: ['AREA[Condition]Sjögren', 'Ménière'],
+      });
+      const { notice } = result.structuredContent as { notice: string };
+
+      expect(mockService.searchStudies.mock.calls[0]![0].queryCond).toBe(
+        'AREA[Condition]Sjögren OR Ménière OR Meniere',
+      );
+      expect(notice).toContain(
+        'ClinicalTrials.gov can match different studies for a word written with and without its accents, and only one spelling was sent: "Sjögren", not "Sjogren", in conditions. Add the entry again in the other spelling to cover both.',
+      );
+      expect(
+        readMarkdown((result.content as { text: string }[]).map((b) => b.text).join('\n')),
+      ).toContain('Add the entry again in the other spelling to cover both.');
+    });
+
+    it.each([[['AREA[Condition]Sjögren', 'Sjogren']], [["Sjögren's syndrome"]], [['Asthma']]])(
+      'gives %j no notice about spelling',
+      async (conditions) => {
+        const result = await runToolContract(findEligible, { ...baseInput, conditions });
+        expect((result.structuredContent as { notice: string }).notice).not.toContain('accents');
+      },
+    );
+
+    describe('when the added spellings do not fit in one request', () => {
+      const conditions = ["Sjögren's syndrome", 'Ménière disease', 'AREA[Condition]Behçet'];
+      const LEFT_OUT =
+        'ClinicalTrials.gov can match different studies for a name written with and without its accents, and only the spellings given were searched: with the unaccented ones added, the request would be longer than ClinicalTrials.gov accepts. Split conditions across several calls to search both.';
+
+      beforeEach(() => {
+        mockService.searchFits.mockReturnValue(false);
+      });
+
+      it('leaves every one out, still answers, and says so once', async () => {
+        const result = await runToolContract(findEligible, { ...baseInput, conditions });
+        const expected = `"Sjögren's syndrome" OR "Ménière disease" OR AREA[Condition]Behçet`;
+
+        expect(result.isError).toBeFalsy();
+        expect(mockService.searchStudies.mock.calls.map(([p]) => p.queryCond)).toEqual([expected]);
+        expect(mockService.countStudies.mock.calls.map(([p]) => p.queryCond)).toEqual([
+          expected,
+          expected,
+          expected,
+        ]);
+        const { notice, searchCriteria } = result.structuredContent as {
+          notice: string;
+          searchCriteria: { conditionQuery: string };
+        };
+        expect(searchCriteria.conditionQuery).toBe(expected);
+        expect(notice.endsWith(LEFT_OUT)).toBe(true);
+        expect(notice.split('accents')).toHaveLength(2);
+        expect(
+          readMarkdown((result.content as { text: string }[]).map((b) => b.text).join('\n')),
+        ).toContain(LEFT_OUT);
+      });
+
+      it('measures the search itself, the longest request of the call, with the spellings in it', async () => {
+        await runToolContract(findEligible, { ...baseInput, sex: 'FEMALE', conditions });
+        const [search] = mockService.searchStudies.mock.calls[0]!;
+
+        expect(mockService.searchFits.mock.calls).toEqual([
+          [
+            {
+              ...search,
+              queryCond: `"Sjögren's syndrome" OR "Sjogren's syndrome" OR "Ménière disease" OR "Meniere disease" OR AREA[Condition]Behçet`,
+            },
+          ],
+        ]);
+      });
+
+      it('does not measure a list with nothing to add', async () => {
+        await runToolContract(findEligible, { ...baseInput, conditions: ['Asthma'] });
+        expect(mockService.searchFits).not.toHaveBeenCalled();
+      });
+
+      it('follows the candidate caveat and precedes the radius cap', async () => {
+        mockService.searchStudies.mockResolvedValue({ studies: [{}], totalCount: 1 });
+        const result = await runToolContract(findEligible, {
+          ...baseInput,
+          conditions,
+          location: { country: 'France', near: { lat: 48.86, lon: 2.35, radiusMi: 20_000 } },
+        });
+        const { notice } = result.structuredContent as { notice: string };
+
+        expect(
+          notice.startsWith(`${CANDIDATE_NOTICE} ${LEFT_OUT} location.near.radiusMi 20000`),
+        ).toBe(true);
+      });
+    });
+  });
+
+  describe('a date no calendar has in a condition (#246)', () => {
+    it.each([
+      ['AREA[StartDate]RANGE[2024-13-01,MAX]', '2024-13-01'],
+      ['AREA[StartDate]RANGE[MIN,31/12/2024]', '31/12/2024'],
+    ])('rejects %s before any request, naming the date', async (condition, value) => {
+      const result = await runToolContract(findEligible, {
+        ...baseInput,
+        conditions: ['Asthma', condition],
+      });
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'query_parse_error', param: 'conditions', value } },
+      });
+      expect((result.content as { text: string }[])[0]!.text).toContain(`\`${value}\``);
+      expect(mockGetService).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['AREA[StartDate]RANGE[2024-04-01,2024-04-31]'],
+      ['AREA[EnrollmentCount]RANGE[2024,2025]'],
+    ])('sends %s as written', async (condition) => {
+      mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 0 });
+      await runToolContract(findEligible, { ...baseInput, conditions: [condition] });
+      expect(mockService.searchStudies.mock.calls[0]![0].queryCond).toBe(condition);
+    });
+  });
+
+  describe('query, ANDed with the conditions (#250)', () => {
+    const lungCancer = { ...baseInput, conditions: ['non-small cell lung cancer'] };
+    const NONE_FOUND =
+      'No studies found for "non-small cell lung cancer" with query "KRAS G12C" matching the specified criteria.';
+
+    /**
+     * One call's two surfaces, its counts answered in turn. `counts` holds the
+     * number each count returns, or an Error it rejects with.
+     */
+    const run = async (
+      input: Record<string, unknown>,
+      { counts = [], candidates = 0 }: { candidates?: number; counts?: (Error | number)[] } = {},
+    ) => {
+      mockService.searchStudies.mockResolvedValue({
+        studies: Array.from({ length: candidates }, () => ({})),
+        totalCount: candidates,
+      });
+      for (const count of counts) {
+        if (typeof count === 'number') mockService.countStudies.mockResolvedValueOnce(count);
+        else mockService.countStudies.mockRejectedValueOnce(count);
+      }
+      const result = await runToolContract(findEligible, { ...lungCancer, ...input });
+      const text = (result.content as { text: string }[]).map((b) => b.text).join('\n');
+      const structured = result.structuredContent as {
+        error?: { data: Record<string, unknown>; message: string };
+        funnel: Record<string, unknown>;
+        notice: string;
+        searchCriteria: Record<string, unknown>;
+      };
+      return { ...structured, isError: result.isError, text, seen: readMarkdown(text) };
+    };
+    const search = () => mockService.searchStudies.mock.calls[0]![0];
+    const counts = () => mockService.countStudies.mock.calls.map(([params]) => params);
+    const failed = new Error('a count failed');
+
+    beforeEach(() => {
+      mockService.getAreaIndex.mockResolvedValue(undefined);
+    });
+
+    it('sends the text on the search and on every count after the condition one', async () => {
+      await run({ query: 'KRAS G12C' });
+
+      expect(search()).toMatchObject({
+        queryCond: '"non-small cell lung cancer"',
+        queryTerm: 'KRAS G12C',
+      });
+      const condition = {
+        queryCond: '"non-small cell lung cancer"',
+        includeUnknownEnrollment: true,
+      };
+      const location = { ...condition, queryTerm: 'KRAS G12C', queryLocn: BASE_LOCATION_QUERY };
+      expect(counts()).toStrictEqual([
+        condition,
+        { ...condition, queryTerm: 'KRAS G12C' },
+        location,
+        { ...location, filterOverallStatus: ['RECRUITING'] },
+      ]);
+    });
+
+    it.each([[{}], [{ query: '' }]])(
+      'sends no query and no count for it when the call has %j',
+      async (input) => {
+        const { funnel, isError, searchCriteria, text } = await run(input, {
+          counts: [8195, 900, 90],
+          candidates: 3,
+        });
+
+        expect(isError).toBeFalsy();
+        for (const params of [search(), ...counts()])
+          expect(params).not.toHaveProperty('queryTerm');
+        expect(counts()).toHaveLength(3);
+        expect(funnel).toEqual({
+          conditionMatched: 8195,
+          locationMatched: 900,
+          statusMatched: 90,
+          demographicsMatched: 3,
+        });
+        expect(searchCriteria).not.toHaveProperty('query');
+        expect(text).not.toMatch(/query=/);
+        expect(text).toContain(
+          '**Funnel:** 8195 condition → 900 + location → 90 + status → 3 + age/sex',
+        );
+      },
+    );
+
+    it('counts the condition with the query as its own funnel stage, on both surfaces', async () => {
+      const { funnel, text } = await run(
+        { query: 'KRAS G12C' },
+        { counts: [8195, 133, 24, 11], candidates: 10 },
+      );
+
+      expect(funnel).toEqual({
+        conditionMatched: 8195,
+        queryMatched: 133,
+        locationMatched: 24,
+        statusMatched: 11,
+        demographicsMatched: 10,
+      });
+      expect(text).toContain(
+        '**Funnel:** 8195 condition → 133 + query → 24 + location → 11 + status → 10 + age/sex',
+      );
+    });
+
+    it('echoes the text as sent in searchCriteria and on the replay line', async () => {
+      const query = 'KRAS_G12C* OR "HER2[2+]"';
+      const { searchCriteria, seen } = await run({ query });
+
+      expect(search().queryTerm).toBe(query);
+      expect(searchCriteria.query).toBe(query);
+      expect(seen).toContain(
+        `conditionQuery="non-small cell lung cancer" | query=${query} | locationQuery=`,
+      );
+    });
+
+    describe('prepared as clinicaltrials_search_studies prepares its query', () => {
+      it.each([
+        ['a curly apostrophe', 'Crohn\u2019s', "Crohn's"],
+        ['an invisible character in a phrase', '"KRAS\uFEFF G12C"', '"KRAS G12C"'],
+        ['ALL as a value of the sex field', 'AREA[Sex]ALL', 'AREA[Sex]"ALL"'],
+        ['an operator and double quotes, as written', 'NOT "KRAS G12C"', 'NOT "KRAS G12C"'],
+      ])('sends %s', async (_what, given, sent) => {
+        const { searchCriteria } = await run({ query: given });
+        expect(search().queryTerm).toBe(sent);
+        expect(searchCriteria.query).toBe(sent);
+      });
+
+      it('corrects the case of an AREA[] name, and of none in conditions', async () => {
+        mockService.getAreaIndex.mockResolvedValue(areaIndex());
+        const { searchCriteria } = await run({
+          conditions: ['AREA[condition]melanoma'],
+          query: 'AREA[overallstatus]RECRUITING',
+        });
+
+        expect(search()).toMatchObject({
+          queryCond: 'AREA[condition]melanoma',
+          queryTerm: 'AREA[OverallStatus]RECRUITING',
+        });
+        expect(searchCriteria).toMatchObject({
+          conditionQuery: 'AREA[condition]melanoma',
+          query: 'AREA[OverallStatus]RECRUITING',
+        });
+      });
+
+      it('asks for the AREA index only when the query holds an AREA[] name', async () => {
+        await run({ conditions: ['AREA[condition]melanoma'], query: 'KRAS G12C' });
+        await run({ conditions: ['AREA[condition]melanoma'] });
+        expect(mockService.getAreaIndex).not.toHaveBeenCalled();
+      });
+
+      it.each(['   ', '\n\t', '\u200B', '\uFEFF\uFE0F'])(
+        'refuses %j as blank with no request sent',
+        async (query) => {
+          const { error, isError } = await run({ query });
+
+          expect(isError).toBe(true);
+          expect(error?.data).toMatchObject({ reason: 'blank_value', param: 'query' });
+          expect(error?.message).toContain("Parameter 'query' was supplied with a blank value");
+          // Quotes are sent in query, so the sentence on conditions does not apply.
+          expect(error?.message).not.toContain('stripped');
+          expect(mockGetService).not.toHaveBeenCalled();
+        },
+      );
+
+      it('refuses a date no calendar has, naming the parameter', async () => {
+        const { error, text } = await run({
+          query: 'AREA[StartDate]RANGE[2024-13-01,MAX]',
+        });
+
+        expect(error?.data).toMatchObject({
+          reason: 'query_parse_error',
+          param: 'query',
+          value: '2024-13-01',
+        });
+        expect(text).toContain('`2024-13-01`');
+        expect(mockGetService).not.toHaveBeenCalled();
+      });
+    });
+
+    describe('accents (#244)', () => {
+      const lead =
+        'ClinicalTrials.gov can match different studies for a word written with and without its accents, and only one spelling was sent: ';
+
+      it('advises OR for a word in query, which is sent as written', async () => {
+        const { notice } = await run({ query: 'Ménière' });
+        expect(search().queryTerm).toBe('Ménière');
+        expect(
+          notice.endsWith(
+            `${lead}"Ménière", not "Meniere", in query. Join the two spellings with OR to cover both.`,
+          ),
+        ).toBe(true);
+      });
+
+      it('gives each parameter its own advice', async () => {
+        const { notice } = await run({ conditions: ['AREA[Condition]Sjögren'], query: 'Ménière' });
+        expect(notice).toContain(
+          `${lead}"Sjögren", not "Sjogren", in conditions. Add the entry again in the other spelling to cover both. ${lead}"Ménière", not "Meniere", in query. Join the two spellings with OR to cover both.`,
+        );
+      });
+
+      it('measures the query in the request the added spellings must fit', async () => {
+        mockService.searchFits.mockReturnValue(false);
+        const { notice } = await run({ conditions: ['Sjögren'], query: 'KRAS G12C' });
+
+        expect(mockService.searchFits.mock.calls).toEqual([
+          [{ ...search(), queryCond: 'Sjögren OR Sjogren' }],
+        ]);
+        expect(search()).toMatchObject({ queryCond: 'Sjögren', queryTerm: 'KRAS G12C' });
+        expect(notice).toContain(
+          'Split conditions across several calls or shorten query to search both.',
+        );
+      });
+    });
+
+    // Text of only NCT IDs makes ClinicalTrials.gov ignore the rest of the
+    // request, so a patient was offered a study none of the filters admit.
+    describe('NCT IDs stay under the other filters', () => {
+      it.each([
+        [{ query: 'NCT00000104' }, '"non-small cell lung cancer"', '(NCT00000104)'],
+        [
+          { query: 'nct00000104, NCT00000102' },
+          '"non-small cell lung cancer"',
+          '(nct00000104, NCT00000102)',
+        ],
+        [{ conditions: ['NCT00000102'] }, '(NCT00000102)', undefined],
+        [{ conditions: ['"NCT00000102"'] }, '(NCT00000102)', undefined],
+        [{ conditions: ['NCT00000102,NCT00000104'] }, '(NCT00000102,NCT00000104)', undefined],
+        [{ conditions: ['NCT00000102'], query: 'NCT00000104' }, '(NCT00000102)', '(NCT00000104)'],
+        // Upstream applies the filters beside each of these already.
+        [{ conditions: ['NCT00000102 NCT00000104'] }, '"NCT00000102 NCT00000104"', undefined],
+        [{ conditions: ['NCT00000102', 'NCT00000104'] }, 'NCT00000102 OR NCT00000104', undefined],
+        [{ conditions: ['NCT00000102', 'melanoma'] }, 'NCT00000102 OR melanoma', undefined],
+        [{ conditions: ['(NCT00000102)'] }, '(NCT00000102)', undefined],
+        [{ query: 'NCT00000104 OR KRAS' }, '"non-small cell lung cancer"', 'NCT00000104 OR KRAS'],
+      ])('sends %j as %s and %s on every request', async (input, queryCond, queryTerm) => {
+        const { searchCriteria } = await run(input);
+
+        const sent = [search(), ...counts()];
+        expect(sent.map((params) => params.queryCond)).toEqual(sent.map(() => queryCond));
+        expect(search().queryTerm).toBe(queryTerm);
+        expect(searchCriteria.conditionQuery).toBe(queryCond);
+        expect(searchCriteria.query).toBe(queryTerm);
+      });
+
+      it('replays through clinicaltrials_search_studies as the same bound search', async () => {
+        const { searchCriteria } = await run({ conditions: ['NCT00000102'], query: 'NCT00000104' });
+        const { queryCond, queryTerm, queryLocn, filterAdvanced } = search();
+        mockService.searchStudies.mockClear();
+        mockGetService.mockReturnValue({ ...mockService, maxPageSize: 200 } as never);
+        const replay = await runToolContract(searchStudies, {
+          conditionQuery: searchCriteria.conditionQuery,
+          query: searchCriteria.query,
+          locationQuery: searchCriteria.location,
+          statusFilter: searchCriteria.statusFilter,
+          advancedFilter: searchCriteria.advancedFilter,
+          includeUnknownEnrollment: true,
+        } as never);
+
+        expect(search()).toMatchObject({
+          queryCond,
+          queryTerm,
+          queryLocn,
+          filterAdvanced,
+          filterOverallStatus: ['RECRUITING'],
+        });
+        expect((replay.structuredContent as { notice: string }).notice).not.toContain(
+          'ignoring every other filter',
+        );
+      });
+    });
+
+    describe('notices', () => {
+      it.each([
+        [
+          'the condition stage',
+          [0, 0, 0, 0],
+          'No study matches the condition alone, before query or any location, age, sex, healthy-volunteer, or status filter, so relaxing those cannot help. Add a synonym, a broader term, or a MeSH term as another conditions entry (entries are ORed), or use fewer words: an entry with spaces matches as a phrase.',
+        ],
+        [
+          'the query stage',
+          [8195, 0, 0, 0],
+          '8195 studies match the condition, but none also match query. Try another name in query, join alternatives there with OR, or omit query.',
+        ],
+        [
+          'the query stage, from one study',
+          [1, 0, 0, 0],
+          '1 study matches the condition, but it does not also match query. Try another name in query, join alternatives there with OR, or omit query.',
+        ],
+        [
+          'the location stage',
+          [8195, 133, 0, 0],
+          "133 studies match condition + query, but none are in the specified location. Remove city/state to search the whole country, or replace them with location.near — the patient's coordinates and a radiusMi, default 50 — to match sites by distance.",
+        ],
+        [
+          'the status stage',
+          [8195, 133, 24, 0],
+          '24 studies match condition + query + location, but none are recruiting. Set recruitingOnly=false to include other study statuses.',
+        ],
+        [
+          'the demographics stage',
+          [8195, 133, 24, 11],
+          '11 studies match condition + query + location + status, but none pass the age/sex filters.',
+        ],
+      ])('names %s', async (_stage, stageCounts, guidance) => {
+        const { notice, seen } = await run({ query: 'KRAS G12C' }, { counts: stageCounts });
+        expect(notice).toBe(`${NONE_FOUND} ${guidance}`);
+        expect(seen).toContain(notice);
+      });
+
+      it('names no status in the demographics stage when none was asked for', async () => {
+        const { notice } = await run(
+          { query: 'KRAS G12C', recruitingOnly: false },
+          { counts: [8195, 133, 24] },
+        );
+        expect(notice).toBe(
+          `${NONE_FOUND} 24 studies match condition + query + location, but none pass the age/sex filters.`,
+        );
+      });
+
+      it('lists queryMatched among the missing counts, and says so in place of blaming query', async () => {
+        const { funnel, notice, text } = await run(
+          { query: 'KRAS G12C' },
+          { counts: [8195, failed] },
+        );
+
+        expect(funnel).toEqual({ conditionMatched: 8195, demographicsMatched: 0 });
+        expect(counts()).toHaveLength(2);
+        expect(notice).toBe(
+          `${NONE_FOUND} 8195 studies match the condition. The funnel counts queryMatched, locationMatched, and statusMatched are missing: a count request failed after the search was answered. Repeat the call to see which filter removed every study.`,
+        );
+        expect(text).toContain('**Funnel:** 8195 condition → location not counted → 0 + age/sex');
+      });
+
+      it('gives the query count as the last one obtained', async () => {
+        const { funnel, notice, text } = await run(
+          { query: 'KRAS G12C' },
+          { counts: [8195, 133, failed] },
+        );
+
+        expect(funnel).toEqual({
+          conditionMatched: 8195,
+          queryMatched: 133,
+          demographicsMatched: 0,
+        });
+        expect(notice).toContain(
+          '133 studies match condition + query. The funnel counts locationMatched and statusMatched are missing',
+        );
+        expect(text).toContain(
+          '**Funnel:** 8195 condition → 133 + query → location not counted → 0 + age/sex',
+        );
+      });
+
+      it('says what a match on query does and does not mean, once, above the candidates', async () => {
+        const { notice, seen } = await run(
+          { query: 'KRAS G12C', sex: 'FEMALE' },
+          { counts: [8195, 133, 24, 11], candidates: 10 },
+        );
+
+        expect(notice).toBe(
+          'Candidates are matched on age, sex, location, recruitment status, a fuzzy condition search, and a text match on query only. Inclusion/exclusion criteria were not checked against the patient, and a candidate can exclude the requested condition or name what query asks for in order to exclude it. Review each with clinicaltrials_get_study_record (nctId) before treating it as a match.',
+        );
+        expect(seen.split(notice)).toHaveLength(2);
+      });
+
+      const HINT =
+        'A biomarker or treatment named in the same entry belongs in query, which is combined with conditions by AND.';
+
+      it.each([
+        [['KRAS G12C non-small cell lung cancer'], true],
+        [['melanoma', 'KRAS G12C melanoma'], true],
+        [['melanoma'], false],
+        [[' "melanoma" '], false],
+        [['AREA[Condition]melanoma'], false],
+      ])('offers query for %j: %s', async (conditions, offered) => {
+        const { notice } = await run({ conditions }, { counts: [0, 0, 0] });
+        expect(notice.endsWith(HINT)).toBe(offered);
+        expect(notice.includes('query')).toBe(offered);
+      });
+
+      it('does not offer query to a call that has it', async () => {
+        const { notice } = await run({ query: 'KRAS G12C' }, { counts: [0, 0, 0, 0] });
+        expect(notice).not.toContain(HINT);
+      });
+    });
+
+    it('says in its description where the text is matched and that it decides nothing', () => {
+      const { description } = findEligible.input!.shape.query;
+      expect(description).toContain(
+        'titles, summary, conditions, keywords, interventions, and outcomes',
+      );
+      expect(description).toContain('not in its eligibility criteria');
+      expect(description).toContain('AREA[EligibilityCriteria](KRAS G12C)');
+      expect(description).toContain('in order to exclude it');
+      expect(description).toContain('a bracket anywhere else fails unless quoted');
+    });
+
+    it.each([
+      ['field_invalid', 'A conditions entry or query carries'],
+      ['enum_invalid', 'A conditions entry or query carries'],
+      ['query_parse_error', 'A conditions entry or query uses syntax'],
+      ['request_too_long', 'The conditions list, query, or location'],
+      ['blank_value', 'when query was supplied as only whitespace'],
+    ])('names query under %s', (reason, clause) => {
+      const declared = findEligible.errors?.find((e) => e.reason === reason);
+      expect(declared?.when).toContain(clause);
     });
   });
 
@@ -2285,6 +2974,165 @@ describe('findEligible', () => {
     });
   });
 
+  describe('registry text reads back as structuredContent holds it (#248)', () => {
+    type Result = Awaited<ReturnType<typeof findEligible.handler>>;
+    /** Requested by country, and by distance from the patient. */
+    const LOCATIONS = [
+      ['location', { country: 'South Korea' }],
+      [
+        'location.near',
+        { country: 'South Korea', near: { lat: 37.57, lon: 126.98, radiusMi: 50 } },
+      ],
+    ] as const;
+    const run = async (study: Record<string, unknown>, location: Record<string, unknown>) => {
+      mockService.searchStudies.mockResolvedValue({
+        studies: [structuredClone(study)],
+        totalCount: 1,
+      });
+      const ctx = createMockContext({ errors: findEligible.errors });
+      return findEligible.handler(findEligible.input!.parse({ ...baseInput, location }), ctx);
+    };
+    const textOf = (result: Result) => (findEligible.format!(result)[0] as { text: string }).text;
+    /**
+     * Lines of a returned candidate that read back changed. The candidate is
+     * taken as the handler bounded it: a placeholder in place of a country would
+     * change which sites match.
+     */
+    const misreadCandidate = (result: Result) =>
+      misreadLines(result.studies[0]!, (study) => textOf({ ...result, studies: [study] }));
+
+    it.each(
+      LOCATIONS.flatMap(([mode, location]) =>
+        ['nct03722472', 'nct06323538', 'nct07062965'].map(
+          (fixture) => [mode, fixture, location] as const,
+        ),
+      ),
+    )(
+      'reads every plain value of a real candidate back unchanged (%s, %s)',
+      async (_mode, fixture, location) => {
+        const result = await run(loadStudyFixture(fixture), location);
+        expect(await misreadCandidate(result)).toEqual([]);
+        // This study's sites in Seoul register a state with brackets in it.
+        if (fixture === 'nct07062965')
+          expect(textOf(result)).toContain(
+            'Samsung Medical Center, Seoul, Seoul-teukbyeolsi \\[seoul\\], South Korea [RECRUITING]',
+          );
+      },
+    );
+
+    it.each(
+      LOCATIONS.flatMap(([mode, location]) =>
+        MARKDOWN_LOOKALIKES.map((value, offset) => [mode, value, offset, location] as const),
+      ),
+    )(
+      'reads every plain field it renders back unchanged (%s, %j leading)',
+      async (_mode, _value, offset, location) => {
+        const { markup, record } = completeRecord(offset);
+        const result = await run(record, location);
+        expect(await misreadCandidate(result)).toEqual([]);
+        // The registry's own escapes reach the text as they came.
+        expect(textOf(result)).toContain(
+          `  Summary: ${markup.get('protocolSection.descriptionModule.briefSummary')}\n`,
+        );
+        // structuredContent holds every value as it came; only the site's
+        // coordinates, requested to measure distances, are not returned.
+        const { contactsLocationsModule, ...modules } = record.protocolSection as {
+          contactsLocationsModule: { locations: Array<Record<string, unknown>> };
+        };
+        const [{ geoPoint: _geoPoint, ...site }] = contactsLocationsModule.locations as [
+          Record<string, unknown>,
+        ];
+        expect(result.studies[0]).toMatchObject({
+          ...record,
+          protocolSection: {
+            ...modules,
+            contactsLocationsModule: { ...contactsLocationsModule, locations: [site] },
+          },
+        });
+      },
+    );
+
+    it('escapes each value of a candidate, never what joins them', async () => {
+      const study = {
+        protocolSection: {
+          identificationModule: { nctId: 'NCT07062965', briefTitle: '>= 2 *lines* of care' },
+          statusModule: { overallStatus: 'RECRUITING' },
+          designModule: { phases: ['PHASE2', 'PHASE3'], enrollmentInfo: { count: 80 } },
+          sponsorCollaboratorsModule: { leadSponsor: { name: 'Sponsor [EU]' } },
+          conditionsModule: { conditions: ['# HER2*', 'B_'] },
+          armsInterventionsModule: {
+            interventions: [{ name: 'CYP2C19*2, CYP2C19*17' }, { name: '[18F]FDG' }],
+          },
+          descriptionModule: { briefSummary: 'Dose \\> 5 \\*mg\\*\n\n* one\n* two' },
+          eligibilityModule: { minimumAge: '18 *Years*', maximumAge: '_65_ Years', sex: 'ALL' },
+          contactsLocationsModule: {
+            centralContacts: [{ name: 'Dr. *A*', email: 'a_b_@x.org' }, { name: 'Lee [PI]' }],
+            locations: [
+              {
+                facility: '1. Clinic *A*',
+                city: 'Seoul',
+                state: 'Seoul-teukbyeolsi [seoul]',
+                country: 'South Korea',
+                status: 'RECRUITING',
+                contacts: [{ name: 'Kim *B*', role: 'CONTACT' }],
+              },
+            ],
+          },
+        },
+      };
+      const result = await run(study, { country: 'South Korea' });
+      expect(result.studies).toStrictEqual([study]);
+      expect(textOf(result).split('\n').slice(2)).toEqual([
+        '**NCT07062965**: \\>= 2 \\*lines\\* of care [RECRUITING]',
+        '  PHASE2/PHASE3 | N=80 | Sponsor \\[EU\\] | \\# HER2\\*, B\\_',
+        '  Interventions: CYP2C19\\*2, CYP2C19\\*17, \\[18F\\]FDG',
+        '  Summary: Dose \\> 5 \\*mg\\*',
+        '',
+        '* one',
+        '* two',
+        '  Demographic criteria: Age: 18 \\*Years\\*–\\_65\\_ Years | Sex: ALL',
+        '  Locations:',
+        '    - 1\\. Clinic \\*A\\*, Seoul, Seoul-teukbyeolsi \\[seoul\\], South Korea [RECRUITING]',
+        '      Contact: Kim \\*B\\* | CONTACT',
+        '  Contact: Dr. \\*A\\*, a_b\\_@x.org | Lee \\[PI\\]',
+      ]);
+    });
+
+    it.each([
+      [{ minimumAge: '*18* Years' }, 'Age: ≥\\*18\\* Years'],
+      [{ maximumAge: '*65* Years' }, 'Age: ≤\\*65\\* Years'],
+    ])('escapes a single age limit (%j)', async (eligibilityModule, line) => {
+      const study = {
+        protocolSection: { identificationModule: { nctId: 'NCT12345678' }, eligibilityModule },
+      };
+      expect(textOf(await run(study, { country: 'South Korea' }))).toContain(
+        `  Demographic criteria: ${line}`,
+      );
+    });
+
+    it('folds a line break before it escapes, leaving no stray backslash', async () => {
+      const study = {
+        protocolSection: {
+          identificationModule: { nctId: 'NCT12345678', briefTitle: 'Arm A\r\n# x' },
+          conditionsModule: { conditions: ['Asthma\n- y'] },
+          armsInterventionsModule: { interventions: [{ name: 'Drug\n> z' }] },
+          contactsLocationsModule: { locations: [{ facility: 'Clinic\r1. w' }] },
+        },
+      };
+      expect(
+        textOf(await run(study, { country: 'South Korea' }))
+          .split('\n')
+          .slice(2),
+      ).toEqual([
+        '**NCT12345678**: Arm A # x []',
+        '  Asthma - y',
+        '  Interventions: Drug > z',
+        '  Locations:',
+        '    - Clinic 1. w',
+      ]);
+    });
+  });
+
   describe('site contacts (#202)', () => {
     const swedish = {
       facility: 'Swedish Medical Center-First Hill',
@@ -2835,17 +3683,10 @@ describe('findEligible', () => {
   });
 
   // The main search and funnel counts go upstream one after another,
-  // main search first, so once one fails the call sends nothing further and
-  // fails with that request's error (#176). The counts stay mandatory.
+  // main search first, so once one fails the call sends nothing further (#176).
+  // A failed search ends the call with its error; a failed count costs the
+  // funnel its own number and the ones after it, never the candidates (#237).
   describe('upstream request sequence (#176)', () => {
-    const fieldInvalid = () =>
-      validationError('Error parsing query in Conditions or disease: Unknown area name: `FooBar`', {
-        reason: 'field_invalid',
-      });
-    const tooLong = () =>
-      validationError('ClinicalTrials.gov rejected the request as too long (HTTP 414).', {
-        reason: 'request_too_long',
-      });
     const limited = () =>
       rateLimited('Rate limited by ClinicalTrials.gov after 3 retries', { reason: 'rate_limited' });
 
@@ -2869,57 +3710,333 @@ describe('findEligible', () => {
       }
     }
 
-    it.each([
-      {
-        failing: 'the main search',
-        reason: 'field_invalid',
-        counts: 0,
-        arrange: () => mockService.searchStudies.mockRejectedValue(fieldInvalid()),
-      },
-      {
-        failing: 'the condition-only count',
-        reason: 'request_too_long',
-        counts: 1,
-        arrange: () => {
-          mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 0 });
-          mockService.countStudies.mockRejectedValueOnce(tooLong());
+    it('fails with the error of the main search and asks for nothing after it', async () => {
+      mockService.searchStudies.mockRejectedValue(
+        validationError(
+          'Error parsing query in Conditions or disease: Unknown area name: `FooBar`',
+          { reason: 'field_invalid' },
+        ),
+      );
+      const result = await runToolContract(findEligible, baseInput);
+
+      expect(result.isError).toBe(true);
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'field_invalid' } },
+      });
+      expect(mockService.searchStudies).toHaveBeenCalledTimes(1);
+      expect(mockService.countStudies).not.toHaveBeenCalled();
+    });
+
+    describe('a count that fails after the search was answered (#237)', () => {
+      const UNAFFECTED = 'The candidates and totalCount are not affected.';
+      const STILL_EMPTY = 'The empty result is not affected.';
+      const REPEAT = 'Repeat the call to see which filter removed every study.';
+      const ALL_MISSING =
+        'The funnel counts conditionMatched, locationMatched, and statusMatched are missing: a count request failed after the search was answered.';
+      const TWO_MISSING =
+        'The funnel counts locationMatched and statusMatched are missing: a count request failed after the search was answered.';
+      const STATUS_MISSING =
+        'The funnel count statusMatched is missing: a count request failed after the search was answered.';
+      const NONE_FOUND = 'No studies found for "Type 2 Diabetes" matching the specified criteria.';
+
+      /** The call's two surfaces after `counts` are answered and the next count fails. */
+      const failAfter = async (
+        counts: number[],
+        candidates: number,
+        overrides: Record<string, unknown> = {},
+      ) => {
+        mockService.searchStudies.mockResolvedValue({
+          studies: Array.from({ length: candidates }, () => ({})),
+          totalCount: candidates,
+        });
+        for (const count of counts) mockService.countStudies.mockResolvedValueOnce(count);
+        mockService.countStudies.mockRejectedValueOnce(limited());
+        const result = await runToolContract(findEligible, { ...baseInput, ...overrides });
+        expect(result.isError).toBeFalsy();
+        // Nothing is asked for after the count that failed.
+        expect(mockService.countStudies).toHaveBeenCalledTimes(counts.length + 1);
+        const text = (result.content as { text: string }[]).map((b) => b.text).join('\n');
+        const structured = result.structuredContent as {
+          funnel: Record<string, unknown>;
+          notice: string;
+          studies: unknown[];
+          totalCount: number;
+        };
+        expect(structured.studies).toHaveLength(candidates);
+        expect(structured.totalCount).toBe(candidates);
+        expect(readMarkdown(text)).toContain(structured.notice);
+        return { ...structured, text };
+      };
+
+      it.each([
+        {
+          counts: [],
+          funnel: {},
+          missing: ALL_MISSING,
+          line: 'condition not counted → location not counted → 3 + age/sex',
         },
-      },
-      {
-        failing: 'the condition + location count',
-        reason: 'rate_limited',
-        counts: 2,
-        arrange: () => {
-          mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 0 });
-          mockService.countStudies.mockResolvedValueOnce(298).mockRejectedValueOnce(limited());
+        {
+          counts: [298],
+          funnel: { conditionMatched: 298 },
+          missing: TWO_MISSING,
+          line: '298 condition → location not counted → 3 + age/sex',
         },
-      },
-      {
-        failing: 'the status count',
-        reason: 'rate_limited',
-        counts: 3,
-        arrange: () => {
-          mockService.searchStudies.mockResolvedValue({ studies: [{}], totalCount: 1 });
-          mockService.countStudies
-            .mockResolvedValueOnce(298)
-            .mockResolvedValueOnce(47)
-            .mockRejectedValueOnce(limited());
+        {
+          counts: [298, 47],
+          funnel: { conditionMatched: 298, locationMatched: 47 },
+          missing: STATUS_MISSING,
+          line: '298 condition → 47 + location → 3 + age/sex',
         },
-      },
-    ])(
-      'fails with the error of $failing and asks for nothing after it',
-      async ({ arrange, reason, counts }) => {
-        arrange();
-        const result = await runToolContract(findEligible, baseInput);
+      ])(
+        'keeps the candidates and names the counts missing after $counts',
+        async ({ counts, funnel, missing, line }) => {
+          const answer = await failAfter(counts, 3);
+
+          expect(answer.funnel).toEqual({ ...funnel, demographicsMatched: 3 });
+          expect(answer.notice).toBe(`${CANDIDATE_NOTICE} ${missing} ${UNAFFECTED}`);
+          expect(answer.text).toContain(`**Funnel:** ${line}`);
+        },
+      );
+
+      it.each([
+        [[], `${NONE_FOUND} ${ALL_MISSING} ${REPEAT}`],
+        [[298], `${NONE_FOUND} 298 studies match the condition. ${TWO_MISSING} ${REPEAT}`],
+        [[1], `${NONE_FOUND} 1 study matches the condition. ${TWO_MISSING} ${REPEAT}`],
+        [
+          [298, 47],
+          `${NONE_FOUND} 47 studies match condition + location. ${STATUS_MISSING} ${REPEAT}`,
+        ],
+      ])(
+        'blames no filter for an empty result when the counts stop after %j, none of them 0',
+        async (counts, notice) => {
+          const answer = await failAfter(counts, 0, {
+            age: 120,
+            sex: 'MALE',
+            healthyVolunteer: true,
+          });
+          expect(answer.notice).toBe(notice);
+        },
+      );
+
+      it.each([
+        [[0], 'No study matches the condition alone', TWO_MISSING],
+        [
+          [298, 0],
+          '298 studies match the condition, but none are in the specified location. Remove city/state',
+          STATUS_MISSING,
+        ],
+      ])(
+        'names the stage an obtained count of 0 collapsed, then what is missing: %j',
+        async (counts, stage, missing) => {
+          const { notice } = await failAfter(counts, 0);
+          expect(notice).toContain(stage);
+          expect(notice.endsWith(` ${missing} ${STILL_EMPTY}`)).toBe(true);
+          expect(notice).not.toContain('Repeat the call');
+        },
+      );
+
+      it('names no status count when none was asked for', async () => {
+        const { funnel, notice } = await failAfter([298], 0, { recruitingOnly: false });
+        expect(funnel).toEqual({ conditionMatched: 298, demographicsMatched: 0 });
+        expect(notice).toBe(
+          `${NONE_FOUND} 298 studies match the condition. The funnel count locationMatched is missing: a count request failed after the search was answered. ${REPEAT}`,
+        );
+      });
+
+      it('follows the maxResults sentence and precedes the spelling and radius sentences', async () => {
+        mockService.searchStudies.mockResolvedValue({
+          studies: Array.from({ length: 50 }, () => ({})),
+          totalCount: 312,
+        });
+        mockService.countStudies.mockRejectedValueOnce(limited());
+        const result = await runToolContract(findEligible, {
+          ...baseInput,
+          conditions: ['AREA[Condition]Sjögren'],
+          location: { country: 'France', near: { lat: 48.86, lon: 2.35, radiusMi: 20_000 } },
+          maxResults: 200,
+        });
+
+        expect(result.structuredContent).toMatchObject({
+          truncated: true,
+          shown: 50,
+          cap: 50,
+          notice: expect.stringContaining(
+            `to page through the rest. ${ALL_MISSING} ${UNAFFECTED} ClinicalTrials.gov can match different studies for a word`,
+          ),
+        });
+        expect((result.structuredContent as { notice: string }).notice).toMatch(
+          /to cover both\. location\.near\.radiusMi 20000 [^\n]+$/,
+        );
+      });
+
+      it('logs the error of the count that failed as a warning', async () => {
+        mockService.searchStudies.mockResolvedValue({ studies: [{}], totalCount: 1 });
+        mockService.countStudies.mockResolvedValueOnce(298).mockRejectedValueOnce(limited());
+        const ctx = createMockContext({ errors: findEligible.errors });
+        await findEligible.handler(findEligible.input!.parse(baseInput), ctx);
+
+        const warnings = (ctx.log as MockContextLogger).calls.filter((c) => c.level === 'warning');
+        expect(warnings).toEqual([
+          expect.objectContaining({
+            data: {
+              error: 'Rate limited by ClinicalTrials.gov after 3 retries',
+              missing: ['locationMatched', 'statusMatched'],
+            },
+          }),
+        ]);
+      });
+
+      // Whatever the count rejects with once the caller has aborted, the call
+      // ends as the cancellation: the abort is never one more missing count.
+      it.each([
+        ['the AbortError fetch throws', () => new DOMException('Aborted', 'AbortError')],
+        ['the error of an attempt that failed as the abort came', limited],
+        ['an error of no known shape', () => new Error('socket closed')],
+      ])('ends as RequestCancelled when the abort arrives as %s', async (_shape, error) => {
+        const controller = new AbortController();
+        mockService.searchStudies.mockResolvedValue({ studies: [{}], totalCount: 1 });
+        mockService.countStudies.mockImplementationOnce(async () => {
+          controller.abort();
+          throw error();
+        });
+        const result = await runToolContract(findEligible, baseInput, {
+          context: { signal: controller.signal },
+        });
 
         expect(result.isError).toBe(true);
-        expect(
-          (result.structuredContent as { error: { data: { reason: string } } }).error.data.reason,
-        ).toBe(reason);
-        expect(mockService.searchStudies).toHaveBeenCalledTimes(1);
-        expect(mockService.countStudies).toHaveBeenCalledTimes(counts);
-      },
-    );
+        expect(result.structuredContent).toMatchObject({
+          error: { code: JsonRpcErrorCode.RequestCancelled },
+        });
+        expect(mockService.countStudies).toHaveBeenCalledTimes(1);
+      });
+
+      it('counts an AbortError the caller did not cause as a failed count', async () => {
+        mockService.searchStudies.mockResolvedValue({ studies: [{}], totalCount: 1 });
+        mockService.countStudies.mockRejectedValueOnce(new DOMException('Aborted', 'AbortError'));
+        const result = await runToolContract(findEligible, baseInput);
+
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({
+          funnel: { demographicsMatched: 1 },
+          notice: expect.stringContaining(ALL_MISSING),
+        });
+      });
+
+      // Every way a count can fail, over a real service: its retries, its
+      // attempt timeout, its envelope check, its budget, and its queue.
+      describe('over a real service', () => {
+        const study = { protocolSection: { identificationModule: { nctId: 'NCT12345678' } } };
+        const text = (body: string, status = 200, type = 'text/plain') =>
+          new Response(body, { status, headers: { 'content-type': type } });
+        /** A fetch that answers nothing until it is aborted. */
+        const hang = (init?: RequestInit) =>
+          new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+              once: true,
+            });
+          });
+
+        /** Run the call with the search answered and every count answered by `count`. */
+        async function runWithCounts(
+          count: (init?: RequestInit) => Promise<Response> | Response,
+          { requestTimeoutMs = 5000, crowd = 0 } = {},
+        ) {
+          const { ClinicalTrialsService } = await vi.importActual<
+            typeof import('@/services/clinical-trials/clinical-trials-service.js')
+          >('@/services/clinical-trials/clinical-trials-service.js');
+          const service = new ClinicalTrialsService(
+            { apiBaseUrl: 'https://test.api/v2', requestTimeoutMs, maxPageSize: 100 },
+            { validateFieldsLocally: false },
+          );
+          const others: Promise<unknown>[] = [];
+          const sent: (string | null)[] = [];
+          vi.stubGlobal('fetch', async (input: string | URL | Request, init?: RequestInit) => {
+            const url = new URL(input instanceof Request ? input.url : input);
+            if (url.origin !== 'https://test.api' || url.pathname !== '/v2/studies') {
+              throw new Error('unmocked fetch');
+            }
+            if (url.searchParams.get('query.term') === 'crowd') {
+              return Response.json({ studies: [], totalCount: 1 });
+            }
+            sent.push(url.searchParams.get('pageSize'));
+            if (url.searchParams.get('pageSize') === '1') return count(init);
+            for (let i = 0; i < crowd; i++) {
+              others.push(
+                service
+                  .countStudies({ queryTerm: 'crowd' }, createMockContext())
+                  .catch(() => undefined),
+              );
+            }
+            return Response.json({ studies: [study, study, study], totalCount: 3 });
+          });
+          mockGetService.mockReturnValue(service);
+          vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+          try {
+            let settled = false;
+            const outcome = runToolContract(findEligible, baseInput).finally(() => {
+              settled = true;
+            });
+            while (!settled) await vi.advanceTimersToNextTimerAsync();
+            const result = await outcome;
+            await vi.runAllTimersAsync();
+            await Promise.all(others);
+            return { result, sent };
+          } finally {
+            vi.useRealTimers();
+            vi.unstubAllGlobals();
+          }
+        }
+
+        it.each<
+          [
+            string,
+            number,
+            (init?: RequestInit) => Promise<Response> | Response,
+            { crowd?: number; requestTimeoutMs?: number }?,
+          ]
+        >([
+          ['HTTP 400', 1, () => text('Error parsing query in Conditions or disease: x', 400)],
+          ['HTTP 403', 1, () => text('<html>Forbidden</html>', 403, 'text/html')],
+          ['HTTP 404', 1, () => text('Not found', 404)],
+          ['HTTP 414', 1, () => text('<html>Request-URI Too Large</html>', 414, 'text/html')],
+          ['HTTP 429', 4, () => text('Too many requests', 429)],
+          ['HTTP 503', 4, () => text('Unavailable', 503)],
+          ['HTTP 504', 4, () => text('Gateway timeout', 504)],
+          ['HTTP 505', 1, () => text('Not supported', 505)],
+          ['an HTML page', 4, () => text('<html>Maintenance</html>', 200, 'text/html')],
+          ['a body that is not JSON', 4, () => text('{"studies":', 200, 'application/json')],
+          ['no totalCount', 4, () => Response.json({ studies: [] })],
+          [
+            'a refused connection',
+            1,
+            () => {
+              throw Object.assign(new TypeError('Unable to connect'), {
+                code: 'ConnectionRefused',
+              });
+            },
+          ],
+          ['the attempt timeout, every time', 4, hang],
+          ['the call budget, spent on one hung count', 1, hang, { requestTimeoutMs: 60_000 }],
+          ['no place in the request queue', 0, () => text('never sent'), { crowd: 60 }],
+        ])(
+          'keeps the candidates when a count ends in %s',
+          async (_way, attempts, count, options) => {
+            const { result, sent } = await runWithCounts(count, options);
+
+            expect(result.isError).toBeFalsy();
+            expect(sent).toEqual(['10', ...Array(attempts).fill('1')]);
+            expect(result.structuredContent).toMatchObject({
+              studies: [study, study, study],
+              totalCount: 3,
+              notice: `${CANDIDATE_NOTICE} ${ALL_MISSING} ${UNAFFECTED}`,
+            });
+            expect((result.structuredContent as { funnel: unknown }).funnel).toEqual({
+              demographicsMatched: 3,
+            });
+          },
+        );
+      });
+    });
 
     it('asks for each request only once the one before it has answered, main search first', async () => {
       const events: string[] = [];
@@ -3119,24 +4236,23 @@ describe('findEligible', () => {
   // service sends it unchecked: no /studies/metadata read, which, hung, ended
   // the call at its 50 s budget before the search went out (#192). Read at the
   // fetch boundary of a real service, since the mechanism is the service
-  // skipping that check.
+  // skipping that check. An AREA[] name in query is the one thing that reads it.
   describe('the eligibility search reads no field metadata (#192)', () => {
-    it('sends the search and three counts alone, with /studies/metadata hung', async () => {
+    /** The requests one call sends, in order, with /studies/metadata answered by `metadata`. */
+    const requestsOf = async (
+      input: Record<string, unknown>,
+      metadata: (init?: RequestInit) => Promise<Response>,
+    ) => {
       const { ClinicalTrialsService } = await vi.importActual<
         typeof import('@/services/clinical-trials/clinical-trials-service.js')
       >('@/services/clinical-trials/clinical-trials-service.js');
-      const paths: string[] = [];
-      vi.stubGlobal('fetch', (input: string | URL | Request, init?: RequestInit) => {
-        const url = new URL(input instanceof Request ? input.url : input);
-        paths.push(url.pathname);
-        if (url.pathname === '/v2/studies/metadata') {
-          return new Promise((_resolve, reject) => {
-            init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
-              once: true,
-            });
-          });
-        }
-        return Promise.resolve(Response.json({ studies: [], totalCount: 0 }));
+      const sent: URL[] = [];
+      vi.stubGlobal('fetch', (request: string | URL | Request, init?: RequestInit) => {
+        const url = new URL(request instanceof Request ? request.url : request);
+        sent.push(url);
+        return url.pathname === '/v2/studies/metadata'
+          ? metadata(init)
+          : Promise.resolve(Response.json({ studies: [], totalCount: 0 }));
       });
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
       try {
@@ -3147,29 +4263,49 @@ describe('findEligible', () => {
           ),
         );
         let settled = false;
-        const outcome = Promise.resolve(
-          findEligible.handler(
-            findEligible.input!.parse(baseInput),
-            createMockContext({ errors: findEligible.errors }),
-          ),
-        )
-          .then(
-            (value) => ({ value }),
-            (error: unknown) => ({ error }),
-          )
-          .finally(() => {
-            settled = true;
-          });
+        const outcome = runToolContract(findEligible, { ...baseInput, ...input }).finally(() => {
+          settled = true;
+        });
         while (!settled) await vi.advanceTimersToNextTimerAsync();
-        const done = await outcome;
-        if ('error' in done) throw done.error;
-
-        expect(paths).toEqual(['/v2/studies', '/v2/studies', '/v2/studies', '/v2/studies']);
-        expect(done.value.studies).toEqual([]);
+        const result = await outcome;
+        expect(result.isError).toBeFalsy();
+        expect(result.structuredContent).toMatchObject({ studies: [] });
+        return sent;
       } finally {
         vi.useRealTimers();
         vi.unstubAllGlobals();
       }
+    };
+
+    it.each([
+      ['the search and three counts', {}, 4],
+      ['the same for an AREA[] name in a condition', { conditions: ['AREA[condition]x'] }, 4],
+      ['one count more for a query (#250)', { query: 'KRAS G12C' }, 5],
+    ])('sends %s alone, with /studies/metadata hung', async (_what, input, requests) => {
+      const hung = (init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener('abort', () => reject(init.signal?.reason), {
+            once: true,
+          });
+        });
+      const sent = await requestsOf(input, hung);
+      expect(sent.map((url) => url.pathname)).toEqual(Array(requests).fill('/v2/studies'));
+    });
+
+    it('reads it once, before the search, to correct an AREA[] name in query (#250)', async () => {
+      const sent = await requestsOf({ query: 'AREA[overallstatus]COMPLETED' }, () =>
+        Promise.resolve(Response.json(AREA_METADATA)),
+      );
+
+      expect(sent.map((url) => url.pathname)).toEqual([
+        '/v2/studies/metadata',
+        ...Array(5).fill('/v2/studies'),
+      ]);
+      expect(sent.slice(1).map((url) => url.searchParams.get('query.term'))).toEqual([
+        'AREA[OverallStatus]COMPLETED',
+        null,
+        ...Array(3).fill('AREA[OverallStatus]COMPLETED'),
+      ]);
     });
   });
 
@@ -4543,6 +5679,8 @@ describe('findEligible', () => {
         ['Diyarbakır', ['diyarbakir']],
         ['İstanbul', ['istanbul']],
         ['ŁÓDŹ', ['lodz']],
+        ['Đà Nẵng', ['da', 'nang']],
+        ['Hafnarfjörður', ['hafnarfjordur']],
         ['Washington D.C.', ['washington', 'dc']],
         ['St. Louis', ['st', 'louis']],
         ['‘Aiea', ['aiea']],
@@ -6009,7 +7147,7 @@ describe('findEligible', () => {
           it('ends the notice of another collapsed stage', async () => {
             const result = await run(1e306);
             expect(noticeOf(result.structuredContent!)).toBe(
-              `${NOTHING} No study matches the condition alone, before any location, age, sex, healthy-volunteer, or status filter, so relaxing those cannot help. Add a synonym, a broader term, or a MeSH term as another conditions entry (entries are ORed), or use fewer words: an entry with spaces matches as a phrase. ${capSentence('1e+306')}`,
+              `${NOTHING} No study matches the condition alone, before any location, age, sex, healthy-volunteer, or status filter, so relaxing those cannot help. Add a synonym, a broader term, or a MeSH term as another conditions entry (entries are ORed), or use fewer words: an entry with spaces matches as a phrase. A biomarker or treatment named in the same entry belongs in query, which is combined with conditions by AND. ${capSentence('1e+306')}`,
             );
           });
         });
@@ -6053,51 +7191,5 @@ describe('findEligible', () => {
       expect(bare).toEqual(['NCT_EXACT', 'NCT_SUBTYPE']);
       expect(quoted).toEqual(bare);
     });
-  });
-});
-
-describe('conditionMatchScore (#79 lexical condition re-rank)', () => {
-  it('scores a quoted requested condition as its bare form', () => {
-    expect(conditionMatchScore(['ALS'], ['"ALS"'])).toBe(3);
-    expect(conditionMatchScore(['Type 2 Diabetes'], ['"Type 2 Diabetes"'])).toBe(3);
-    expect(conditionMatchScore(['Type 2 Diabetes'], [' "Type 2 Diabetes" '])).toBe(3);
-  });
-
-  it('scores an exact match tier 3, including single-word requests', () => {
-    expect(conditionMatchScore(['Type 2 Diabetes'], ['Type 2 Diabetes'])).toBe(3);
-    expect(conditionMatchScore(['Hypertension'], ['Hypertension'])).toBe(3);
-  });
-
-  it('scores a multi-word subtype tier 2 regardless of word order', () => {
-    expect(conditionMatchScore(['Type 2 Diabetes Mellitus'], ['Type 2 Diabetes'])).toBe(2);
-    expect(conditionMatchScore(['Diabetes Mellitus, Type 2'], ['Type 2 Diabetes'])).toBe(2);
-    // Both word-order variants land in the SAME tier — the word-order fix.
-    expect(conditionMatchScore(['Type 2 Diabetes Mellitus'], ['Type 2 Diabetes'])).toBe(
-      conditionMatchScore(['Diabetes Mellitus, Type 2'], ['Type 2 Diabetes']),
-    );
-    // Multi-word even though "disease" is a generic token → subtype still credited.
-    expect(
-      conditionMatchScore(['Atherosclerotic Cardiovascular Disease'], ['Cardiovascular Disease']),
-    ).toBe(2);
-  });
-
-  it('drops a single-word false friend to tier 1, below a genuine exact match', () => {
-    // "Hypertension" must not credit the distinct disease "Pulmonary Arterial
-    // Hypertension" as a subtype — the multi-word gate sends it to tier 1.
-    expect(conditionMatchScore(['Pulmonary Arterial Hypertension'], ['Hypertension'])).toBe(1);
-    expect(conditionMatchScore(['Pulmonary Arterial Hypertension'], ['Hypertension'])).toBeLessThan(
-      conditionMatchScore(['Hypertension'], ['Hypertension']),
-    );
-  });
-
-  it('scores a sibling subtype as shared-token only (tier 1)', () => {
-    // "Type 1 Diabetes Mellitus" is not a superset of "Type 2 Diabetes" (no "2"),
-    // so it stays tier 1 — a different disease, not a subtype.
-    expect(conditionMatchScore(['Type 1 Diabetes Mellitus'], ['Type 2 Diabetes'])).toBe(1);
-  });
-
-  it('scores no direct overlap tier 0', () => {
-    expect(conditionMatchScore(['Asthma'], ['Type 2 Diabetes'])).toBe(0);
-    expect(conditionMatchScore([], ['Type 2 Diabetes'])).toBe(0);
   });
 });

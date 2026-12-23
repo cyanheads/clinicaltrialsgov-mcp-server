@@ -2,12 +2,12 @@
  * @fileoverview Indexing and ranked-search utilities over the ClinicalTrials.gov
  * field model. Flattens the metadata tree into a flat list of valid field
  * identifiers (PascalCase `piece` names) and builds the field index over it,
- * provides a scoring function used for both keyword discovery and "did you
- * mean" suggestions on validation, the group and sortable-type tests that
- * narrow those suggestions, and corrects the case of `AREA[…]` field names in
- * caller expressions — record pieces first, then the index-only pieces and
- * search areas beyond them — and builds the index-only tier value statistics
- * look names up in.
+ * ranks fields for a keyword search over names, titles, and descriptions,
+ * suggests the names closest to an invalid one ("did you mean"), with the group
+ * and sortable-type tests that narrow those suggestions, and corrects the case
+ * of `AREA[…]` field names in caller expressions — record pieces first, then the
+ * index-only pieces and search areas beyond them — and builds the index-only
+ * tier value statistics look names up in.
  * @module services/clinical-trials/field-search
  */
 
@@ -45,8 +45,17 @@ export interface FieldIndexEntry {
   piece: string;
   /** The model's value domain (`STRUCT` for a group of fields, `ENUM`, `TEXT`, …). */
   sourceType?: string;
+  /** The registry's own label for the field. Absent when the node has none. */
+  title?: string;
   /** The metadata type as upstream names it (`NormalizedDate`, `integer`, `text`, `Status`, …; `[]` marks a repeated node). */
   type?: string;
+}
+
+/** The metadata tree without its `historicOnly` nodes, at whatever depth they sit. */
+export function withoutHistoric(tree: FieldNode[]): FieldNode[] {
+  return tree
+    .filter((node) => !node.historicOnly)
+    .map((node) => (node.children ? { ...node, children: withoutHistoric(node.children) } : node));
 }
 
 /**
@@ -69,6 +78,7 @@ export function flattenMetadata(tree: FieldNode[]): FieldIndexEntry[] {
         if (node.type) e.type = node.type;
         if (node.sourceType) e.sourceType = node.sourceType;
         if (node.isEnum != null) e.isEnum = node.isEnum;
+        if (node.title) e.title = node.title;
         if (node.description) e.description = node.description;
         if (node.altPieceNames?.length) e.altPieceNames = node.altPieceNames;
         if (underArray) e.hasArrayAncestor = true;
@@ -155,57 +165,117 @@ function levenshtein(a: string, b: string): number {
   return prev[lb] ?? 0;
 }
 
+/** Points for a piece name that is `text`, starts with it, or contains it, all lowercase; 0 when it does none. */
+function scoreWholeName(text: string, piece: string): number {
+  if (piece === text) return 10_000;
+  const share = Math.round((text.length / piece.length) * 1_000);
+  if (piece.startsWith(text)) return 5_000 + share;
+  if (piece.includes(text)) return 3_000 + share;
+  return 0;
+}
+
+/** How much of a piece name one query word covers: all of one of its words, the start of one, the inside of one, or nothing. */
+function pieceHit(word: string, pieceWords: readonly string[]): number {
+  if (pieceWords.includes(word)) return 1;
+  if (word.length >= 3 && pieceWords.some((w) => w.startsWith(word))) return 0.6;
+  if (word.length >= 4 && pieceWords.some((w) => w.includes(word))) return 0.3;
+  return 0;
+}
+
 /**
- * Score a query against a single field index entry. Higher = better match.
- * 0 means no relevance signal.
+ * The points query words earn on an entry's piece name and path, before they
+ * are divided by the number of words, and the words found in the piece name.
  */
-function scoreEntry(query: string, entry: FieldIndexEntry): number {
-  const ql = query.toLowerCase().trim();
-  if (!ql) return 0;
-  const piece = entry.piece.toLowerCase();
-
-  if (piece === ql) return 10_000;
-  if (piece.startsWith(ql)) return 5_000 + Math.round((ql.length / piece.length) * 1_000);
-  if (piece.includes(ql)) return 3_000 + Math.round((ql.length / piece.length) * 1_000);
-  if (ql.includes(piece) && piece.length >= 4)
-    return 2_500 + Math.round((piece.length / ql.length) * 1_000);
-
-  const qSet = new Set([
-    ...ql
-      .split(/[\s.]+/)
-      .filter(Boolean)
-      .map(stem),
-    ...tokens(query).map(stem),
-  ]);
-  const pieceTokens = new Set(tokens(entry.piece).map(stem));
-  const pieceTokensArr = [...pieceTokens];
-  const pathTokens = new Set(entry.path.split('.').flatMap(tokens).map(stem));
-  const descTokens = new Set(
-    (entry.description ?? '').toLowerCase().split(/\W+/).filter(Boolean).map(stem),
-  );
-
+function scoreName(words: ReadonlySet<string>, entry: FieldIndexEntry) {
+  const pieceWords = [...new Set(tokens(entry.piece).map(stem))];
+  const pathWords = new Set(entry.path.split('.').flatMap(tokens).map(stem));
+  const inPiece = new Set<string>();
   let pieceHits = 0;
   let pathHits = 0;
-  let descHits = 0;
-  for (const qt of qSet) {
-    if (pieceTokens.has(qt)) pieceHits += 1;
-    else if (pieceTokensArr.some((t) => t.startsWith(qt) && qt.length >= 3)) pieceHits += 0.6;
-    else if (pieceTokensArr.some((t) => t.includes(qt) && qt.length >= 4)) pieceHits += 0.3;
-
-    if (pathTokens.has(qt)) pathHits += 1;
-    if (descTokens.has(qt)) descHits += 1;
+  for (const word of words) {
+    const hit = pieceHit(word, pieceWords);
+    if (hit > 0) inPiece.add(word);
+    pieceHits += hit;
+    if (pathWords.has(word)) pathHits += 1;
   }
 
   // Reward fields whose identity the match mostly covers: hitting 1 of
   // OverallStatus's 2 tokens beats 1 of ExpandedAccessStatusForNCTId's 6.
   // Without this, every field sharing one common token (e.g. "Status") ties and
   // breaks by index order, sinking the canonical short field below long ones.
-  const pieceCoverage = pieceHits / Math.max(1, pieceTokens.size);
+  const pieceCoverage = pieceHits / Math.max(1, pieceWords.length);
+  return { inPiece, points: pieceHits * 200 + pieceCoverage * 300 + pathHits * 60 };
+}
 
-  const denom = Math.max(1, qSet.size);
-  return Math.round(
-    (pieceHits * 200 + pieceCoverage * 300 + pathHits * 60 + descHits * 30) / denom,
+/**
+ * Words that say nothing about which field is meant. Most descriptions hold
+ * one, so counting `of` would match `number of participants` to twice the fields.
+ */
+const FUNCTION_WORDS = new Set('a an and by for from in is of on or the to with'.split(' '));
+
+/** What separates the words of a phrase: a possessive ending, or anything but an ASCII letter or digit. */
+const WORD_BREAK = /['’]s(?![A-Za-z0-9])|[^A-Za-z0-9]+/;
+
+/** The distinct words of a query, title, or description, CamelCase split, lowercase, and singular. */
+function phraseWords(text: string): Set<string> {
+  return new Set(text.split(WORD_BREAK).flatMap(tokens).map(stem));
+}
+
+/** The words of a phrase that carry its meaning: all but the function words, or all of them when it holds no other. */
+function contentWords(text: string): Set<string> {
+  const words = phraseWords(text);
+  const content = words.difference(FUNCTION_WORDS);
+  return content.size > 0 ? content : words;
+}
+
+/** A search query in the forms scoreSearch compares, worked out once for every entry. */
+interface SearchQuery {
+  /** `text` without its spaces and punctuation, so `enrollment count` names EnrollmentCount. */
+  joined: string;
+  /** The query lowercased and trimmed. */
+  text: string;
+  /** Its contentWords. */
+  words: Set<string>;
+}
+
+/**
+ * Score a search query against one entry, higher for a better match and 0 for
+ * none. Five tiers, each a band of 1,000 points or more that no score of a lower
+ * tier reaches:
+ *
+ * 1. the query is the piece name, spaces and punctuation ignored;
+ * 2. the piece name starts with the query, then contains it;
+ * 3. every word of a query of two or more is in the piece name, title, or description;
+ * 4. the query contains the piece name;
+ * 5. some words match.
+ *
+ * Tiers 3 and 5 rank by the points each word earns where it is found, averaged
+ * over the query's words. A path word earns points but does not count toward
+ * tier 3, since every field of a module shares it.
+ */
+function scoreSearch({ joined, text, words }: SearchQuery, entry: FieldIndexEntry): number {
+  const piece = entry.piece.toLowerCase();
+  const wholeName = scoreWholeName(piece === joined ? piece : text, piece);
+  if (wholeName > 0) return wholeName;
+
+  const { inPiece, points } = scoreName(words, entry);
+  const title = contentWords(entry.title ?? '');
+  const description = phraseWords(entry.description ?? '');
+  const inTitle = words.intersection(title).size;
+  const inDescription = words.intersection(description).size;
+  // Left unrounded: one word matched in a long query scores near 0, and rounding to it would drop the field.
+  const wordScore =
+    (points + inTitle * 150 + (inTitle / Math.max(1, title.size)) * 200 + inDescription * 30) /
+    Math.max(1, words.size);
+
+  const everyWord = [...words].every(
+    (word) => inPiece.has(word) || title.has(word) || description.has(word),
   );
+  if (words.size > 1 && everyWord) return 2_000 + wordScore;
+  if (piece.length >= 4 && text.includes(piece)) {
+    return 1_000 + Math.round((piece.length / text.length) * 1_000);
+  }
+  return wordScore;
 }
 
 /**
@@ -218,16 +288,51 @@ export function searchFields(
   entries: FieldIndexEntry[],
   limit: number,
 ): { entries: FieldIndexEntry[]; total: number } {
-  const scored = entries.map((e) => ({ e, s: scoreEntry(query, e) })).filter((x) => x.s > 0);
-  scored.sort((a, b) => b.s - a.s);
+  const text = query.toLowerCase().trim();
+  if (!text) return { entries: [], total: 0 };
+  const prepared: SearchQuery = {
+    joined: text.replace(/[^\p{L}\p{M}\p{N}]+/gu, ''),
+    text,
+    words: contentWords(query),
+  };
+  const scored = entries
+    .map((e) => ({ e, s: scoreSearch(prepared, e) }))
+    .filter((x) => x.s > 0)
+    .sort((a, b) => b.s - a.s);
   return { entries: scored.slice(0, Math.max(1, limit)).map((x) => x.e), total: scored.length };
 }
 
 /**
+ * Score an invalid field name against one entry's piece name and path, higher
+ * for a better match and 0 for none. A title or description never counts: both
+ * are prose, where a word shared with a mistyped name is a coincidence.
+ */
+function scoreSuggestion(invalid: string, entry: FieldIndexEntry): number {
+  const name = invalid.toLowerCase().trim();
+  if (!name) return 0;
+  const piece = entry.piece.toLowerCase();
+
+  const wholeName = scoreWholeName(name, piece);
+  if (wholeName > 0) return wholeName;
+  if (piece.length >= 4 && name.includes(piece)) {
+    return 2_500 + Math.round((piece.length / name.length) * 1_000);
+  }
+
+  const words = new Set([
+    ...name
+      .split(/[\s.]+/)
+      .filter(Boolean)
+      .map(stem),
+    ...tokens(invalid).map(stem),
+  ]);
+  return Math.round(scoreName(words, entry).points / Math.max(1, words.size));
+}
+
+/**
  * Floor a keyword-scored suggestion must clear. Sits above the most a candidate
- * can earn with no piece-name evidence at all — a lone path token (60), a lone
- * description token (30), or both (90) — so a coincidence in the metadata
- * surrounding a field never reads as a did-you-mean.
+ * can earn with no piece-name evidence at all — every word found in its path
+ * (60) — so a coincidence in the names around a field never reads as a
+ * did-you-mean.
  */
 const MIN_SUGGESTION_SCORE = 100;
 
@@ -246,8 +351,8 @@ const MAX_SUGGESTION_DISTANCE_RATIO = 0.5;
 const MAX_EXTENDED_SUGGESTION_EDITS = 2;
 
 /**
- * Suggest the closest valid `piece` names to an invalid input. Uses the same
- * keyword scoring first, falls back to Levenshtein distance for typos that
+ * Suggest the closest valid `piece` names to an invalid input. Scores the words
+ * of its name first, falls back to Levenshtein distance for typos that
  * don't share token-level signal (e.g., `ConditionList` → `Condition`).
  *
  * Both paths drop candidates clearing no minimum similarity, so an input
@@ -306,7 +411,7 @@ function nearExtendedNames(invalid: string, extras: readonly ExtendedName[]): st
 /** nearestPieces over the record entries alone. */
 function nearestRecordPieces(invalid: string, entries: FieldIndexEntry[], n: number): string[] {
   const scored = entries
-    .map((e) => ({ piece: e.piece, score: scoreEntry(invalid, e) }))
+    .map((e) => ({ piece: e.piece, score: scoreSuggestion(invalid, e) }))
     .filter((x) => x.score >= MIN_SUGGESTION_SCORE);
   if (scored.length > 0) {
     scored.sort((a, b) => b.score - a.score);
@@ -407,7 +512,7 @@ export interface FieldIndex {
   paths: { exact: Map<string, string>; fold: Map<string, string> };
 }
 
-/** Build the field index from a default `/studies/metadata` tree. */
+/** Build the field index from a `/studies/metadata` tree of record fields alone. */
 export function buildFieldIndex(tree: FieldNode[]): FieldIndex {
   const entries = flattenMetadata(tree);
   return {
@@ -454,7 +559,7 @@ export interface ExtendedName {
  * The index-only pieces in a `/studies/metadata?includeIndexedOnly=true` tree:
  * the nodes it flags `indexedOnly`, at whatever depth they sit, with their alt
  * names, type, and repeated ancestry (threaded down the walk as flattenMetadata
- * does). Every other node is a record piece the default read already holds.
+ * does). Every other node is a record piece the field index already holds.
  */
 export function indexOnlyNames(tree: FieldNode[]): ExtendedName[] {
   const found: ExtendedName[] = [];
@@ -505,7 +610,7 @@ const extendedNames = (extras: readonly ExtendedName[]) =>
 const areaFold = (entries: FieldIndexEntry[], extras: readonly ExtendedName[]) =>
   foldNames([...entries.filter((e) => !isStruct(e)).flatMap(entryNames), ...extendedNames(extras)]);
 
-/** Build the second tier from the default metadata read's entries and the extended names. */
+/** Build the second tier from the field index's entries and the extended names. */
 export function buildExtendedIndex(
   entries: FieldIndexEntry[],
   extras: ExtendedName[],
@@ -533,7 +638,7 @@ export interface StatisticsIndex {
   fold: NameFold;
 }
 
-/** Build the value-statistics second tier from the default read's entries and the index-only names. */
+/** Build the value-statistics second tier from the field index's entries and the index-only names. */
 export function buildStatisticsIndex(
   entries: FieldIndexEntry[],
   indexOnly: ExtendedName[],

@@ -702,17 +702,6 @@ describe('service-thrown reasons carry the declaring tool hint on the wire', () 
       run: () => runToolContract(findEligible, eligibleInput),
     },
     {
-      name: 'find_eligible rate_limited from a funnel-stage count',
-      reason: 'rate_limited' as const,
-      arrange: () =>
-        mockService.countStudies.mockRejectedValue(
-          rateLimited('Rate limited by ClinicalTrials.gov after 3 retries', {
-            reason: 'rate_limited',
-          }),
-        ),
-      run: () => runToolContract(findEligible, eligibleInput),
-    },
-    {
       name: 'search_studies request_too_long',
       reason: 'request_too_long' as const,
       arrange: () => mockService.searchStudies.mockRejectedValue(tooLong()),
@@ -740,7 +729,7 @@ describe('service-thrown reasons carry the declaring tool hint on the wire', () 
       name: 'find_eligible field_invalid from an AREA[] name in a condition',
       reason: 'field_invalid' as const,
       arrange: () =>
-        mockService.countStudies.mockRejectedValue(
+        mockService.searchStudies.mockRejectedValue(
           validationError(
             'Error parsing query in Conditions or disease: Unknown area name: `FooBar`',
             { reason: 'field_invalid', invalid: ['FooBar'] },
@@ -752,7 +741,7 @@ describe('service-thrown reasons carry the declaring tool hint on the wire', () 
       name: 'find_eligible enum_invalid from an AREA[] value in a condition',
       reason: 'enum_invalid' as const,
       arrange: () =>
-        mockService.countStudies.mockRejectedValue(
+        mockService.searchStudies.mockRejectedValue(
           validationError('Invalid value in an AREA[Phase] expression.', {
             reason: 'enum_invalid',
             validValues: ['NA', 'EARLY_PHASE1', 'PHASE1', 'PHASE2', 'PHASE3', 'PHASE4'],
@@ -765,7 +754,7 @@ describe('service-thrown reasons carry the declaring tool hint on the wire', () 
       name: 'find_eligible query_parse_error from a condition',
       reason: 'query_parse_error' as const,
       arrange: () =>
-        mockService.countStudies.mockRejectedValue(
+        mockService.searchStudies.mockRejectedValue(
           validationError('Query syntax error: inner bool query clause cannot be null.', {
             reason: 'query_parse_error',
           }),
@@ -912,12 +901,12 @@ describe('an explicit field_invalid hint blaming no field reaches the wire (#206
  * case in its `when` beside the bracket and quote faults, the radius ceiling
  * among them.
  */
-describe('query_parse_error contracts name an unreadable DISTANCE[] operand', () => {
+describe('query_parse_error contracts name an unreadable DISTANCE[] operand and RANGE[] date', () => {
   const operand =
-    'or carries a DISTANCE[] operand it cannot read: a latitude or longitude that is not a number or is out of range, a radius under 1, past 500 mi or 805 km, or with no mi or km unit, or no radius at all.';
-  // A 400 naming no cause for an expression holding no SEARCH[Location](…) (#208).
+    'or carries a DISTANCE[] operand it cannot read: a latitude or longitude that is not a number or is out of range, a radius under 1, past 500 mi or 805 km, or with no mi or km unit, or no radius at all — or a RANGE[] bound that is not a date on the calendar, such as 2024-13-01.';
+  // A 400 naming no cause: an expression holding no SEARCH[Location](…) sent back (#208), or a bare error (#246).
   const noCause =
-    'It is also the reason when ClinicalTrials.gov names no cause and only repeats an expression that holds no SEARCH[Location](…).';
+    'It is also the reason when ClinicalTrials.gov names no cause: it only repeats an expression that holds no SEARCH[Location](…), or answers a bare “Search error”.';
   const freeText = `A free-text query or advancedFilter expression uses syntax the upstream Essie parser rejects — typically a \`[\` or \`]\` that is not the argument of an operator such as AREA[…], RANGE[…], or SEARCH[Location](…), an unmatched \`(\` / \`)\`, or an unterminated quote in a query/conditionQuery/etc. value — ${operand} ${noCause}`;
 
   it.each([
@@ -926,7 +915,7 @@ describe('query_parse_error contracts name an unreadable DISTANCE[] operand', ()
     {
       name: 'find_eligible',
       definition: findEligible,
-      when: `A conditions entry uses syntax the upstream Essie parser rejects — such as \`(asthma)OR\`, whose OR has no second term — ${operand} It is also the reason when ClinicalTrials.gov names no cause and only repeats the conditions as sent, with no SEARCH[Location](…) among them.`,
+      when: `A conditions entry or query uses syntax the upstream Essie parser rejects — such as \`(asthma)OR\`, whose OR has no second term, or, in query, a \`[\` that is not the argument of an operator such as AREA[…], an unmatched \`(\`, or an unterminated quote — ${operand} It is also the reason when ClinicalTrials.gov names no cause: it only repeats the conditions or query as sent, with no SEARCH[Location](…) in it, or answers a bare “Search error”.`,
     },
   ])('$name', ({ definition, when }) => {
     const declared = (
@@ -1127,7 +1116,7 @@ describe('call budget and upstream timeout contracts (#181)', () => {
       { reason: 'retry_deadline_exceeded', deadlineMs: 50_000, path: '/studies' },
     );
   const gatewayTimeout = () =>
-    timeout('ClinicalTrials.gov timed out (HTTP 504) on every attempt', {
+    timeout('ClinicalTrials.gov timed out (HTTP 504) on the last attempt', {
       path: '/studies',
       lastError: 'Error: HTTP 504',
       lastStatus: 504,
@@ -1377,9 +1366,9 @@ describe('a full request queue (#236)', () => {
       run: () => runToolContract(getStudyCount, { conditionQuery: 'diabetes' }),
     },
     {
-      name: `${findEligible.name}, on a funnel count`,
+      name: findEligible.name,
       definition: findEligible,
-      refuse: (err: Error) => mockService.countStudies.mockRejectedValue(err),
+      refuse: (err: Error) => mockService.searchStudies.mockRejectedValue(err),
       run: () => runToolContract(findEligible, eligibleInput),
     },
   ];
@@ -1445,6 +1434,26 @@ describe('a full request queue (#236)', () => {
       data: { path: '/studies/NCT05956821', reason: 'request_queue_full', retryAfter: 50 },
     });
     expect(mockService.getStudy).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the candidates of clinicaltrials_find_eligible when a funnel count is refused a place', async () => {
+    mockService.countStudies.mockResolvedValueOnce(298).mockRejectedValueOnce(refusal('/studies'));
+
+    const result = await runToolContract(findEligible, eligibleInput);
+
+    expect(result.isError).toBeFalsy();
+    expect(result.structuredContent).toMatchObject({
+      studies: [{ protocolSection: { identificationModule: { nctId: 'NCT06323538' } } }],
+      totalCount: 1,
+      notice: expect.stringContaining(
+        'The funnel counts locationMatched and statusMatched are missing',
+      ),
+    });
+    expect((result.structuredContent as { funnel: unknown }).funnel).toEqual({
+      conditionMatched: 298,
+      demographicsMatched: 1,
+    });
+    expect(mockService.countStudies).toHaveBeenCalledTimes(2);
   });
 
   it('gives no hint that a busy queue would make wrong: no more calls, no retries claimed', () => {

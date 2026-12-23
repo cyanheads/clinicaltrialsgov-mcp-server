@@ -36,6 +36,7 @@ import {
   type StatisticsIndex,
   searchAreaNames,
   searchFields,
+  withoutHistoric,
 } from './field-search.js';
 import { geoFilterShapeMessage } from './geo-filter-message.js';
 import {
@@ -44,6 +45,7 @@ import {
   type FieldValueStats,
   isStudyCount,
   type PagedStudiesResponse,
+  type RawStudyShape,
   type SearchAreaGroup,
   type SearchParams,
   type Study,
@@ -85,7 +87,8 @@ const MIN_INTERVAL_MS = 1000;
  * the call with this server's own `retry_deadline_exceeded` rather than the
  * client's untyped timeout. Measured from the call's first reach into the
  * service; each attempt also stops at `CT_REQUEST_TIMEOUT_MS`. A request whose
- * slot cannot open with ANSWER_RESERVE_MS of it left is refused when it asks.
+ * slot cannot open with ANSWER_RESERVE_MS of it left is refused when it asks,
+ * and so is a call that joins another call's queued read (shareRead).
  */
 const CALL_BUDGET_MS = 50_000;
 /**
@@ -96,10 +99,18 @@ const CALL_BUDGET_MS = 50_000;
  */
 const ANSWER_RESERVE_MS = MIN_INTERVAL_MS / 2;
 /**
- * Timeout for each reference read (readReference): the field index's default
- * `/studies/metadata` (~176 KB), and the two behind the second AREA[] and
- * `sort` tier, `/studies/metadata?includeIndexedOnly=true` (~198 KB) and
- * `/studies/search-areas` (~25 KB). Measured at 0.13–0.29 s (2026-11-13), and
+ * Parameters of every `/studies/metadata` read whose answer reaches a caller or
+ * the field index. Upstream leaves the descriptions of 216 record fields out of
+ * the default read and gives them only here, with the pieces of an earlier data
+ * model beside them, which withoutHistoric drops (2026-12-22). The rest of the
+ * tree is the same.
+ */
+const METADATA_PARAMS = { includeHistoricOnly: 'true' };
+/**
+ * Timeout for each reference read (shareRead): the field index's
+ * `/studies/metadata?includeHistoricOnly=true` (~191 KB), and the two behind the
+ * second AREA[] and `sort` tier, `/studies/metadata?includeIndexedOnly=true`
+ * (~198 KB) and `/studies/search-areas` (~25 KB). Measured at 0.14–0.26 s (2026-12-22), and
  * 0.16–0.31 s and 0.12–0.66 s (2026-11-03); 5 s is many times the slowest.
  * Each read gets one attempt, timed from its pacer slot. A call that validates
  * or corrects names waits at most a gap plus this on the field index, and one
@@ -147,7 +158,7 @@ const ENROLLMENT_SENTINEL_FILTER = 'NOT AREA[EnrollmentCount]99999999';
  * Colloquial / legacy field labels that map unambiguously to a canonical v2
  * piece. ClinicalTrials.gov's UI and legacy facets surface labels like
  * "Recruitment Status" that aren't API v2 piece names, so models reach for them
- * by reflex. Applied in normalizeFields as an auto-correct (mirroring the
+ * by reflex. Applied in recordPiece as an auto-correct (mirroring the
  * case/whitespace fix) so the call succeeds instead of erroring with a
  * did-you-mean. Keyed by lowercased, separator-stripped input — a Map, since a
  * caller's `constructor` would otherwise read an object literal's prototype.
@@ -168,7 +179,7 @@ const KNOWN_FIELD_RENAMES = new Map([
  * forms a caller needs most.
  */
 const BRACKET_RULE =
-  '`[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value, AREA[FieldName]RANGE[min, max], or SEARCH[Location](…), which the free-text params accept as well as advancedFilter; a bracket anywhere else fails unless quoted or backslash-escaped.';
+  '`[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value, AREA[FieldName]RANGE[min, max], or SEARCH[Location](…), which the free-text params accept as well as advancedFilter; a bracket anywhere else fails unless quoted.';
 
 /**
  * The expression forms a `query_parse_error` quotes — in its message
@@ -690,6 +701,71 @@ function noCauseNamed(text: string, expression: string): McpError {
 }
 
 /**
+ * The whole body of a 400 that names no cause, without the label every parse
+ * error carries. Drawn, in every query parameter, by a date upstream cannot
+ * read (a month past 12 or a day past 31 as the upper bound of a RANGE[], or as
+ * a value on its own) and by a number past 2147483647; by a page token sent
+ * under another sort (pageTokenUnusable); and by a filter.geo coordinate out of
+ * range, which the tools refuse before any request (probed 2026-12-22).
+ */
+const SEARCH_ERROR = 'Search error';
+
+/**
+ * Whether a search carries query text a caller wrote: a `query.*` parameter, or
+ * a `filter.advanced` holding more than the enrollment clause the service adds.
+ */
+function carriesQueryText(params: Readonly<Record<string, string>>): boolean {
+  const advanced = params['filter.advanced'];
+  return (
+    (advanced !== undefined && advanced !== ENROLLMENT_SENTINEL_FILTER) ||
+    Object.keys(params).some((name) => name.startsWith('query.'))
+  );
+}
+
+/**
+ * A query answered with SEARCH_ERROR alone. The hint names the two values known
+ * to draw it in place of the declared one, which opens on brackets and quotes.
+ */
+function queryUnreadable(): McpError {
+  return validationError(
+    `ClinicalTrials.gov answered the query with only "${SEARCH_ERROR}" and named no cause. The usual one is a date it cannot read, such as one with a month past 12: write dates as yyyy-MM-dd, as in ${DATE_RANGE}. A number past 2147483647 fails the same way.`,
+    {
+      reason: 'query_parse_error',
+      recovery: {
+        hint: 'Write each date in the query as yyyy-MM-dd, with a month from 01 to 12 and a day that month has, and keep each number at or below 2147483647. If the query holds neither, send its terms one at a time to find the one ClinicalTrials.gov refuses.',
+      },
+    },
+    { literals: [DATE_RANGE] },
+  );
+}
+
+/**
+ * Upstream's answer to a page token sent without the sort it was issued under,
+ * when the search has neither a query nor a filter; one that has either draws
+ * SEARCH_ERROR (probed 2026-12-22).
+ */
+const TOKEN_ERROR = 'Incorrect pageToken';
+
+/**
+ * A page token answered with SEARCH_ERROR or TOKEN_ERROR alone, as one is when
+ * the sort it was issued under is dropped, a sort is added, or the number of
+ * sort keys changes. The query and filters were answered on the page that
+ * issued the token, so neither is blamed, though a query changed since can draw
+ * SEARCH_ERROR too: the hint settles both.
+ */
+function pageTokenUnusable(body: string): McpError {
+  return validationError(
+    `ClinicalTrials.gov could not continue from this pageToken and answered only "${body}". The usual cause is a sort that differs from the one on the page that returned the token.`,
+    {
+      reason: 'page_token_invalid',
+      recovery: {
+        hint: 'Repeat the call with the query, filters, and sort of the page that returned this token, or drop pageToken to start again from the first page.',
+      },
+    },
+  );
+}
+
+/**
  * DISTANCE[] on one field that is not a point. `entry` is the field the
  * upstream path names; without it the path stands in for the piece.
  */
@@ -917,32 +993,66 @@ function isPacerShed(err: unknown): err is McpError {
 }
 
 /**
- * The request queue had no place for a request none of whose attempts ran, so
- * ClinicalTrials.gov never saw it. `data.retryAfter` is the pacer's: whole
- * seconds until the queue as it stands has drained, at least 1.
+ * Whether the pacer refused a request as it asked with no other waiting: the gap
+ * behind the last start was then its only wait, and the call's spent budget what
+ * kept it from being sent. A request refused later (`wait_elapsed`) had others
+ * ahead when it asked, whatever is left of them.
  */
-function queueFull(path: string, shed: McpError): McpError {
-  return rateLimited(
-    `This server's own request queue is full, and this request was not sent: no place in it opens in time for the call's ${CALL_BUDGET_MS} ms budget.`,
-    { path, reason: 'request_queue_full', retryAfter: shed.data?.retryAfter },
-    { cause: shed },
-  );
+function nothingWaited(shed: McpError): boolean {
+  return shed.data?.shedKind === 'wait_projected' && shed.data.queueDepth === 0;
+}
+
+/** A request in the queue: what it asks for, and the call whose budget bounds its wait. */
+interface Place {
+  call: Context;
+  path: string;
+}
+
+/** The refusals of requests never sent (refusal), each with the call whose budget it was judged on. */
+const refusedOn = new WeakMap<McpError, Context>();
+
+/**
+ * The error of a request none of whose attempts ran, so ClinicalTrials.gov never
+ * saw it. `retryAfter` is the whole seconds until the queue as it stands has
+ * drained, or undefined when nothing waited ahead of the request: only the
+ * call's own spent budget then stood in the way, and the queue is not named.
+ */
+function refusal(
+  { call, path }: Place,
+  retryAfter: number | undefined,
+  cause?: McpError,
+): McpError {
+  const options = cause && { cause };
+  const err =
+    retryAfter === undefined
+      ? timeout(
+          `This call's ${CALL_BUDGET_MS} ms time budget ran out before its next request could be sent.`,
+          { path, reason: 'retry_deadline_exceeded', deadlineMs: CALL_BUDGET_MS },
+          options,
+        )
+      : rateLimited(
+          `This server's own request queue is full, and this request was not sent: no place in it opens in time for the call's ${CALL_BUDGET_MS} ms budget.`,
+          { path, reason: 'request_queue_full', retryAfter },
+          options,
+        );
+  refusedOn.set(err, call);
+  return err;
+}
+
+/** Whether `err` is this server's refusal of a request it never sent (refusal), whichever reason it carries. */
+function isRefusal(err: unknown): err is McpError {
+  return err instanceof McpError && refusedOn.has(err);
 }
 
 /**
  * Whether a failed reference read ends the call waiting on it, where any other
  * failure leaves the call to go on without the read: its caller cancelled, or
- * the request queue had no place for the read. ClinicalTrials.gov never saw a
- * read the queue refused, so going on would send names unchecked because this
- * server was busy.
+ * the read was refused a place in the queue. ClinicalTrials.gov never saw a
+ * refused read, so going on would send names unchecked because this server was
+ * busy or the call's budget spent.
  */
 function endsCall(err: unknown, ctx: Context): boolean {
-  return ctx.signal.aborted || isQueueFull(err);
-}
-
-/** Whether `err` is this server's refusal of a request its queue had no place for (queueFull). */
-function isQueueFull(err: unknown): err is McpError {
-  return err instanceof McpError && err.data?.reason === 'request_queue_full';
+  return ctx.signal.aborted || isRefusal(err);
 }
 
 /**
@@ -1059,7 +1169,7 @@ function exhausted(path: string, failure: RetryableFailure, retries: number): Mc
         });
       }
       if (status === 408 || status === 504) {
-        return timeout(`ClinicalTrials.gov timed out (HTTP ${status}) on every attempt`, {
+        return timeout(`ClinicalTrials.gov timed out (HTTP ${status}) on the last attempt`, {
           path,
           lastError,
           lastStatus: status,
@@ -1070,7 +1180,7 @@ function exhausted(path: string, failure: RetryableFailure, retries: number): Mc
     }
     case 'timeout':
       return timeout(
-        `ClinicalTrials.gov sent no answer to ${path} within ${failure.timeoutMs} ms on every attempt`,
+        `ClinicalTrials.gov sent no answer to ${path} within ${failure.timeoutMs} ms on the last attempt`,
         {
           path,
           lastError: 'TimeoutError',
@@ -1104,17 +1214,18 @@ function attemptFailed(path: string, failure: RetryableFailure): string {
 }
 
 /**
- * The error a request ends with when the request queue has no place for its
- * next attempt: the code and data the last attempt earned (`spent`, from
- * exhausted), worded without the retries that were never sent.
+ * The error a request ends with when its next attempt is refused a place in the
+ * queue: the code and data the last attempt earned (`spent`, from exhausted),
+ * worded without the retries that were never sent, and naming what stood in the
+ * way as refusal does.
  */
 function retryUnqueued(path: string, { failure, spent }: FailedAttempt, shed: McpError): McpError {
-  return new McpError(
-    spent.code,
-    `${attemptFailed(path, failure)}, and this server's own request queue has no place for another attempt in time for the call's ${CALL_BUDGET_MS} ms budget.`,
-    spent.data,
-    { cause: shed },
-  );
+  const unsent = nothingWaited(shed)
+    ? `the call's ${CALL_BUDGET_MS} ms time budget ran out before another attempt could be sent`
+    : `this server's own request queue has no place for another attempt in time for the call's ${CALL_BUDGET_MS} ms budget`;
+  return new McpError(spent.code, `${attemptFailed(path, failure)}, and ${unsent}.`, spent.data, {
+    cause: shed,
+  });
 }
 
 /**
@@ -1192,6 +1303,116 @@ function fieldIndexFrom(tree: FieldNode[]): FieldIndex {
     });
   }
   return index;
+}
+
+/**
+ * The record piece a caller's field name means: the piece as written, or after
+ * trimming its surrounding whitespace, folding its case, reading it as a metadata
+ * path, or applying a legacy rename. Undefined when it means none. The names a
+ * search sends and the ones its page cap is judged on both come from here.
+ */
+function recordPiece(name: string, { byPiece, caseFold, paths }: FieldIndex): string | undefined {
+  const trimmed = name.trim();
+  if (byPiece.has(trimmed)) return trimmed;
+  const lowered = trimmed.toLowerCase();
+  return (
+    caseFold.get(lowered) ??
+    paths.exact.get(trimmed) ??
+    paths.fold.get(lowered) ??
+    KNOWN_FIELD_RENAMES.get(lowered.replace(/[\s_]+/g, ''))
+  );
+}
+
+/** How many repeated (`[]`) groups sit above a metadata path. */
+function repeatedGroupsAbove(path: string, { byPiece, paths }: FieldIndex): number {
+  const segments = path.split('.');
+  let count = 0;
+  for (let depth = 1; depth < segments.length; depth++) {
+    const group = paths.exact.get(segments.slice(0, depth).join('.'));
+    if (group !== undefined && isArrayType(byPiece.get(group)?.type)) count++;
+  }
+  return count;
+}
+
+/** The section of a study record that holds its posted results. */
+const RESULTS_PATH = 'resultsSection';
+/** The parts of the protocol a study files any number of: its sites, planned outcomes, and references. */
+const UNBOUNDED_PATHS = [
+  'protocolSection.contactsLocationsModule.locations',
+  'protocolSection.outcomesModule',
+  'protocolSection.referencesModule',
+];
+
+/** Whether a metadata path is `group` or sits under it. */
+function isWithin(path: string, group: string): boolean {
+  return path === group || path.startsWith(`${group}.`);
+}
+
+/** The module that holds a study's NCT ID and its previous ones. */
+const ID_MODULE_PATH = 'protocolSection.identificationModule';
+/** The two leaves that say which IDs a study answers to, by piece and record key. */
+const ID_LEAVES = [
+  { piece: 'NCTId', key: 'nctId' },
+  { piece: 'NCTIdAlias', key: 'nctIdAliases' },
+] as const;
+type IdLeaf = (typeof ID_LEAVES)[number];
+
+/**
+ * The ID leaves a `fields` list does not already carry; none when it is absent,
+ * which returns whole records. Judged on the names as given, by the fixed
+ * spellings that reach the two (a piece or a path, in any case), so the answer is
+ * the same on a page that could not read the field index.
+ */
+function missingIdLeaves(fields: readonly string[] | undefined): readonly IdLeaf[] {
+  if (!fields?.length) return [];
+  const named = new Set(fields.map((name) => name.trim().toLowerCase()));
+  const carried = (...spellings: string[]) =>
+    spellings.some((spelling) => named.has(spelling.toLowerCase()));
+  if (carried('ProtocolSection', 'IdentificationModule', ID_MODULE_PATH)) return [];
+  return ID_LEAVES.filter(({ piece, key }) => !carried(piece, `${ID_MODULE_PATH}.${key}`));
+}
+
+/** The study a record is, read from its ID leaves. */
+function identityOf(study: Study): StudyIdentity {
+  const ids = (study as RawStudyShape).protocolSection?.identificationModule;
+  return {
+    aliases: ids?.nctIdAliases ?? [],
+    ...(ids?.nctId === undefined ? {} : { nctId: ids.nctId }),
+  };
+}
+
+/**
+ * A record without the ID leaves the service added to its `fields`. Upstream
+ * keeps an empty module where a study lacks a requested field, so a module or
+ * section the removal empties goes too, unless `reaches` says a name the caller
+ * gave sits under it.
+ */
+function withoutIdLeaves(
+  study: Study,
+  added: readonly IdLeaf[],
+  reaches: (path: string) => boolean,
+): Study {
+  const { protocolSection, ...rest } = study as RawStudyShape;
+  if (!protocolSection) return study;
+  const { identificationModule, ...modules } = protocolSection;
+  const ids = { ...identificationModule };
+  for (const { key } of added) delete ids[key];
+  const keepsModule = Object.keys(ids).length > 0 || reaches(ID_MODULE_PATH);
+  const section = { ...(keepsModule ? { identificationModule: ids } : {}), ...modules };
+  return Object.keys(section).length > 0 || reaches('protocolSection')
+    ? { protocolSection: section, ...rest }
+    : rest;
+}
+
+/** The search without its `fields`, for whole records at no more than `cap` to a page. */
+function forFullRecords(params: SearchStudiesParams, cap: number): SearchStudiesParams {
+  return { ...params, fields: undefined, pageSize: Math.min(params.pageSize ?? cap, cap) };
+}
+
+/** The search with the ID leaves appended to its `fields`. */
+function withIdLeaves(params: SearchStudiesParams, leaves: readonly IdLeaf[]): SearchStudiesParams {
+  if (leaves.length === 0) return params;
+  return { ...params, fields: [...(params.fields ?? []), ...leaves.map(({ piece }) => piece)] };
 }
 
 /**
@@ -1286,6 +1507,24 @@ export interface SearchStudiesParams extends SearchParams {
    * index, so the call spends no `/studies/metadata` read on it.
    */
   fixedFields?: boolean;
+  /**
+   * `fields` only trims records the caller can also read whole: a request with
+   * no room for the list goes out without it, asking for this many studies at
+   * most. `fullRecords` on the result says so.
+   */
+  fullRecordPageSize?: number;
+  /**
+   * Beside `filterIds`, report which study each record is in `identities`: the
+   * ID leaves join a `fields` list that lacks them, when at least one ID still
+   * fits beside them, and what was added comes off the records again.
+   */
+  identifyStudies?: boolean;
+}
+
+/** Which study a record is: its own NCT ID, and the previous (alias) IDs that resolve to it. */
+export interface StudyIdentity {
+  aliases: string[];
+  nctId?: string;
 }
 
 /** A search page, plus the `filterIds` its request had no room for. */
@@ -1294,6 +1533,14 @@ export interface SearchStudiesResult extends PagedStudiesResponse {
   continuationTooLong?: true;
   /** Trailing `filterIds` left out of the request, in order. Absent when every ID went out. */
   deferredIds?: string[];
+  /** Under `fullRecordPageSize`: the request had no room for `fields`, so `studies` are whole records. */
+  fullRecords?: true;
+  /**
+   * Under `identifyStudies`, each study's identity, in the order of `studies`;
+   * `no_room` when not even one ID fitted beside the leaves that carry it, and the
+   * request went out without them.
+   */
+  identities?: StudyIdentity[] | 'no_room';
   /**
    * Under `addSiteGeoPoint`, for `fields` that reach the sites without their
    * coordinates: `added` when LocationGeoPoint went out beside them, `no_room`
@@ -1318,10 +1565,11 @@ export interface FieldValuesAnswer {
 
 /**
  * What a search's `fields` list projects, as far as its page size goes (see
- * classifyProjection): posted results, the whole protocol section, neither,
- * or a list the field index could not check.
+ * classifyProjection): posted results or a leaf nested in them, the whole
+ * protocol section, another group or a leaf a study can file any number of, none
+ * of these, or a list the field index could not check.
  */
-export type ProjectionClass = 'other' | 'protocol' | 'results' | 'unclassifiable';
+export type ProjectionClass = 'group' | 'other' | 'protocol' | 'results' | 'unclassifiable';
 
 /** Constructor options for overriding retry/backoff/validation behavior (primarily for tests). */
 export interface ClinicalTrialsServiceOptions {
@@ -1340,6 +1588,20 @@ export interface ClinicalTrialsServiceOptions {
    * the index in-memory.
    */
   validateFieldsLocally?: boolean;
+}
+
+/** The reference reads every call shares (ClinicalTrialsService.shareRead), and what each comes to. */
+interface SharedReads {
+  fieldIndex: FieldIndex;
+  indexOnly: ExtendedName[];
+  searchAreas: ExtendedName[];
+}
+
+/** A shared read in flight, or its answer, kept. */
+interface SharedRead<T> {
+  answer: Promise<T>;
+  /** Its request's place in the queue; absent on an index a field search's own read built. */
+  place?: Place;
 }
 
 export class ClinicalTrialsService {
@@ -1369,27 +1631,26 @@ export class ClinicalTrialsService {
     name: 'clinicaltrials.gov',
     minStartGapMs: MIN_INTERVAL_MS,
   });
+  /**
+   * The requests waiting in the pacer, in arrival order, and when the last one
+   * started: what the pacer holds and does not show, kept so a call that joins a
+   * queued read can be told when that read's slot opens (shareRead).
+   */
+  private readonly line = new Set<Place>();
+  private lastStartAt = Number.NEGATIVE_INFINITY;
   /** When each call's budget runs out, set the first time the call reaches the service. */
   private readonly deadlineByCall = new WeakMap<Context, number>();
   /**
-   * The field index for the process: its read in flight (loadFieldIndex), or
-   * the index once one is built — by that read, or by a field search's own
-   * read after it failed — and then kept. Cleared when the read fails, so the
-   * next call reads afresh.
+   * The reads every call shares (shareRead), each cleared when it fails, so a
+   * source that is down costs only its own re-read: the field index, which a
+   * field search's own read can also build after the shared one failed, and the
+   * two reads behind the second tier.
    */
-  private fieldIndexLoad: Promise<FieldIndex> | undefined;
+  private readonly shared: { [K in keyof SharedReads]?: SharedRead<SharedReads[K]> } = {};
   /** Each call's one wait on the field index, shared by every consumer in that call. */
   private readonly fieldIndexByCall = new WeakMap<Context, Promise<FieldIndex>>();
-  /**
-   * The two reads behind the second tier, each kept once it succeeds and
-   * cleared when it fails, so a source that is down costs only its own re-read.
-   */
-  private indexOnlyRead: Promise<ExtendedName[]> | undefined;
-  private searchAreasRead: Promise<ExtendedName[]> | undefined;
   /** Each call's one attempt at the second tier, shared by every consumer in that call. */
   private readonly extendedByCall = new WeakMap<Context, Promise<ExtendedIndex | undefined>>();
-  /** The call whose budget each refused reference read was judged on (awaitShared). */
-  private readonly refusedOn = new WeakMap<McpError, Context>();
   /** Each value-statistics call's one attempt at its second tier, the index-only read alone. */
   private readonly statisticsByCall = new WeakMap<Context, Promise<StatisticsIndex | undefined>>();
 
@@ -1413,7 +1674,9 @@ export class ClinicalTrialsService {
    * single-ID exception uses the normalized fields and sort. Under `addSiteGeoPoint`,
    * LocationGeoPoint joins a `fields` list that reaches the sites without it
    * after every correction, when the finished request has room for it
-   * (fitSiteGeoPoint). `fixedFields` sends `fields` without the local check.
+   * (fitSiteGeoPoint). `fixedFields` sends `fields` without the local check,
+   * `fullRecordPageSize` lets a request that has no room for them go without
+   * (fitPage), and `identifyStudies` says which study each record is.
    */
   async searchStudies(params: SearchStudiesParams, ctx: Context): Promise<SearchStudiesResult> {
     const sortCorrections: SortCorrection[] = [];
@@ -1437,28 +1700,50 @@ export class ClinicalTrialsService {
     if (sortCorrections.length > 0) {
       ctx.log.notice('Sort field auto-corrected', { corrections: sortCorrections });
     }
+    const named = params.fields;
     let deferredIds: string[] = [];
+    let idLeaves: readonly IdLeaf[] | 'no_room' | undefined;
     if (params.filterIds?.length) {
       const fit = this.fitFilterIds(params.filterIds, beforeNormalization, params);
-      params = { ...params, filterIds: fit.sent };
+      params = fit.params;
       deferredIds = fit.deferred;
+      idLeaves = fit.idLeaves;
     }
-    const { params: sending, siteGeoPoint } = this.fitSiteGeoPoint(params, index);
+    const { params: sending, siteGeoPoint } = this.fitPage(params, index);
     const q = this.buildSearchQuery(sending);
     ctx.log.debug('searchStudies', { paramKeys: Object.keys(q), deferred: deferredIds.length });
     const page = await this.fetchJson<PagedStudiesResponse>('/studies', q, ctx);
-    // Measure a replacement cursor on the normalized, fitted criteria. Only
-    // coordinates added for the sort can fall away on the next page (#217).
+    // The next page is measured as it would go out: what the server added to
+    // this one can fall away there (#217, #252).
     const continuationTooLong =
       page.nextPageToken &&
-      this.searchTargetBytes({ ...params, pageToken: page.nextPageToken }) >
-        UPSTREAM_MAX_REQUEST_TARGET_BYTES;
+      !this.searchFits(this.fitPage({ ...params, pageToken: page.nextPageToken }, index).params);
+    const fullRecords = params.fullRecordPageSize !== undefined && !sending.fields;
+    const identities = idLeaves === 'no_room' ? idLeaves : idLeaves && page.studies.map(identityOf);
+    const added = fullRecords || idLeaves === 'no_room' ? [] : (idLeaves ?? []);
+    const paths = (named ?? []).flatMap((name) => index?.byPiece.get(name)?.path ?? []);
+    const reaches = (group: string) => paths.some((path) => isWithin(path, group));
+    const studies =
+      added.length > 0
+        ? page.studies.map((study) => withoutIdLeaves(study, added, reaches))
+        : page.studies;
     return {
       ...page,
+      studies,
       ...(continuationTooLong ? { continuationTooLong: true } : {}),
       ...(deferredIds.length > 0 ? { deferredIds } : {}),
+      ...(fullRecords ? { fullRecords: true } : {}),
+      ...(identities ? { identities } : {}),
       ...(siteGeoPoint ? { siteGeoPoint } : {}),
     };
+  }
+
+  /**
+   * Whether ClinicalTrials.gov accepts a search request as long as this one,
+   * percent-encoded, with the parameters as given. Sends nothing.
+   */
+  searchFits(params: SearchParams): boolean {
+    return this.searchTargetBytes(params) <= UPSTREAM_MAX_REQUEST_TARGET_BYTES;
   }
 
   /**
@@ -1541,12 +1826,14 @@ export class ClinicalTrialsService {
     return response.studies;
   }
 
-  /** Get field definitions (metadata tree) from the data model. */
-  getMetadata(includeIndexedOnly: boolean, ctx: Context): Promise<FieldNode[]> {
+  /** Get field definitions (metadata tree) from the data model, read as METADATA_PARAMS says. */
+  async getMetadata(includeIndexedOnly: boolean, ctx: Context): Promise<FieldNode[]> {
     ctx.log.debug('getMetadata', { includeIndexedOnly });
-    const params: Record<string, string> = {};
+    const params: Record<string, string> = { ...METADATA_PARAMS };
     if (includeIndexedOnly) params.includeIndexedOnly = 'true';
-    return this.fetchJson<FieldNode[]>('/studies/metadata', params, ctx, { jsonFormat: false });
+    return withoutHistoric(
+      await this.fetchJson<FieldNode[]>('/studies/metadata', params, ctx, { jsonFormat: false }),
+    );
   }
 
   /**
@@ -1642,7 +1929,7 @@ export class ClinicalTrialsService {
         error: err instanceof Error ? err.message : String(err),
       });
       index = fieldIndexFrom(await this.getMetadata(false, ctx));
-      this.fieldIndexLoad = Promise.resolve(index);
+      this.shared.fieldIndex = { answer: Promise.resolve(index) };
     }
     return searchFields(query, index.entries, limit);
   }
@@ -1663,18 +1950,25 @@ export class ClinicalTrialsService {
   }
 
   /**
-   * What a search's `fields` list projects, for the tool's per-page cap:
-   * `results` when a name is ResultsSection or a group under it
-   * (OutcomeMeasuresModule, OutcomeMeasure); otherwise `protocol` when a name
-   * is the protocol section itself, the `STRUCT` at path `protocolSection` — a
-   * module or leaf under it does not count; otherwise `other`, a leaf under
-   * results (OutcomeMeasureTitle) included, and a name the field index does
-   * not hold, which validation then refuses. A list that earns both classes
-   * takes `results`, whose cap is the lower. Names are looked up as the caller sent
-   * them, with the folds field normalization applies: surrounding whitespace,
-   * case, and a metadata path in place of its piece. `unclassifiable` when
-   * local validation is disabled or the field index cannot be read; the read is
-   * the call's one attempt, which the search's own validation then shares.
+   * What a search's `fields` list projects, for the tool's per-page cap. The
+   * list takes the class with the lowest cap any of its names earns, in this
+   * order:
+   *
+   * - `results`: ResultsSection, a group under it (OutcomeMeasuresModule,
+   *   OutcomeMeasure), or a leaf under it with two or more repeated groups above
+   *   it (OutcomeMeasurementValue), counted on the field metadata.
+   * - `protocol`: the protocol section itself, the `STRUCT` at path
+   *   `protocolSection`.
+   * - `group`: any other group (StatusModule, DerivedSection), a leaf of the
+   *   study sites (LocationCity), planned outcomes (PrimaryOutcomeMeasure), or
+   *   references (ReferencePMID), or any other leaf under results
+   *   (OutcomeMeasureTitle).
+   * - `other`: every other leaf, and a name the field index does not hold, which
+   *   validation then refuses.
+   *
+   * Names are read as the search will send them (recordPiece). `unclassifiable`
+   * when local validation is disabled or the field index cannot be read; the
+   * read is the call's one attempt, which the search's own validation then shares.
    *
    * @throws the caller's cancellation, or the queue's refusal of the read
    * (endsCall), neither passed off as an unreadable index.
@@ -1688,22 +1982,21 @@ export class ClinicalTrialsService {
       if (endsCall(err, ctx)) throw err;
       return 'unclassifiable';
     }
-    const { byPiece, caseFold, paths } = index;
-    // Each named group's metadata path; a leaf, or a name the index lacks, adds none.
-    const groupPaths = fields.flatMap((name) => {
-      const trimmed = name.trim();
-      const lowered = trimmed.toLowerCase();
-      const piece = byPiece.has(trimmed)
-        ? trimmed
-        : (caseFold.get(lowered) ?? paths.exact.get(trimmed) ?? paths.fold.get(lowered));
-      const entry = piece === undefined ? undefined : byPiece.get(piece);
-      return entry !== undefined && isStruct(entry) ? [entry.path] : [];
-    });
-    const reachesResults = groupPaths.some(
-      (path) => path === 'resultsSection' || path.startsWith('resultsSection.'),
+    const classes = new Set(
+      fields.map((name): ProjectionClass => {
+        const piece = recordPiece(name, index);
+        const entry = piece === undefined ? undefined : index.byPiece.get(piece);
+        if (!entry) return 'other';
+        const { path } = entry;
+        const group = isStruct(entry);
+        if (isWithin(path, RESULTS_PATH)) {
+          return group || repeatedGroupsAbove(path, index) > 1 ? 'results' : 'group';
+        }
+        if (path === 'protocolSection') return 'protocol';
+        return group || UNBOUNDED_PATHS.some((part) => isWithin(path, part)) ? 'group' : 'other';
+      }),
     );
-    if (reachesResults) return 'results';
-    return groupPaths.includes('protocolSection') ? 'protocol' : 'other';
+    return (['results', 'protocol', 'group'] as const).find((c) => classes.has(c)) ?? 'other';
   }
 
   /* ------------------------------------------------------------------ */
@@ -1769,7 +2062,7 @@ export class ClinicalTrialsService {
   }
 
   /**
-   * The reads run on their own signal and timeout (readReference); this call's
+   * The reads run on their own signal and timeout (shareRead); this call's
    * wait on them ends with its cancellation or its budget, and a call with no
    * budget left starts neither. A budget that ends the wait degrades the call
    * like a failed read, and its next request reports the expiry.
@@ -1841,12 +2134,11 @@ export class ClinicalTrialsService {
   }
 
   private readIndexOnly(ctx: Context): Promise<ExtendedName[]> {
-    this.indexOnlyRead ??= this.readReference<FieldNode[]>(
-      '/studies/metadata',
+    return this.shareRead(
+      'indexOnly',
+      { call: ctx, path: '/studies/metadata' },
       { includeIndexedOnly: 'true' },
-      ctx,
-    )
-      .then((tree) => {
+      (tree: FieldNode[]) => {
         const names = indexOnlyNames(tree);
         /**
          * A tree that flags no index-only piece (the default one, say) is a
@@ -1859,67 +2151,106 @@ export class ClinicalTrialsService {
           );
         }
         return names;
-      })
-      .catch((err: unknown) => {
-        this.indexOnlyRead = undefined;
-        throw err;
-      });
-    return this.indexOnlyRead;
+      },
+    );
   }
 
   private readSearchAreas(ctx: Context): Promise<ExtendedName[]> {
-    this.searchAreasRead ??= this.readReference<SearchAreaGroup[]>('/studies/search-areas', {}, ctx)
-      .then(searchAreaNames)
+    return this.shareRead(
+      'searchAreas',
+      { call: ctx, path: '/studies/search-areas' },
+      {},
+      (groups: SearchAreaGroup[]) => searchAreaNames(groups),
+    );
+  }
+
+  /**
+   * The reference read every call shares under `key`: the one in flight, its
+   * answer once there is one, or a read sent now, built from its body by `build`
+   * and dropped when it fails.
+   *
+   * It is one attempt under its own short timeout, on a context of its own —
+   * its own signal and budget, never the caller's: one caller cancelling or
+   * running out of time must not fail it for the rest. Each caller's wait ends
+   * on its own instead (untilCallEnds).
+   *
+   * Its wait for a slot is the exception, bounded by the budget of a call. The
+   * call that sends it is judged by the pacer, since a read that cannot go out
+   * in that call's time would hold it for nothing. A call that joins one still
+   * in the queue is judged here, once and on its own budget, by the same test:
+   * refused, it leaves the read in its place for the others. A read already
+   * sent refuses no one.
+   *
+   * @throws the refusal of a call joining a read it cannot wait for.
+   */
+  private shareRead<K extends keyof SharedReads, Body>(
+    key: K,
+    place: Place,
+    params: Record<string, string>,
+    build: (body: Body) => SharedReads[K],
+  ): Promise<SharedReads[K]> {
+    const shared: { [P in K]?: SharedRead<SharedReads[P]> } = this.shared;
+    const joined = shared[key];
+    if (joined) {
+      this.admit(place.call, joined.place);
+      return joined.answer;
+    }
+    const answer = this.fetchJson<Body>(
+      place.path,
+      params,
+      { ...place.call, signal: new AbortController().signal },
+      { jsonFormat: false, maxRetries: 0, place, timeoutMs: this.extendedReadTimeoutMs },
+    )
+      .then(build)
       .catch((err: unknown) => {
-        this.searchAreasRead = undefined;
+        // A field search's own read may have kept an index in the meantime.
+        if (shared[key]?.answer === answer) delete shared[key];
         throw err;
       });
-    return this.searchAreasRead;
+    shared[key] = { answer, place };
+    return answer;
   }
 
   /**
-   * One attempt at a reference read — the field index, or one behind the
-   * second tier — under its own short timeout. It runs on a context of its
-   * own — its own signal and budget, never the caller's: concurrent callers
-   * await the same read, so one caller cancelling or running out of time must
-   * not fail it for the rest. Each caller's wait ends on its own instead
-   * (untilCallEnds), and the read stays bounded by its timeout.
-   *
-   * Its wait for a slot is the exception: bounded by the budget of `ctx`, the
-   * call that starts it, since a read that cannot go out in that call's time
-   * would hold it for nothing. A refusal is recorded as judged on that budget,
-   * so another call waiting on the read can ask on its own (awaitShared).
+   * Refuse `call` the read at `place` when its slot opens later than the call can
+   * wait: for its own spent budget when nothing waits ahead of the read, else for
+   * the queue (refusal). One no longer in the queue has been sent, or refused
+   * on the budget of the call that asked for it (awaitShared).
    */
-  private readReference<T>(path: string, params: Record<string, string>, ctx: Context): Promise<T> {
-    return this.fetchJson<T>(
-      path,
-      params,
-      { ...ctx, signal: new AbortController().signal },
-      {
-        jsonFormat: false,
-        maxRetries: 0,
-        queuedFor: ctx,
-        timeoutMs: this.extendedReadTimeoutMs,
-      },
-    ).catch((err: unknown) => {
-      if (isQueueFull(err)) this.refusedOn.set(err, ctx);
-      throw err;
-    });
+  private admit(call: Context, place: Place | undefined): void {
+    if (!place || !this.line.has(place)) return;
+    const ahead = [...this.line].indexOf(place);
+    if (this.opensInMs(ahead) <= this.maxWaitMs(call)) return;
+    throw refusal(
+      { call, path: place.path },
+      ahead === 0 ? undefined : Math.ceil(this.opensInMs(this.line.size) / 1000),
+    );
+  }
+
+  /** Milliseconds until the slot behind `ahead` waiting requests opens, by the pacer's one rule, its start gap. */
+  private opensInMs(ahead: number): number {
+    const gapMs = Math.max(0, this.lastStartAt + MIN_INTERVAL_MS - Date.now());
+    return gapMs + ahead * MIN_INTERVAL_MS;
+  }
+
+  /** The longest a request of `call` may wait for its slot and leave ANSWER_RESERVE_MS for the answer. */
+  private maxWaitMs(call: Context): number {
+    return Math.max(0, this.remainingMs(call) - ANSWER_RESERVE_MS);
   }
 
   /**
-   * A reference read several calls share, as this call waits on it. One the
-   * queue refused on another call's budget says nothing about this call's, so it
-   * is asked for again; refused on this call's own, it ends the call (endsCall).
-   * Each round ends some call's one refusal, so the rounds are bounded. A call
-   * already over asks for nothing.
+   * A reference read several calls share, as this call waits on it. One refused
+   * on another call's budget says nothing about this call's, so it is asked for
+   * again; refused on this call's own, it ends the call (endsCall). Each round
+   * ends some call's one refusal, so the rounds are bounded. A call already over
+   * asks for nothing.
    */
   private async awaitShared<T>(read: () => Promise<T>, ctx: Context): Promise<T> {
     for (;;) {
       try {
         return await read();
       } catch (err) {
-        const judgedOn = isQueueFull(err) ? this.refusedOn.get(err) : undefined;
+        const judgedOn = isRefusal(err) ? refusedOn.get(err) : undefined;
         const askAgain = judgedOn !== undefined && judgedOn !== ctx;
         if (!askAgain || ctx.signal.aborted || this.remainingMs(ctx) === 0) throw err;
       }
@@ -1947,34 +2278,28 @@ export class ClinicalTrialsService {
   }
 
   /**
-   * The process-wide field index: read once through readReference — one
-   * attempt under its short timeout, on a context of its own, so no caller's
-   * end fails it for the rest — and kept once built. A read that fails, or
-   * answers with no fields (fieldIndexFrom), is dropped, and the next call
-   * reads afresh. Every consumer here can do without an index that was asked
-   * for and failed; the one whose answer is the index reads it again itself
-   * (searchFieldDefinitions). A read the queue refused ends the call whose budget
-   * it was refused on (awaitShared, endsCall).
+   * The process-wide field index (shareRead). A read that fails, or answers with
+   * no fields (fieldIndexFrom), is dropped, and the next call reads afresh. Every
+   * consumer here can do without an index that was asked for and failed; the one
+   * whose answer is the index reads it again itself (searchFieldDefinitions). A
+   * refused read ends the call whose budget it was refused on (awaitShared,
+   * endsCall).
    */
   private loadFieldIndex(ctx: Context): Promise<FieldIndex> {
-    if (this.fieldIndexLoad) return this.fieldIndexLoad;
-    const load = this.readReference<FieldNode[]>('/studies/metadata', {}, ctx)
-      .then((tree) => {
-        const index = fieldIndexFrom(tree);
+    return this.shareRead(
+      'fieldIndex',
+      { call: ctx, path: '/studies/metadata' },
+      METADATA_PARAMS,
+      (tree: FieldNode[]) => {
+        const index = fieldIndexFrom(withoutHistoric(tree));
         ctx.log.debug('Field index built', {
           entryCount: index.entries.length,
           caseFoldable: index.caseFold.size,
           areaNames: index.area.names.size,
         });
         return index;
-      })
-      .catch((err: unknown) => {
-        // A field search's fallback may have kept an index in the meantime.
-        if (this.fieldIndexLoad === load) this.fieldIndexLoad = undefined;
-        throw err;
-      });
-    this.fieldIndexLoad = load;
-    return load;
+      },
+    );
   }
 
   /** Milliseconds left of `ctx`'s budget, starting it on the call's first reach into the service. */
@@ -2067,21 +2392,15 @@ export class ClinicalTrialsService {
       // metadata-unavailable warning + fail-open behavior on the same failure.
       return fields;
     }
-    const { area, byPiece, caseFold, paths } = index;
+    const { area } = index;
     const statistics = use === 'statistics';
-    const asWritten = (name: string) => byPiece.has(name) || (statistics && area.names.has(name));
     /** The record tier's spelling of `f`, or undefined when it misses. */
     const record = (f: string): string | undefined => {
-      if (asWritten(f)) return f;
       const trimmed = f.trim();
-      if (asWritten(trimmed)) return trimmed;
-      const lowered = trimmed.toLowerCase();
+      if (statistics && area.names.has(trimmed)) return trimmed;
       return (
-        caseFold.get(lowered) ??
-        paths.exact.get(trimmed) ??
-        paths.fold.get(lowered) ??
-        (statistics ? area.fold.get(lowered) : undefined) ??
-        KNOWN_FIELD_RENAMES.get(lowered.replace(/[\s_]+/g, ''))
+        recordPiece(trimmed, index) ??
+        (statistics ? area.fold.get(trimmed.toLowerCase()) : undefined)
       );
     };
     const resolved = fields.map(record);
@@ -2453,65 +2772,115 @@ export class ClinicalTrialsService {
   }
 
   /**
-   * Split an ID list into the leading run one request carries and the rest.
+   * How many leading IDs one request carries beside the other parameters, with
+   * PAGING_RESERVE_BYTES kept free; 0 when not even the first does. The paging
+   * parameters stay out of the measurement, because upstream accepts a pageToken
+   * replayed against a different ID set without complaint: a fit that moved with
+   * the token would skip or repeat studies silently.
+   */
+  private idsWithRoom(ids: string[], params: SearchParams): number {
+    const budget = UPSTREAM_MAX_REQUEST_TARGET_BYTES - PAGING_RESERVE_BYTES;
+    let bytes = this.searchTargetBytes({
+      ...params,
+      countTotal: undefined,
+      filterIds: ids.slice(0, 1),
+      pageSize: undefined,
+      pageToken: undefined,
+    });
+    let count = 0;
+    for (const id of ids) {
+      if (count > 0) bytes += queryEncodedBytes(`|${id}`);
+      if (bytes > budget) break;
+      count++;
+    }
+    return count;
+  }
+
+  /**
+   * Split an ID list into the leading run one request carries and the rest, and
+   * settle, for every page of the walk alike, what the server adds to `fields`
+   * beside it.
    *
    * Use the original names after the relevance rewrite (`relevance` → `@relevance`,
    * the only correction that lengthens a request). Normalizing fields and sort
    * can shorten names, so fitting on those would change the ID slice if the
-   * metadata index were unavailable on the next page. fitSiteGeoPoint adds
-   * coordinates only if they fit after normalization. PAGING_RESERVE_BYTES
-   * covers the paging parameters, which stay out of the measurement because
-   * upstream accepts a pageToken replayed against a different ID set without
-   * complaint, so a fit that moved with the token would skip or repeat studies
-   * silently. The list never leaves the request empty — that would widen an ID
-   * lookup to the whole registry.
+   * metadata index were unavailable on the next page. The ID leaves
+   * `identifyStudies` adds are counted, and so is a `fields` list the request can
+   * go without; fitSiteGeoPoint adds coordinates only if they fit after
+   * normalization. The list never leaves the request empty — that would widen an
+   * ID lookup to the whole registry.
    *
-   * When the other parameters leave no room for even one ID beside the reserve,
-   * the first ID still goes out alone as long as this page's normalized request
-   * fits: a dotted path can shrink enough to enable replay (#221). The fit is then
-   * one ID on every page, and a page whose token runs it past the limit fails.
+   * When not even one ID fits beside those, they are what goes: the whole
+   * `fields` list under `fullRecordPageSize`, else the ID leaves (`no_room`). When
+   * the caller's own parameters leave no room for one ID beside the reserve, the
+   * first ID still goes out alone as long as this page's normalized request fits:
+   * a dotted path can shrink enough to enable replay (#221). The fit is then one
+   * ID on every page, and a page whose token runs it past the limit fails.
    *
    * @throws request_too_long when the request carrying only the first ID is
    * still past the limit.
    */
   private fitFilterIds(
     ids: string[],
-    params: SearchParams,
-    normalized: SearchParams,
-  ): { deferred: string[]; sent: string[] } {
-    const budget = UPSTREAM_MAX_REQUEST_TARGET_BYTES - PAGING_RESERVE_BYTES;
-    const criteria = {
-      ...params,
-      countTotal: undefined,
-      pageSize: undefined,
-      pageToken: undefined,
-    };
-    const first = ids.slice(0, 1);
-    let bytes = this.searchTargetBytes({ ...criteria, filterIds: first });
-    if (bytes > budget) {
-      const requestBytes = this.searchTargetBytes({ ...normalized, filterIds: first });
-      if (requestBytes <= UPSTREAM_MAX_REQUEST_TARGET_BYTES) {
-        return { sent: first, deferred: ids.slice(1) };
-      }
-      throw validationError(
-        `${ids.length === 1 ? 'The NCT ID does not fit' : `None of the ${ids.length} NCT IDs fits`} in one ClinicalTrials.gov request beside the other search parameters: with a single ID the request needs ${requestBytes} bytes, and the registry accepts at most ${UPSTREAM_MAX_REQUEST_TARGET_BYTES}.`,
-        {
-          reason: 'request_too_long',
-          requestBytes,
-          maxRequestBytes: UPSTREAM_MAX_REQUEST_TARGET_BYTES,
-          recovery: {
-            hint: 'Shorten query, the other free-text queries, or advancedFilter, or request fewer fields — together they leave no room in the request for an NCT ID.',
-          },
+    asGiven: SearchStudiesParams,
+    normalized: SearchStudiesParams,
+  ): {
+    deferred: string[];
+    idLeaves?: readonly IdLeaf[] | 'no_room';
+    params: SearchStudiesParams;
+  } {
+    const identify = asGiven.identifyStudies === true;
+    const leaves = identify ? missingIdLeaves(asGiven.fields) : [];
+    const fullCap = asGiven.fields && asGiven.fullRecordPageSize;
+    const split = (
+      params: SearchStudiesParams,
+      count: number,
+      idLeaves: readonly IdLeaf[] | 'no_room',
+    ) => ({
+      params: { ...params, filterIds: ids.slice(0, count) },
+      deferred: ids.slice(count),
+      ...(identify ? { idLeaves } : {}),
+    });
+
+    const count = this.idsWithRoom(ids, withIdLeaves(asGiven, leaves));
+    if (count > 0) return split(withIdLeaves(normalized, leaves), count, leaves);
+
+    const without = (params: SearchStudiesParams) =>
+      fullCap === undefined ? params : forFullRecords(params, fullCap);
+    const bare = without(normalized);
+    const idLeaves = leaves.length > 0 && fullCap === undefined ? 'no_room' : [];
+    const bareCount = this.idsWithRoom(ids, without(asGiven));
+    if (bareCount > 0) return split(bare, bareCount, idLeaves);
+
+    const requestBytes = this.searchTargetBytes({ ...bare, filterIds: ids.slice(0, 1) });
+    if (requestBytes <= UPSTREAM_MAX_REQUEST_TARGET_BYTES) return split(bare, 1, idLeaves);
+    throw validationError(
+      `${ids.length === 1 ? 'The NCT ID does not fit' : `None of the ${ids.length} NCT IDs fits`} in one ClinicalTrials.gov request beside the other search parameters: with a single ID the request needs ${requestBytes} bytes, and the registry accepts at most ${UPSTREAM_MAX_REQUEST_TARGET_BYTES}.`,
+      {
+        reason: 'request_too_long',
+        requestBytes,
+        maxRequestBytes: UPSTREAM_MAX_REQUEST_TARGET_BYTES,
+        recovery: {
+          hint: 'Shorten query, the other free-text queries, or advancedFilter, or request fewer fields — together they leave no room in the request for an NCT ID.',
         },
-      );
-    }
-    let sent = 1;
-    for (const id of ids.slice(1)) {
-      bytes += queryEncodedBytes(`|${id}`);
-      if (bytes > budget) break;
-      sent++;
-    }
-    return { sent: ids.slice(0, sent), deferred: ids.slice(sent) };
+      },
+    );
+  }
+
+  /**
+   * The request one page sends for criteria already normalized and ID-fitted,
+   * measured with its own paging parameters: without the `fields` list
+   * `fullRecordPageSize` lets go when the request has no room for it, and with
+   * the site coordinates fitSiteGeoPoint adds when it has. The IDs never move.
+   */
+  private fitPage(
+    params: SearchStudiesParams,
+    index: FieldIndex | undefined,
+  ): Pick<SearchStudiesResult, 'siteGeoPoint'> & { params: SearchStudiesParams } {
+    const { fields, fullRecordPageSize } = params;
+    return fields && fullRecordPageSize !== undefined && !this.searchFits(params)
+      ? { params: forFullRecords(params, fullRecordPageSize) }
+      : this.fitSiteGeoPoint(params, index);
   }
 
   /**
@@ -2542,8 +2911,7 @@ export class ClinicalTrialsService {
     const carriesGeo = paths.some((path) => geoPath === path || geoPath.startsWith(`${path}.`));
     if (!reachesSites || carriesGeo) return { params };
     const withGeo = { ...params, fields: [...params.fields, 'LocationGeoPoint'] };
-    const bytes = this.searchTargetBytes(withGeo);
-    return bytes <= UPSTREAM_MAX_REQUEST_TARGET_BYTES
+    return this.searchFits(withGeo)
       ? { params: withGeo, siteGeoPoint: 'added' }
       : { params, siteGeoPoint: 'no_room' };
   }
@@ -2563,9 +2931,9 @@ export class ClinicalTrialsService {
    * upstream rejections into typed errors. `studyId` marks the single-study
    * route, the only one whose 404 means a study is missing; `envelope`
    * overrides the route's own (see Envelope); `maxRetries` and `timeoutMs`
-   * override the service's own for a read that must stay short; `queuedFor` is
-   * the call whose budget bounds the wait for a slot when the request runs on a
-   * context of its own.
+   * override the service's own for a read that must stay short; `place` is given
+   * by a read that runs on a context of its own (shareRead): the call whose
+   * budget bounds its wait for a slot, and what other calls find it by.
    *
    * Each attempt waits its turn in the pacer and stops at `timeoutMs`; the
    * whole request — attempts, backoffs, and waits — stops when the call's
@@ -2579,8 +2947,8 @@ export class ClinicalTrialsService {
    * translate is sent once (untranslatedStatus).
    *
    * An attempt whose slot cannot open with ANSWER_RESERVE_MS of that budget
-   * left is refused when it asks, and ends the request there: as
-   * `request_queue_full` when no attempt ran (queueFull), otherwise for the
+   * left is refused when it asks, and ends the request there: for the queue or
+   * the call's spent budget when no attempt ran (refusal), otherwise for the
    * reason of the last one that did (retryUnqueued). An open slot is always taken.
    */
   private async fetchJson<T>(
@@ -2591,14 +2959,14 @@ export class ClinicalTrialsService {
       envelope,
       jsonFormat = true,
       maxRetries = this.maxRetries,
-      queuedFor = ctx,
+      place = { call: ctx, path },
       studyId,
       timeoutMs = this.timeoutMs,
     }: {
       envelope?: Envelope;
       jsonFormat?: boolean;
       maxRetries?: number;
-      queuedFor?: Context;
+      place?: Place;
       studyId?: string;
       timeoutMs?: number;
     } = {},
@@ -2710,13 +3078,13 @@ export class ClinicalTrialsService {
               { reason: 'field_invalid' },
             );
           }
-          // A rejected cursor arrives as one of two bodies: `Incorrect pageToken
-          // format` for a token the registry never issued (invented, truncated,
-          // edited), and `The data have probably changed while you were
-          // paginating…` for one issued before a data refresh — and for a fresh
-          // token with a character altered, so that message names both causes.
-          // Gated on a sent token so the reason never attaches to a request
-          // that had none.
+          // A rejected cursor arrives as `Incorrect pageToken format` for a token
+          // the registry never issued (invented, truncated, edited), as `The data
+          // have probably changed while you were paginating…` for one issued
+          // before a data refresh — and for a fresh token with a character
+          // altered, so that message names both causes — or as two words alone
+          // for one sent under another sort (pageTokenUnusable). Gated on a sent
+          // token so the reason never attaches to a request that had none.
           if (params.pageToken) {
             if (/incorrect pageToken format/i.test(text)) {
               throw validationError(
@@ -2730,6 +3098,8 @@ export class ClinicalTrialsService {
                 { reason: 'page_token_invalid' },
               );
             }
+            const body = text.trim();
+            if (body === SEARCH_ERROR || body === TOKEN_ERROR) throw pageTokenUnusable(body);
           }
           if (text.includes('incorrect format')) {
             if (studyId !== undefined) {
@@ -2878,6 +3248,9 @@ export class ClinicalTrialsService {
               { literals: PARSE_ERROR_LITERALS },
             );
           }
+          if (path === '/studies' && text.trim() === SEARCH_ERROR && carriesQueryText(params)) {
+            throw queryUnreadable();
+          }
           throw validationError(text || `Bad request: ${path}`);
         }
 
@@ -2922,14 +3295,26 @@ export class ClinicalTrialsService {
     try {
       return await withRetry(
         async ({ signal }) => {
-          const maxWaitMs = Math.max(0, this.remainingMs(queuedFor) - ANSWER_RESERVE_MS);
+          const maxWaitMs = this.maxWaitMs(place.call);
+          // One the pacer is about to refuse never stands in line: its refusal
+          // is read a turn later, and a call joining a read before then would
+          // count it.
+          if (this.opensInMs(this.line.size) <= maxWaitMs) this.line.add(place);
+          const start = (slot: AbortSignal) => {
+            this.line.delete(place);
+            this.lastStartAt = Date.now();
+            return attempt(slot);
+          };
           // Reworded here, inside the ladder: past it, the budget's own expiry
           // can have replaced the refusal.
           const outcome = await this.pacer
-            .run(attempt, { signal, maxWaitMs })
+            .run(start, { signal, maxWaitMs })
             .catch((err: unknown) => {
+              this.line.delete(place);
               if (!isPacerShed(err)) throw err;
-              throw last ? retryUnqueued(path, last, err) : queueFull(path, err);
+              if (last) throw retryUnqueued(path, last, err);
+              const retryAfter = nothingWaited(err) ? undefined : Number(err.data?.retryAfter);
+              throw refusal(place, retryAfter, err);
             });
           if (outcome.ok) return outcome.value;
           last = outcome;
@@ -2950,6 +3335,8 @@ export class ClinicalTrialsService {
       if (ctx.signal.aborted) {
         throw requestCancelled('Request cancelled by caller', { path }, { cause: err });
       }
+      // A refusal can share the reason of the ladder's own expiry, never its cause.
+      if (isRefusal(err)) throw err;
       if (isRetryDeadline(err)) {
         // An answer, or a refused place, that arrived as the budget ran out still stands.
         if (err.cause instanceof McpError && err.cause !== last?.spent) throw err.cause;

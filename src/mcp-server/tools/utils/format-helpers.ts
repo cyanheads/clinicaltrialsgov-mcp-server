@@ -4,8 +4,9 @@
  * @module mcp-server/tools/utils/format-helpers
  */
 
-import { markdown } from '@cyanheads/mcp-ts-core/utils';
+import { escapeMarkdownInline, markdown } from '@cyanheads/mcp-ts-core/utils';
 import type { StudyContact } from '@/services/clinical-trials/types.js';
+import { MARKUP_FIELDS } from './markup-fields.js';
 
 /**
  * Flatten CR/LF in upstream text interpolated into a single line, so a line
@@ -24,25 +25,67 @@ export function oneLine(value: string | undefined): string | undefined {
 }
 
 /**
- * A contact's phone with its extension — `555-0100 ext. 42` — for a central,
- * per-site, or results point of contact. The registry can carry an extension
- * with no phone, which renders as `ext. N` alone; undefined when it has neither.
+ * A plain-text registry value for a slot on one line of `content[]`, which a
+ * CommonMark parse reads back as `structuredContent` holds it with its line
+ * breaks folded (#248). Folded first and escaped second: the escape turns a line
+ * break into a hard break, whose backslash a later fold would leave behind.
+ * Never for one of `MARKUP_FIELDS`, which arrives escaped.
+ */
+export function inlineText(value: string): string;
+export function inlineText(value: string | undefined): string | undefined;
+export function inlineText(value: string | undefined): string | undefined {
+  return value === undefined ? undefined : escapeMarkdownInline(oneLine(value));
+}
+
+/**
+ * A plain-text registry value that keeps its line breaks in `content[]`: each
+ * line is escaped on its own and every break stays as written (#248).
+ */
+export function proseText(value: string): string {
+  return value.replace(/[^\r\n]+/g, (line) => escapeMarkdownInline(line));
+}
+
+/**
+ * A registry URL, or another value a reader copies whole such as a page token,
+ * for a slot on one line of `content[]`: bare, or a code span where the escape
+ * would change it, since a backslash inside it breaks it for a reader who copies
+ * the raw text (#248).
+ */
+export function inlineUrl(url: string): string;
+export function inlineUrl(url: string | undefined): string | undefined;
+export function inlineUrl(url: string | undefined): string | undefined {
+  const line = oneLine(url);
+  return line === undefined || escapeMarkdownInline(line) === line
+    ? line
+    : markdown().inlineCode(line).build();
+}
+
+/**
+ * A contact's phone with its extension — `555-0100 ext. 42` — as `inlineText`
+ * writes it, for a central, per-site, or results point of contact. The registry
+ * can carry an extension with no phone, which renders as `ext. N` alone;
+ * undefined when it has neither.
  */
 export function contactPhone({
   phone,
   phoneExt,
 }: Pick<StudyContact, 'phone' | 'phoneExt'>): string | undefined {
-  if (!phoneExt) return phone;
-  return phone ? `${phone} ext. ${phoneExt}` : `ext. ${phoneExt}`;
+  if (!phoneExt) return inlineText(phone);
+  return inlineText(phone ? `${phone} ext. ${phoneExt}` : `ext. ${phoneExt}`);
 }
 
 /**
- * Render a central or per-site contact as one segment list: name, role,
- * phone with its extension (`contactPhone`), email — only the keys it has.
- * Line breaks are left to the caller's `oneLine`.
+ * Render a central or per-site contact as one segment list, each segment as
+ * `inlineText` writes it: name, role, phone with its extension
+ * (`contactPhone`), email — only the keys it has.
  */
 export function contactLine(contact: StudyContact, separator = ' | '): string {
-  return [contact.name, contact.role, contactPhone(contact), contact.email]
+  return [
+    inlineText(contact.name),
+    inlineText(contact.role),
+    contactPhone(contact),
+    inlineText(contact.email),
+  ]
     .filter(Boolean)
     .join(separator);
 }
@@ -67,17 +110,18 @@ interface ReferenceParts {
 /**
  * Render one registry reference as `content[]` lines: `- <citation> (PMID: <pmid>) [<type>]`,
  * then `  Retracted — <source>, PMID: <pmid>` for each retraction notice. A
- * citation is free text of any length, so every line is folded onto one line.
+ * citation is free text of any length, so each is one line of `inlineText`.
  */
 export function formatReferenceLines(ref: ReferenceParts): string[] {
-  const pmid = ref.pmid ? ` (PMID: ${ref.pmid})` : '';
-  const type = ref.type ? ` [${ref.type}]` : '';
-  const lines = [oneLine(`- ${ref.citation ?? 'Citation unavailable'}${pmid}${type}`)];
+  const citation = inlineText(ref.citation) ?? 'Citation unavailable';
+  const pmid = ref.pmid ? ` (PMID: ${inlineText(ref.pmid)})` : '';
+  const type = ref.type ? ` [${inlineText(ref.type)}]` : '';
+  const lines = [`- ${citation}${pmid}${type}`];
   for (const retraction of ref.retractions ?? []) {
     const parts = [retraction.source, retraction.pmid ? `PMID: ${retraction.pmid}` : ''].filter(
       Boolean,
     );
-    lines.push(oneLine(`  Retracted — ${parts.join(', ')}`));
+    lines.push(`  Retracted — ${inlineText(parts.join(', '))}`);
   }
   return lines;
 }
@@ -323,13 +367,26 @@ function collectLeaves(obj: unknown, path: PathPart[], out: Leaf[]): void {
  */
 const PROSE_LEAF = /(?:description|summary|criteria|population|details|notes)$/i;
 
-/** Check if a leaf's path starts with any rendered prefix. */
-function isRendered(path: PathPart[], renderedPrefixes: ReadonlySet<string>): boolean {
-  const dotted = path.map((part) => part.key).join('.');
+/** Leaf keys holding a URL: `url`, `link`, and any key ending in either. */
+const URL_LEAF = /(?:url|link)$/i;
+
+/** Check if a leaf's dotted path starts with any rendered prefix. */
+function isRendered(dotted: string, renderedPrefixes: ReadonlySet<string>): boolean {
   for (const prefix of renderedPrefixes) {
     if (dotted === prefix || dotted.startsWith(`${prefix}.`)) return true;
   }
   return false;
+}
+
+/**
+ * A leaf's value as Markdown that reads back as the record holds it. One of
+ * `MARKUP_FIELDS` already is, and stays as it came; any other text is plain and
+ * is encoded here, a URL so that it still copies whole.
+ */
+function leafText(dotted: string, key: string, value: string): string {
+  if (MARKUP_FIELDS.has(dotted)) return value;
+  if (URL_LEAF.test(key)) return inlineUrl(value);
+  return PROSE_LEAF.test(key) ? proseText(value) : inlineText(value);
 }
 
 /**
@@ -345,11 +402,14 @@ export const UNCAPPED_FIELDS = {
  * Render the fields of a record — a study, one of its results modules, or a
  * field-definition child — not already covered by its primary formatter.
  * `renderedPrefixes` uses dot-notation paths from the record's root (e.g.,
- * `"protocolSection.identificationModule.nctId"` for a study).
+ * `"protocolSection.identificationModule.nctId"` for a study). Only a record
+ * rooted at a study can hold `MARKUP_FIELDS`; every text value of any other is
+ * plain.
  *
  * Returns indented lines suitable for appending after a study's primary output,
  * one row per field: a line break in a value folds to a space, unless the leaf
- * is long-form prose (`PROSE_LEAF`), which keeps its breaks.
+ * is long-form prose (`PROSE_LEAF`), which keeps its breaks. A value longer
+ * than `maxValueLen` is cut before it is escaped, so no escape is cut in half.
  */
 export function formatRemainingStudyFields(
   study: Record<string, unknown>,
@@ -359,7 +419,9 @@ export function formatRemainingStudyFields(
   const leaves: Leaf[] = [];
   collectLeaves(study, [], leaves);
 
-  const remaining = leaves.filter((leaf) => !isRendered(leaf.path, renderedPrefixes));
+  const remaining = leaves
+    .map((leaf) => ({ ...leaf, dotted: leaf.path.map((part) => part.key).join('.') }))
+    .filter((leaf) => !isRendered(leaf.dotted, renderedPrefixes));
   if (remaining.length === 0) return [];
 
   const humanize = memoizedHumanize();
@@ -367,6 +429,7 @@ export function formatRemainingStudyFields(
     const meaningful = leaf.path.filter((part) => !STRUCTURAL.has(part.key));
     return {
       ...describeLeaf(meaningful, humanize),
+      dotted: leaf.dotted,
       meaningful,
       shape: meaningful.map((part) => part.key).join('.'),
       value: leaf.value,
@@ -382,15 +445,16 @@ export function formatRemainingStudyFields(
   const seen = new Set<string>();
   const lines: string[] = [];
   let dropped = 0;
-  for (const { label, key, meaningful, value } of described) {
+  for (const { dotted, label, key, meaningful, value } of described) {
     if (!label || seen.has(key)) continue;
     seen.add(key);
     if (lines.length >= maxLines) {
       dropped++;
       continue;
     }
-    const row = `  ${label}: ${truncate(value, maxValueLen)}`;
-    lines.push(PROSE_LEAF.test(meaningful.at(-1)?.key ?? '') ? row : oneLine(row));
+    const leafKey = meaningful.at(-1)?.key ?? '';
+    const row = `  ${label}: ${leafText(dotted, leafKey, truncate(value, maxValueLen))}`;
+    lines.push(PROSE_LEAF.test(leafKey) ? row : oneLine(row));
   }
 
   if (dropped > 0) {

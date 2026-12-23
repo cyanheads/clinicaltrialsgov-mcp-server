@@ -21,8 +21,10 @@ vi.mock('@/services/clinical-trials/clinical-trials-service.js', () => ({
 }));
 
 import { getFieldDefinitions } from '@/mcp-server/tools/definitions/get-field-definitions.tool.js';
+import { flattenMetadata, searchFields } from '@/services/clinical-trials/field-search.js';
 import type { FieldNode } from '@/services/clinical-trials/types.js';
 import { INDEXED_METADATA, RECORD_METADATA } from '../../../helpers/area-metadata.js';
+import { readMarkdown } from '../../../helpers/commonmark.js';
 
 const sampleTree: FieldNode[] = [
   {
@@ -720,6 +722,228 @@ describe('getFieldDefinitions', () => {
         [
           '**protocolSection.statusModule** (1 field):\n',
           'overallStatus [OverallStatus] (STRING, STRING, ENUM) — protocolSection.statusModule.overallStatus',
+        ].join('\n'),
+      );
+    });
+  });
+
+  // Every node carries a title but two, and the descriptions with line breaks are
+  // the registry's own, apart from the CRLF one.
+  describe('titles and full descriptions (#253)', () => {
+    const AVAIL_IPD =
+      'The type of data set or supporting information being shared.\n•\tIndividual Participant Data Set\n•\tStudy Protocol';
+    const REFERENCES = 'Background and/or results.\r\n\r\nProviders enter the PMID.';
+    const TREE: FieldNode[] = [
+      {
+        name: 'protocolSection',
+        piece: 'ProtocolSection',
+        sourceType: 'STRUCT',
+        title: 'Protocol Section',
+        description: 'First line.\nSecond line.',
+        children: [
+          {
+            name: 'referencesModule',
+            piece: 'ReferencesModule',
+            sourceType: 'STRUCT',
+            type: 'ReferencesModule',
+            title: 'References Module',
+            description: REFERENCES,
+            children: [
+              {
+                name: 'type',
+                piece: 'AvailIPDType',
+                sourceType: 'TEXT',
+                type: 'text',
+                title: 'Available IPD Type',
+                description: AVAIL_IPD,
+              },
+              { name: 'reasons', piece: 'FlowReason', sourceType: 'STRUCT' },
+            ],
+          },
+          { name: 'extra', piece: 'Extra', type: 'text', title: 'Broken\n# Title', isEnum: true },
+          { name: 'plain', piece: 'Plain', type: 'text', description: 'Has no title.' },
+        ],
+      },
+    ];
+
+    beforeEach(() => {
+      mockService.getMetadata.mockResolvedValue(TREE);
+      mockService.searchFieldDefinitions.mockImplementation(async (query: string, limit: number) =>
+        searchFields(query, flattenMetadata(TREE), limit),
+      );
+    });
+
+    const run = async (args: Parameters<typeof runToolContract<typeof getFieldDefinitions>>[1]) => {
+      const { content, structuredContent } = await runToolContract(getFieldDefinitions, args);
+      return {
+        fields: (structuredContent as { fields: Array<Record<string, unknown>> }).fields,
+        text: content.map((block) => ('text' in block ? block.text : '')).join('\n'),
+      };
+    };
+
+    it('returns them from a drill, each line of a description indented under its field', async () => {
+      const { fields, text } = await run({ mode: 'drill', path: 'protocolSection' });
+
+      expect(fields).toEqual([
+        {
+          name: 'referencesModule',
+          path: 'protocolSection.referencesModule',
+          piece: 'ReferencesModule',
+          title: 'References Module',
+          sourceType: 'STRUCT',
+          type: 'ReferencesModule',
+          description: REFERENCES,
+        },
+        {
+          name: 'type',
+          path: 'protocolSection.referencesModule.type',
+          piece: 'AvailIPDType',
+          title: 'Available IPD Type',
+          sourceType: 'TEXT',
+          type: 'text',
+          description: AVAIL_IPD,
+        },
+        {
+          name: 'reasons',
+          path: 'protocolSection.referencesModule.reasons',
+          piece: 'FlowReason',
+          sourceType: 'STRUCT',
+        },
+        {
+          name: 'extra',
+          path: 'protocolSection.extra',
+          piece: 'Extra',
+          title: 'Broken\n# Title',
+          type: 'text',
+          isEnum: true,
+        },
+        {
+          name: 'plain',
+          path: 'protocolSection.plain',
+          piece: 'Plain',
+          type: 'text',
+          description: 'Has no title.',
+        },
+      ]);
+      expect(text).toBe(
+        [
+          '**protocolSection** (5 fields):\n',
+          'referencesModule [ReferencesModule] "References Module" (STRUCT, ReferencesModule) — protocolSection.referencesModule',
+          '  Background and/or results.\r',
+          '  \r',
+          '  Providers enter the PMID.',
+          'type [AvailIPDType] "Available IPD Type" (TEXT, text) — protocolSection.referencesModule.type',
+          '  The type of data set or supporting information being shared.',
+          '  •\tIndividual Participant Data Set',
+          '  •\tStudy Protocol',
+          'reasons [FlowReason] (STRUCT) — protocolSection.referencesModule.reasons',
+          'extra [Extra] "Broken # Title" (text, ENUM) — protocolSection.extra',
+          'plain [Plain] (text) — protocolSection.plain',
+          '  Has no title.',
+        ].join('\n'),
+      );
+      expect(readMarkdown(text)).toContain('•\tStudy Protocol');
+    });
+
+    // Every field of an answer sits in one paragraph, so a `*` in one
+    // description pairs with a `*` in another and both are lost.
+    it('keeps the Markdown characters of every title and description in one answer', async () => {
+      const DROPPED =
+        'Reason why participants did not complete.\nOther Reason [*]\nDefinition: text.';
+      const METHOD = '•\tOther (Other Method Name [*]: If "Other" is selected.)\n# Limit: 40\n> 1';
+      mockService.getMetadata.mockResolvedValue([
+        {
+          name: 'resultsSection',
+          children: [
+            {
+              name: 'type',
+              piece: 'FlowDropWithdrawType',
+              title: 'Type *a*',
+              description: DROPPED,
+            },
+            { name: 'method', piece: 'StatisticalMethod', title: '[b] *c*', description: METHOD },
+          ],
+        },
+      ] satisfies FieldNode[]);
+      const { fields, text } = await run({ mode: 'drill', path: 'resultsSection' });
+
+      expect(fields).toMatchObject([{ description: DROPPED }, { description: METHOD }]);
+      expect(readMarkdown(text).split('\n').slice(1)).toEqual([
+        'type [FlowDropWithdrawType] "Type *a*" — resultsSection.type',
+        ...DROPPED.split('\n'),
+        'method [StatisticalMethod] "[b] *c*" — resultsSection.method',
+        ...METHOD.split('\n'),
+      ]);
+    });
+
+    it('returns them for a single leaf', async () => {
+      const { fields, text } = await run({ mode: 'drill', path: 'AvailIPDType' });
+      expect(fields).toMatchObject([{ title: 'Available IPD Type', description: AVAIL_IPD }]);
+      expect(text).toContain('\n  •\tIndividual Participant Data Set\n  •\tStudy Protocol');
+    });
+
+    it('finds a field by its title or description, and returns both', async () => {
+      for (const query of ['available ipd', 'supporting information']) {
+        const { fields, text } = await run({ mode: 'search', query });
+        expect(fields[0], query).toEqual({
+          name: 'type',
+          path: 'protocolSection.referencesModule.type',
+          piece: 'AvailIPDType',
+          title: 'Available IPD Type',
+          sourceType: 'TEXT',
+          type: 'text',
+          description: AVAIL_IPD,
+        });
+        expect(text).toContain(
+          'type [AvailIPDType] "Available IPD Type" (TEXT, text) — protocolSection.referencesModule.type\n  The type of data set or supporting information being shared.\n  •\tIndividual Participant Data Set\n  •\tStudy Protocol',
+        );
+      }
+      const { fields, text } = await run({ mode: 'search', query: 'FlowReason' });
+      expect(fields[0]).not.toHaveProperty('title');
+      expect(text).toContain('reasons [FlowReason] (STRUCT) — ');
+    });
+
+    it('titles each section and child of the overview, and describes the sections alone', async () => {
+      const { fields, text } = await run({ mode: 'overview' });
+
+      expect(fields).toEqual([
+        {
+          name: 'protocolSection',
+          path: 'protocolSection',
+          piece: 'ProtocolSection',
+          title: 'Protocol Section',
+          sourceType: 'STRUCT',
+          description: 'First line.\nSecond line.',
+          children: [
+            {
+              name: 'referencesModule',
+              piece: 'ReferencesModule',
+              title: 'References Module',
+              type: 'ReferencesModule',
+              hasChildren: true,
+            },
+            {
+              name: 'extra',
+              piece: 'Extra',
+              title: 'Broken\n# Title',
+              type: 'text',
+              isEnum: true,
+              hasChildren: false,
+            },
+            { name: 'plain', piece: 'Plain', type: 'text', hasChildren: false },
+          ],
+        },
+      ]);
+      expect(text).toBe(
+        [
+          '4 fields:\n',
+          'protocolSection [ProtocolSection] "Protocol Section" (STRUCT) — protocolSection',
+          '  First line.',
+          '  Second line.',
+          '  children (3):',
+          '    referencesModule [ReferencesModule] "References Module" (ReferencesModule) →',
+          '    extra [Extra] "Broken # Title" (text, ENUM)',
+          '    plain [Plain] (text)',
         ].join('\n'),
       );
     });

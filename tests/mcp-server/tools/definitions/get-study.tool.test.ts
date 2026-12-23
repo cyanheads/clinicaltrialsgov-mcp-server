@@ -16,11 +16,13 @@ vi.mock('@/services/clinical-trials/clinical-trials-service.js', () => ({
 }));
 
 import { getStudy } from '@/mcp-server/tools/definitions/get-study.tool.js';
+import { readMarkdown } from '../../../helpers/commonmark.js';
 import {
   loadStudyFixture,
   missingBooleanLeaves,
   missingLeaves,
 } from '../../../helpers/format-parity.js';
+import { completeRecord, MARKDOWN_LOOKALIKES, misreadLines } from '../../../helpers/plain-text.js';
 
 type StudyOutput = Parameters<NonNullable<typeof getStudy.format>>[0];
 
@@ -2233,6 +2235,162 @@ describe('getStudy', () => {
     });
   });
 
+  describe('registry text reads back as structuredContent holds it (#248)', () => {
+    const run = async (study: Record<string, unknown>) => {
+      mockService.getStudy.mockResolvedValue(study);
+      const ctx = createMockContext({ errors: getStudy.errors });
+      return getStudy.handler(getStudy.input!.parse({ nctId: 'NCT01949688' }), ctx);
+    };
+    const render = async (study: Record<string, unknown>) => renderStudy(await run(study));
+    const protocol = (protocolSection: Record<string, unknown>) =>
+      render({
+        protocolSection: {
+          identificationModule: { nctId: 'NCT01949688', briefTitle: 'X' },
+          ...protocolSection,
+        },
+      });
+
+    it.each(['nct03722472', 'nct06323538', 'nct07062965'])(
+      'reads every plain value of a real record back unchanged (%s)',
+      async (fixture) => {
+        expect(await misreadLines(loadStudyFixture(fixture), render)).toEqual([]);
+      },
+    );
+
+    it.each(MARKDOWN_LOOKALIKES.map((value, offset) => [value, offset] as const))(
+      'reads every plain field of the data model back unchanged, %j leading',
+      async (_value, offset) => {
+        const { markup, record } = completeRecord(offset);
+        expect(await misreadLines(record, render)).toEqual([]);
+
+        // The registry's own escapes reach the text as they came. This tool
+        // answers with counts in place of the results section.
+        const text = await render(record);
+        const kept = [...markup].filter(([path]) => !path.startsWith('resultsSection.'));
+        expect(kept).toHaveLength(19);
+        expect(kept.filter(([, value]) => !text.includes(value))).toEqual([]);
+
+        const { resultsSection: _results, ...rest } = completeRecord(offset).record;
+        expect((await run(record)).study).toStrictEqual({
+          ...rest,
+          documentSection: {
+            largeDocumentModule: {
+              ...(rest.documentSection as { largeDocumentModule: object }).largeDocumentModule,
+              largeDocs: [
+                expect.objectContaining({
+                  downloadUrl:
+                    'https://cdn.clinicaltrials.gov/large-docs/88/NCT01949688/Prot_SAP_000.pdf',
+                }),
+              ],
+            },
+          },
+        });
+      },
+    );
+
+    it('escapes the title of NCT01949688 and the interventions of NCT03347435', async () => {
+      const text = await protocol({
+        identificationModule: {
+          nctId: 'NCT01949688',
+          briefTitle: 'Treat HLA-A*24 or A*02-positive Advanced Solid Tumors',
+        },
+        armsInterventionsModule: {
+          interventions: [
+            { type: 'GENETIC', name: 'genetic tests for CYP2C19*2, CYP2C19*17 and ABCB1 3435' },
+          ],
+        },
+      });
+      expect(text).toContain('# Study NCT01949688: Treat HLA-A\\*24 or A\\*02-positive Advanced');
+      expect(readMarkdown(text).split('\n')).toEqual([
+        'Study NCT01949688: Treat HLA-A*24 or A*02-positive Advanced Solid Tumors',
+        'Interventions',
+        'GENETIC: genetic tests for CYP2C19*2, CYP2C19*17 and ABCB1 3435',
+      ]);
+    });
+
+    it('folds a line break before it escapes, leaving no stray backslash', async () => {
+      const text = await protocol({ conditionsModule: { conditions: ['Arm A\r\n# x', 'B'] } });
+      expect(text).toContain('**Conditions:** Arm A # x, B');
+    });
+
+    it('keeps a URL the escape would change whole, as a code span', async () => {
+      const plain = 'https://example.org/data?tab=results_1';
+      const special = 'https://example.org/a*b?x=1&amp;y=[2]';
+      const text = await protocol({
+        identificationModule: {
+          nctId: 'NCT01949688',
+          briefTitle: 'X',
+          orgStudyIdInfo: { id: 'ORG-1', link: special },
+          secondaryIdInfos: [{ type: 'NIH', id: 'R01*1', domain: 'NIH_', link: plain }],
+        },
+        ipdSharingStatementModule: { ipdSharing: 'YES', url: special },
+        referencesModule: {
+          seeAlsoLinks: [{ label: 'Trial \\*site\\*', url: special }, { url: plain }],
+          availIpds: [{ type: 'Data [set]', id: 'D-1', url: special, comment: 'See \\[1\\]' }],
+        },
+      });
+      expect(text.split('\n')).toEqual(
+        expect.arrayContaining([
+          `**Org Study ID:** ORG-1 (\`${special}\`)`,
+          `**Secondary IDs:** NIH: R01\\*1 (NIH\\_ — ${plain})`,
+          `**URL:** \`${special}\``,
+          `- See also: Trial \\*site\\* — \`${special}\``,
+          `- See also: ${plain} — ${plain}`,
+          `- Available IPD: Data \\[set\\] — D-1 — \`${special}\` — See \\[1\\]`,
+        ]),
+      );
+    });
+
+    it('keeps an identifier ending in an entity name apart from the separator after it', async () => {
+      const text = await protocol({
+        identificationModule: {
+          nctId: 'NCT01949688',
+          briefTitle: 'X',
+          secondaryIdInfos: [{ id: 'R&amp' }, { id: 'S&lt', domain: 'D&gt' }, { id: 'T' }],
+        },
+      });
+      expect(readMarkdown(text)).toContain('Secondary IDs: R&amp; S&lt (D&gt); T');
+    });
+
+    it('keeps the line breaks of a violation notice, each line escaped', async () => {
+      const text = await render({
+        protocolSection: { identificationModule: { nctId: 'NCT01949688', briefTitle: 'X' } },
+        annotationSection: {
+          annotationModule: {
+            violationAnnotation: {
+              violationEvents: [
+                { type: 'VIOLATION_IDENTIFIED', description: 'Failure to submit:\r\n# 1 *late*' },
+              ],
+            },
+          },
+        },
+      });
+      expect(text).toContain(
+        '- Violation: VIOLATION_IDENTIFIED\n  Failure to submit:\r\n\\# 1 \\*late\\*',
+      );
+    });
+
+    it('escapes a file name, and keeps its download link whole', async () => {
+      const text = await render({
+        protocolSection: { identificationModule: { nctId: 'NCT01949688', briefTitle: 'X' } },
+        documentSection: {
+          largeDocumentModule: { largeDocs: [{ label: 'SAP', filename: 'SAP *v2*.pdf' }] },
+        },
+      });
+      const url = 'https://cdn.clinicaltrials.gov/large-docs/88/NCT01949688/SAP%20*v2*.pdf';
+      expect(text).toContain(`  file: SAP \\*v2\\*.pdf | download: \`${url}\``);
+    });
+
+    it('escapes a key no section reads as plain text', async () => {
+      const text = await render({
+        protocolSection: { identificationModule: { nctId: 'NCT01949688', briefTitle: 'X' } },
+        futureSection: { note: 'HLA-A*24 [new]', homeUrl: 'https://example.org/a*b' },
+      });
+      expect(text).toContain('Future Section > Note: HLA-A\\*24 \\[new\\]');
+      expect(text).toContain('Future Section > Home Url: `https://example.org/a*b`');
+    });
+  });
+
   describe('top-level keys no section reads (format-parity)', () => {
     const render = async (study: Record<string, unknown>, nctId: string) => {
       mockService.getStudy.mockResolvedValue(study);
@@ -2391,12 +2549,12 @@ describe('getStudy', () => {
 
       expect(text).toBe(
         [
-          '# Study NCT05395884: [Redacted]',
+          '# Study NCT05395884: \\[Redacted\\]',
           '**Status:** WITHHELD',
           '**Has Results:** no',
           '**Posting:** Delayed Posting: Yes',
           '**Expanded Access:** Available: No',
-          '**Sponsor:** [Redacted]',
+          '**Sponsor:** \\[Redacted\\]',
           '',
           '*Data version: 2026-12-02*',
         ].join('\n'),

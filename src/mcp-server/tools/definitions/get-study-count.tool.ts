@@ -7,10 +7,12 @@ import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getClinicalTrialsService } from '@/services/clinical-trials/clinical-trials-service.js';
 import { normalizeAreaNames } from '@/services/clinical-trials/field-search.js';
-import { formatSearchCriteria } from '../utils/format-helpers.js';
+import { quoteSexAll } from '../utils/expression-syntax.js';
+import { countLabel, formatSearchCriteria } from '../utils/format-helpers.js';
 import {
   capGeoFilterRadius,
   describeGeoFilterRejection,
+  normalizeGeoFilter,
   radiusCapNotice,
 } from '../utils/geo-helpers.js';
 import {
@@ -26,11 +28,18 @@ import {
   omitEmptyStrings,
   PHASE_VALUES,
 } from '../utils/query-helpers.js';
+import {
+  accentNotice,
+  idLookupNotice,
+  impossibleDateRejection,
+  mapQueryTexts,
+  readQueryTexts,
+} from '../utils/query-text.js';
 import { RECOVERY_HINTS } from '../utils/recovery-hints.js';
 
 export const getStudyCount = tool('clinicaltrials_get_study_count', {
   description:
-    'Get total clinical trial study count from ClinicalTrials.gov matching a query, without fetching study data. Fast and lightweight. Use for quick statistics or to build breakdowns by calling multiple times with different filters (e.g., count by phase, count by status, count recruiting vs completed for a condition). Query syntax, in query, the *Query parameters, and advancedFilter: words separated by spaces or `,` must all match, themselves or as a synonym of the concept they name together (heart attack also finds myocardial infarction); uppercase AND, OR, and NOT combine terms, AND binding before OR, and `( )` group them; `[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value, AREA[FieldName]RANGE[min, max], or SEARCH[Location](…), and a bracket anywhere else fails unless quoted or backslash-escaped. Double quotes keep a term from being read as syntax, so quote one that would be: "ALL" (bare, it matches every study) or "HER2(+)" (bare, it matches none).',
+    'Get total clinical trial study count from ClinicalTrials.gov matching a query, without fetching study data. Fast and lightweight. Use for quick statistics or to build breakdowns by calling multiple times with different filters (e.g., count by phase, count by status, count recruiting vs completed for a condition). Query syntax, in query, the *Query parameters, and advancedFilter: words separated by spaces or `,` must all match, themselves or as a synonym of the concept they name together (heart attack also finds myocardial infarction); uppercase AND, OR, and NOT combine terms, AND binding before OR, and `( )` group them; `[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value, AREA[FieldName]RANGE[min, max], or SEARCH[Location](…), and a bracket anywhere else fails unless quoted. Double quotes keep a term from being read as syntax, so quote one that would be: "ALL" (bare, it matches every study) or "HER2(+)" (bare, it matches none).',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -41,7 +50,7 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
     {
       reason: 'blank_value',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A parameter was supplied with a whitespace-only value, an empty list, or a list carrying a blank entry. A statusFilter or phaseFilter entry of only delimiters or invisible format characters (zero-width space) is blank, and so is a phaseFilter entry of only quotes. An empty string on a text or list parameter is read as that parameter omitted.',
+      when: 'A parameter was supplied with a whitespace-only value, an empty list, or a list carrying a blank entry. A query parameter or advancedFilter of only invisible format characters (zero-width space) is blank, and so are a statusFilter or phaseFilter entry of only those or delimiters and a phaseFilter entry of only quotes. An empty string on a text or list parameter is read as that parameter omitted.',
       recovery: RECOVERY_HINTS.blank_value,
     },
     {
@@ -60,14 +69,13 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
     {
       reason: 'query_parse_error',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A free-text query or advancedFilter expression uses syntax the upstream Essie parser rejects — typically a `[` or `]` that is not the argument of an operator such as AREA[…], RANGE[…], or SEARCH[Location](…), an unmatched `(` / `)`, or an unterminated quote in a query/conditionQuery/etc. value — or carries a DISTANCE[] operand it cannot read: a latitude or longitude that is not a number or is out of range, a radius under 1, past 500 mi or 805 km, or with no mi or km unit, or no radius at all. It is also the reason when ClinicalTrials.gov names no cause and only repeats an expression that holds no SEARCH[Location](…).',
+      when: 'A free-text query or advancedFilter expression uses syntax the upstream Essie parser rejects — typically a `[` or `]` that is not the argument of an operator such as AREA[…], RANGE[…], or SEARCH[Location](…), an unmatched `(` / `)`, or an unterminated quote in a query/conditionQuery/etc. value — or carries a DISTANCE[] operand it cannot read: a latitude or longitude that is not a number or is out of range, a radius under 1, past 500 mi or 805 km, or with no mi or km unit, or no radius at all — or a RANGE[] bound that is not a date on the calendar, such as 2024-13-01. It is also the reason when ClinicalTrials.gov names no cause: it only repeats an expression that holds no SEARCH[Location](…), or answers a bare “Search error”.',
       recovery: RECOVERY_HINTS.query_parse_error,
-      thrownBy: 'service',
     },
     {
       reason: 'geo_invalid',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'geoFilter is not a well-formed distance(lat,lon,radius) expression.',
+      when: 'geoFilter is not a distance(lat,lon,radius) expression with its radius in miles or kilometers, or its latitude, longitude, or radius is out of range.',
       recovery: RECOVERY_HINTS.geo_invalid,
     },
     {
@@ -96,7 +104,7 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
     {
       reason: 'retry_deadline_exceeded',
       code: JsonRpcErrorCode.Timeout,
-      when: 'ClinicalTrials.gov did not answer within the call’s time budget, which covers every request, retry, and wait the call makes.',
+      when: 'ClinicalTrials.gov did not answer within the call’s time budget, which covers every request, retry, and wait the call makes, or too little of that budget was left to send the next request.',
       recovery: RECOVERY_HINTS.retry_deadline_exceeded,
       retryable: true,
       thrownBy: 'service',
@@ -104,7 +112,7 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
     {
       reason: 'upstream_timeout',
       code: JsonRpcErrorCode.Timeout,
-      when: 'ClinicalTrials.gov answered HTTP 504 (gateway timeout) or 408 (request timeout), or sent no answer within the per-attempt timeout, on every attempt.',
+      when: 'ClinicalTrials.gov answered the last attempt with HTTP 504 (gateway timeout) or 408 (request timeout), or sent no answer to it within the per-attempt timeout, and no other could follow: the retries were spent, or this server’s own request queue had no place for another within the call’s time budget.',
       recovery: RECOVERY_HINTS.upstream_timeout,
       retryable: true,
       thrownBy: 'service',
@@ -112,7 +120,7 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
     {
       reason: 'upstream_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'Every attempt failed on ClinicalTrials.gov’s side — HTTP 500, 502, or 503, a dropped connection or one the network gave up opening, or a 200 body that is not the JSON the route serves (an HTML page, unparseable text, the wrong shape) — or it answered with another 5xx, such as 505, or the connection was refused or its host name did not resolve, none of which is retried.',
+      when: 'The last attempt failed on ClinicalTrials.gov’s side — HTTP 500, 502, or 503, a dropped connection or one the network gave up opening, or a 200 body that is not the JSON the route serves (an HTML page, unparseable text, the wrong shape) — and no other could follow: the retries were spent, or this server’s own request queue had no place for another within the call’s time budget. Also when ClinicalTrials.gov answered with another 5xx, such as 505, or the connection was refused or its host name did not resolve, none of which is retried.',
       recovery: RECOVERY_HINTS.upstream_unavailable,
       retryable: true,
       thrownBy: 'service',
@@ -225,13 +233,13 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
       .string()
       .optional()
       .describe(
-        'Advanced filter using AREA[FieldName]value syntax. Examples: "AREA[StudyType]INTERVENTIONAL", "AREA[EnrollmentCount]RANGE[100, 1000]", "AREA[Phase]PHASE2 AND AREA[StudyType]INTERVENTIONAL", "(AREA[Phase]PHASE3 OR AREA[Phase]PHASE4) AND AREA[StudyType]INTERVENTIONAL". AND/OR/NOT join complete AREA[FieldName]value expressions; parentheses group them. Call clinicaltrials_get_field_definitions to find AREA[]-compatible field names. A field name — a record field, an index-only piece such as NumLocations, or a search area such as ConditionSearch — that differs from the spelling AREA[] accepts only by case (AREA[overallstatus]) is corrected before the request, here and in the query parameters, and searchCriteria shows the expression as sent.',
+        'Advanced filter using AREA[FieldName]value syntax. Examples: "AREA[StudyType]INTERVENTIONAL", "AREA[EnrollmentCount]RANGE[100, 1000]", "AREA[Phase]PHASE2 AND AREA[StudyType]INTERVENTIONAL", "(AREA[Phase]PHASE3 OR AREA[Phase]PHASE4) AND AREA[StudyType]INTERVENTIONAL". AND/OR/NOT join complete AREA[FieldName]value expressions; parentheses group them. Call clinicaltrials_get_field_definitions to find AREA[]-compatible field names. A field name — a record field, an index-only piece such as NumLocations, or a search area such as ConditionSearch — that differs from the spelling AREA[] accepts only by case (AREA[overallstatus]) is corrected before the request, here and in the query parameters, and searchCriteria shows the expression as sent. Write each date in RANGE[] as yyyy-MM-dd: a date with slashes is read month first (MM/dd/yyyy), and one not on the calendar is rejected.',
       ),
     geoFilter: z
       .string()
       .optional()
       .describe(
-        `Geographic proximity filter. Format: distance(lat,lon,radius), where radius carries a \`mi\` or \`km\` suffix — e.g. "distance(47.6062,-122.3321,50mi)" for studies within 50 miles of Seattle. The suffix is required: a radius with no unit is rejected, as are a non-positive radius, a latitude outside [-90, 90], and a longitude outside [-180, 180]. No two points on Earth lie more than 12,451 mi (20,039 km) apart, so a larger radius is sent as 12451mi (20039km), which reaches the same sites; searchCriteria.geoFilter shows the value sent and the notice says so.`,
+        `Geographic proximity filter. Format: distance(lat,lon,radius), where radius carries a \`mi\` or \`km\` suffix — e.g. "distance(47.6062,-122.3321,50mi)" for studies within 50 miles of Seattle. Spaces, letter case, and spelled-out units (100 miles, 160 kilometers) are accepted and sent in that form. The unit is required: a radius with no unit is rejected, as are any other unit, a non-positive radius, a latitude outside [-90, 90], and a longitude outside [-180, 180]. No two points on Earth lie more than 12,451 mi (20,039 km) apart, so a larger radius is sent as 12451mi (20039km), which reaches the same sites; searchCriteria.geoFilter shows the value sent and the notice says so.`,
       ),
     includeUnknownEnrollment: z
       .boolean()
@@ -257,7 +265,7 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
       .string()
       .optional()
       .describe(
-        'Recovery guidance when totalCount is 0 — suggests how to broaden the query or filters. When the geoFilter radius was past 12,451 mi (20,039 km), a sentence saying it was sent at that cap closes the notice, or is the whole notice when totalCount is above 0.',
+        'Recovery guidance when totalCount is 0 — suggests how to broaden the query or filters. At any count, it says when a query parameter holding only NCT IDs made ClinicalTrials.gov ignore the filters, names each accented word sent without its unaccented spelling, which can match different studies, and says when the geoFilter radius was past 12,451 mi (20,039 km) and sent at that cap.',
       ),
   },
 
@@ -275,18 +283,13 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
     // Reject in the handler — a schema-only rejection surfaces as a bare -32602
     // with no reason and no recovery hint.
     const input = omitEmptyStrings(rawInput);
+    // Everything below, searchCriteria included, reads the text as it is sent.
+    const texts = readQueryTexts(input);
     const statusFilter = normalizeStatusFilter(input.statusFilter);
     const phaseFilter = normalizePhaseFilter(input.phaseFilter);
     const blankParam =
       firstBlankParam({
-        query: input.query,
-        conditionQuery: input.conditionQuery,
-        interventionQuery: input.interventionQuery,
-        locationQuery: input.locationQuery,
-        sponsorQuery: input.sponsorQuery,
-        titleQuery: input.titleQuery,
-        outcomeQuery: input.outcomeQuery,
-        advancedFilter: input.advancedFilter,
+        ...texts,
         geoFilter: input.geoFilter,
       }) ?? firstBlankListParam({ statusFilter, phaseFilter });
     if (blankParam) {
@@ -320,24 +323,29 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
       const geoRejection = describeGeoFilterRejection(input.geoFilter);
       if (geoRejection) throw ctx.fail('geo_invalid', geoRejection);
     }
-    const cappedGeo = input.geoFilter ? capGeoFilterRadius(input.geoFilter) : undefined;
-    const geoFilter = cappedGeo?.geoFilter ?? input.geoFilter;
+    const givenGeo = input.geoFilter && normalizeGeoFilter(input.geoFilter);
+    const cappedGeo = givenGeo ? capGeoFilterRadius(givenGeo) : undefined;
+    const geoFilter = cappedGeo?.geoFilter ?? givenGeo;
+
+    // Upstream reads an impossible lower bound as a later date and answers a
+    // question the caller did not ask, so it is refused before any request.
+    const badDate = impossibleDateRejection(texts);
+    if (badDate) {
+      const { param, value, message, hint, literals } = badDate;
+      throw ctx.fail(
+        'query_parse_error',
+        message,
+        { param, value, recovery: { hint } },
+        { literals },
+      );
+    }
 
     const service = getClinicalTrialsService();
     // Upstream matches AREA[] field names case-sensitively; a name that misses
     // only by case is corrected in the caller's own text, which is then both
     // sent and echoed in searchCriteria.
     const essie = await normalizeAreaNames(
-      {
-        query: input.query,
-        conditionQuery: input.conditionQuery,
-        interventionQuery: input.interventionQuery,
-        locationQuery: input.locationQuery,
-        sponsorQuery: input.sponsorQuery,
-        titleQuery: input.titleQuery,
-        outcomeQuery: input.outcomeQuery,
-        advancedFilter: input.advancedFilter,
-      },
+      mapQueryTexts(texts, quoteSexAll),
       () => service.getAreaIndex(ctx),
       ctx.log,
     );
@@ -359,18 +367,12 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
     );
     ctx.log.info('Count completed', { totalCount });
 
-    const criteria: Record<string, unknown> = {};
-    if (essie.query) criteria.query = essie.query;
-    if (essie.conditionQuery) criteria.conditionQuery = essie.conditionQuery;
-    if (essie.interventionQuery) criteria.interventionQuery = essie.interventionQuery;
-    if (essie.locationQuery) criteria.locationQuery = essie.locationQuery;
-    if (essie.sponsorQuery) criteria.sponsorQuery = essie.sponsorQuery;
-    if (essie.titleQuery) criteria.titleQuery = essie.titleQuery;
-    if (essie.outcomeQuery) criteria.outcomeQuery = essie.outcomeQuery;
+    const { advancedFilter, ...queries } = essie;
+    const criteria: Record<string, unknown> = { ...queries };
     // The canonical status and phase values actually sent, in the caller's scalar/list shape.
     if (statusFilter) criteria.statusFilter = inCallerShape(input.statusFilter, statusFilter);
     if (phaseFilter) criteria.phaseFilter = inCallerShape(input.phaseFilter, phaseFilter);
-    if (essie.advancedFilter) criteria.advancedFilter = essie.advancedFilter;
+    if (advancedFilter) criteria.advancedFilter = advancedFilter;
     if (geoFilter) criteria.geoFilter = geoFilter;
     // Flag the default unknown-enrollment exclusion (EnrollmentCount=99999999),
     // mirroring search_studies — otherwise a count silently differs from an
@@ -378,16 +380,28 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
     if (!input.includeUnknownEnrollment) criteria.sentinelFilterActive = true;
 
     if (Object.keys(criteria).length > 0) ctx.enrich({ searchCriteria: criteria });
-    // The radius cap closes the zero-count guidance, or stands alone on any other count.
-    const noticeParts: string[] = [];
-    if (totalCount === 0) noticeParts.push('Try broader search terms or fewer filters.');
-    if (cappedGeo) noticeParts.push(radiusCapNotice('The geoFilter radius', cappedGeo.unit));
-    if (noticeParts.length > 0) ctx.enrich.notice(noticeParts.join(' '));
+    // Broader terms or fewer filters cannot help a lookup by ID, which none of
+    // the other criteria took part in. The radius cap closes whatever is said.
+    const idLookup = idLookupNotice(
+      essie,
+      Boolean(statusFilter || phaseFilter || geoFilter),
+      'To apply the filters as well, put the IDs in query in parentheses, as in (NCT00000102).',
+    );
+    const notice = [
+      totalCount === 0 && !idLookup ? 'Try broader search terms or fewer filters.' : undefined,
+      idLookup,
+      accentNotice(essie),
+      cappedGeo && radiusCapNotice('The geoFilter radius', cappedGeo.unit),
+    ].filter((sentence) => sentence !== undefined);
+    if (notice.length > 0) ctx.enrich.notice(notice.join(' '));
 
     return { totalCount };
   },
 
   format: (result) => [
-    { type: 'text', text: `${result.totalCount} studies match the specified criteria.` },
+    {
+      type: 'text',
+      text: `${countLabel(result.totalCount, 'study matches', 'studies match')} the specified criteria.`,
+    },
   ],
 });

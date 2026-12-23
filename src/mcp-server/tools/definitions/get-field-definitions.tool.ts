@@ -9,6 +9,8 @@ import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import {
   countLabel,
   formatRemainingStudyFields,
+  inlineText,
+  proseText,
   UNCAPPED_FIELDS,
 } from '@/mcp-server/tools/utils/format-helpers.js';
 import {
@@ -18,8 +20,14 @@ import {
 } from '@/mcp-server/tools/utils/query-helpers.js';
 import { RECOVERY_HINTS } from '@/mcp-server/tools/utils/recovery-hints.js';
 import { getClinicalTrialsService } from '@/services/clinical-trials/clinical-trials-service.js';
-import type { FieldIndexEntry } from '@/services/clinical-trials/field-search.js';
 import type { FieldNode } from '@/services/clinical-trials/types.js';
+
+/** The parts of a field that name it, as formatName prints them. */
+interface FieldName {
+  name: string;
+  piece?: string | undefined;
+  title?: string | undefined;
+}
 
 /** Flattened field result returned by the tool. */
 interface FieldDefResult {
@@ -31,13 +39,15 @@ interface FieldDefResult {
   path?: string;
   piece?: string;
   sourceType?: string;
+  title?: string;
   type?: string;
 }
 
-/** Build a result object, omitting undefined optional fields (exactOptionalPropertyTypes). */
+/** Build a result object from a tree node or a search-index entry, omitting undefined optional fields (exactOptionalPropertyTypes). */
 function toFieldResult(node: FieldNode, path: string): FieldDefResult {
   const r: FieldDefResult = { name: node.name, path };
   if (node.piece != null) r.piece = node.piece;
+  if (node.title != null) r.title = node.title;
   if (node.sourceType != null) r.sourceType = node.sourceType;
   if (node.type != null) r.type = node.type;
   if (node.indexedOnly === true) r.indexedOnly = true;
@@ -50,16 +60,20 @@ function toFieldResult(node: FieldNode, path: string): FieldDefResult {
  * The overview child keys format() reads. Any other key a child carries renders
  * beneath it, so content[] keeps every key structuredContent does.
  */
-const CHILD_KEYS_RENDERED = new Set(['name', 'piece', 'type', 'isEnum', 'hasChildren']);
+const CHILD_KEYS_RENDERED = new Set(['name', 'piece', 'title', 'type', 'isEnum', 'hasChildren']);
 
-/** Convert a flat search-index entry into the tool's output shape. */
-function indexEntryToResult(entry: FieldIndexEntry): FieldDefResult {
-  const r: FieldDefResult = { name: entry.name, path: entry.path, piece: entry.piece };
-  if (entry.sourceType != null) r.sourceType = entry.sourceType;
-  if (entry.type != null) r.type = entry.type;
-  if (entry.isEnum != null) r.isEnum = entry.isEnum;
-  if (entry.description != null) r.description = entry.description;
-  return r;
+/** A field's name, piece, and title on one line: `count [EnrollmentCount] "Enrollment"`. */
+function formatName({ name, piece, title }: FieldName): string {
+  return `${name}${piece ? ` [${piece}]` : ''}${title ? ` "${inlineText(title)}"` : ''}`;
+}
+
+/**
+ * A description beneath its field: every line indented, so none reads as the
+ * next field, and escaped, since the fields of one answer share a paragraph and
+ * a `*` in one description would pair with a `*` in another.
+ */
+function formatDescription(description: string): string {
+  return `  ${proseText(description).replace(/\r\n?|\n/g, '$&  ')}`;
 }
 
 /**
@@ -81,7 +95,7 @@ const GATED_ARGS = [
 
 export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', {
   description:
-    'Resolve valid field names from the ClinicalTrials.gov data model — the canonical PascalCase identifiers (OverallStatus, EnrollmentCount, LeadSponsorName) the other tools take. Every record piece works in clinicaltrials_search_studies `fields`; a leaf piece (sourceType other than STRUCT) also works in `AREA[…]` expressions in `advancedFilter` and the query parameters, and as input to clinicaltrials_get_field_values (LocationGeoPoint aside); a leaf of a date or integer type (NormalizedDate, PartialDate, DateTimeMinutes, integer, long, short) also works in `sort`. An index-only piece (drill with includeIndexedOnly, e.g. NumLocations) works wherever a leaf does except `fields`. Select a mode: `"search"` — keyword search returning ranked matches (pass `query`, e.g. "enrollment", "sponsor", "adverse events"); `"drill"` — drill into a specific section by dot-notation path (pass `path`, e.g. "protocolSection.designModule"); `"overview"` — top-level summary of all sections (no additional args).',
+    'Resolve valid field names from the ClinicalTrials.gov data model — the canonical PascalCase identifiers (OverallStatus, EnrollmentCount, LeadSponsorName) the other tools take. Every record piece works in clinicaltrials_search_studies `fields`; a leaf piece (sourceType other than STRUCT) also works in `AREA[…]` expressions in `advancedFilter` and the query parameters, and as input to clinicaltrials_get_field_values (LocationGeoPoint aside); a leaf of a date or integer type (NormalizedDate, PartialDate, DateTimeMinutes, integer, long, short) also works in `sort`. An index-only piece (drill with includeIndexedOnly, e.g. NumLocations) works wherever a leaf does except `fields`. Select a mode: `"search"` — keyword search over field names, titles, and descriptions, returning ranked matches (pass `query`, e.g. "enrollment", "number of participants", "adverse events"); `"drill"` — drill into a specific section by dot-notation path (pass `path`, e.g. "protocolSection.designModule"); `"overview"` — top-level summary of all sections (no additional args).',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -132,7 +146,7 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
     {
       reason: 'retry_deadline_exceeded',
       code: JsonRpcErrorCode.Timeout,
-      when: 'ClinicalTrials.gov did not answer within the call’s time budget, which covers every request, retry, and wait the call makes.',
+      when: 'ClinicalTrials.gov did not answer within the call’s time budget, which covers every request, retry, and wait the call makes, or too little of that budget was left to send the next request.',
       recovery: RECOVERY_HINTS.retry_deadline_exceeded,
       retryable: true,
       thrownBy: 'service',
@@ -140,7 +154,7 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
     {
       reason: 'upstream_timeout',
       code: JsonRpcErrorCode.Timeout,
-      when: 'ClinicalTrials.gov answered HTTP 504 (gateway timeout) or 408 (request timeout), or sent no answer within the per-attempt timeout, on every attempt.',
+      when: 'ClinicalTrials.gov answered the last attempt with HTTP 504 (gateway timeout) or 408 (request timeout), or sent no answer to it within the per-attempt timeout, and no other could follow: the retries were spent, or this server’s own request queue had no place for another within the call’s time budget.',
       recovery: RECOVERY_HINTS.upstream_timeout,
       retryable: true,
       thrownBy: 'service',
@@ -148,7 +162,7 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
     {
       reason: 'upstream_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'Every attempt failed on ClinicalTrials.gov’s side — HTTP 500, 502, or 503, a dropped connection or one the network gave up opening, or a 200 body that is not the JSON the route serves (an HTML page, unparseable text, the wrong shape, or, in search mode, a field tree that holds no fields) — or it answered with another 5xx, such as 505, or the connection was refused or its host name did not resolve, none of which is retried.',
+      when: 'The last attempt failed on ClinicalTrials.gov’s side — HTTP 500, 502, or 503, a dropped connection or one the network gave up opening, or a 200 body that is not the JSON the route serves (an HTML page, unparseable text, the wrong shape, or, in search mode, a field tree that holds no fields) — and no other could follow: the retries were spent, or this server’s own request queue had no place for another within the call’s time budget. Also when ClinicalTrials.gov answered with another 5xx, such as 505, or the connection was refused or its host name did not resolve, none of which is retried.',
       recovery: RECOVERY_HINTS.upstream_unavailable,
       retryable: true,
       thrownBy: 'service',
@@ -173,7 +187,7 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
       .string()
       .optional()
       .describe(
-        'search mode only. Keyword to search field names by — e.g., "enrollment", "sponsor", "adverse events". Returns matching field names ranked by relevance with their full paths and data types.',
+        'search mode only. What the field holds, in one or more words — e.g., "enrollment", "number of participants", "adverse events" — matched against field names, titles, and descriptions. Returns the matching fields ranked by relevance, with their full paths and data types.',
       ),
     path: z
       .string()
@@ -209,6 +223,12 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
               .describe(
                 'PascalCase identifier. Any record piece goes to search `fields`, an index-only piece never; a leaf (sourceType other than STRUCT) also to `AREA[]` and clinicaltrials_get_field_values; a date or integer leaf also to `sort`.',
               ),
+            title: z
+              .string()
+              .optional()
+              .describe(
+                'The label ClinicalTrials.gov gives the field, such as "Enrollment" for EnrollmentCount. Absent when it gives none.',
+              ),
             sourceType: z.string().optional().describe('Data type in the model.'),
             type: z.string().optional().describe('Semantic type.'),
             indexedOnly: z
@@ -221,12 +241,16 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
             description: z
               .string()
               .optional()
-              .describe('Human-readable description from the upstream data model. Often absent.'),
+              .describe(
+                'What the field holds, as ClinicalTrials.gov describes it. Absent when it gives no description.',
+              ),
             path: z.string().optional().describe('Full dot-notation path.'),
             children: z
               .array(z.record(z.string(), z.unknown()))
               .optional()
-              .describe('Child fields (overview mode only).'),
+              .describe(
+                'Child fields, each with its title but not its description (overview mode only).',
+              ),
           })
           .describe('A single field definition node.'),
       )
@@ -321,7 +345,7 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
           input.limit,
           ctx,
         );
-        const fields = matches.map(indexEntryToResult);
+        const fields = matches.map((entry) => toFieldResult(entry, entry.path));
         ctx.log.info('Field search completed', {
           query: input.query,
           matchCount: fields.length,
@@ -379,6 +403,7 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
             r.children = section.children.map((child) => ({
               name: child.name,
               ...(child.piece != null && { piece: child.piece }),
+              ...(child.title != null && { title: child.title }),
               ...(child.type != null && { type: child.type }),
               ...(child.isEnum != null && { isEnum: child.isEnum }),
               hasChildren: (child.children?.length ?? 0) > 0,
@@ -406,24 +431,22 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
     }
 
     for (const field of result.fields) {
-      const piece = field.piece ? ` [${field.piece}]` : '';
       const typeParts = [field.sourceType, field.type].filter(Boolean);
       if (field.isEnum) typeParts.push('ENUM');
       if (field.indexedOnly) typeParts.push('index-only');
       const typeStr = typeParts.length ? ` (${typeParts.join(', ')})` : '';
       const path = field.path ? ` — ${field.path}` : '';
 
+      lines.push(`${formatName(field)}${typeStr}${path}`);
+      if (field.description) lines.push(formatDescription(field.description));
       if (field.children && Array.isArray(field.children)) {
-        lines.push(`${field.name}${piece}${typeStr}${path}`);
-        if (field.description) lines.push(`  ${field.description}`);
         lines.push(`  children (${field.children.length}):`);
         for (const child of field.children) {
-          const cp = child.piece ? ` [${child.piece as string}]` : '';
           const ct = (child.type as string) ?? '';
           const ce = child.isEnum ? ', ENUM' : '';
           const cts = ct || ce ? ` (${ct}${ce})` : '';
           const arrow = child.hasChildren ? ' →' : '';
-          lines.push(`    ${child.name as string}${cp}${cts}${arrow}`);
+          lines.push(`    ${formatName(child as unknown as FieldName)}${cts}${arrow}`);
           for (const line of formatRemainingStudyFields(
             child,
             CHILD_KEYS_RENDERED,
@@ -431,9 +454,6 @@ export const getFieldDefinitions = tool('clinicaltrials_get_field_definitions', 
           ))
             lines.push(`    ${line}`);
         }
-      } else {
-        lines.push(`${field.name}${piece}${typeStr}${path}`);
-        if (field.description) lines.push(`  ${field.description}`);
       }
     }
 

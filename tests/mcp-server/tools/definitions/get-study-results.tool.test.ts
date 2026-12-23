@@ -28,12 +28,14 @@ vi.mock('@/services/clinical-trials/clinical-trials-service.js', () => ({
 import { getStudyResults } from '@/mcp-server/tools/definitions/get-study-results.tool.js';
 import { formatReferenceLines, oneLine } from '@/mcp-server/tools/utils/format-helpers.js';
 import type { RawStudyShape } from '@/services/clinical-trials/types.js';
+import { readMarkdown } from '../../../helpers/commonmark.js';
 import { expectLinearGrowth, LINE_BREAK_SHAPES } from '../../../helpers/cpu-timing.js';
 import {
   loadStudyFixture,
   missingBooleanLeaves,
   missingLeaves,
 } from '../../../helpers/format-parity.js';
+import { completeRecord, MARKDOWN_LOOKALIKES, misreadLines } from '../../../helpers/plain-text.js';
 
 const SECTIONS = ['outcomes', 'adverseEvents', 'participantFlow', 'baseline', 'moreInfo'] as const;
 
@@ -2514,6 +2516,7 @@ describe('getStudyResults', () => {
       // mechanical contract rollout cannot silently re-add a dead reason.
       expect(getStudyResults.errors?.map((e) => e.reason).sort()).toEqual([
         'blank_value',
+        'filter_not_applicable',
         'offset_not_applicable',
         'rate_limited',
         'request_queue_full',
@@ -2718,7 +2721,7 @@ describe('getStudyResults', () => {
         },
       );
     const perIdTimeout = () =>
-      timeout('ClinicalTrials.gov timed out (HTTP 504) on every attempt', {
+      timeout('ClinicalTrials.gov timed out (HTTP 504) on the last attempt', {
         path: PER_ID_PATH,
         lastError: 'Error: HTTP 504',
         lastStatus: 504,
@@ -4268,6 +4271,155 @@ describe('getStudyResults', () => {
       expect(deepest).toBeDefined();
       const classes = deepest!.classes as Array<{ title?: string }>;
       for (const cls of classes) if (cls.title) expect(text).toContain(cls.title);
+    });
+  });
+
+  describe('registry text reads back as structuredContent holds it (#248)', () => {
+    const run = async (study: Record<string, unknown>, summary: boolean) => {
+      mockService.getStudiesBatch.mockResolvedValue([study as RawStudyShape]);
+      const ctx = createMockContext({ errors: getStudyResults.errors });
+      const nctId = (study as RawStudyShape).protocolSection!.identificationModule!.nctId!;
+      return getStudyResults.handler(getStudyResults.input!.parse({ nctIds: nctId, summary }), ctx);
+    };
+    const MODES = [
+      ['full', false],
+      ['summary', true],
+    ] as const;
+
+    it.each(MODES)(
+      'reads every plain value of a real record back unchanged (%s mode)',
+      async (_mode, summary) => {
+        const study = loadStudyFixture('nct03722472');
+        const render = async (record: Record<string, unknown>) =>
+          renderResults(await run(record, summary));
+        expect(await misreadLines(study, render)).toEqual([]);
+        // The record holds the label that used to read as a block quote.
+        expect(JSON.stringify(study.resultsSection)).toContain('">=65 years"');
+      },
+    );
+
+    it.each(
+      MODES.flatMap(([mode, summary]) =>
+        MARKDOWN_LOOKALIKES.map((value, offset) => [mode, value, offset, summary] as const),
+      ),
+    )(
+      'reads every plain results field back unchanged (%s mode, %j leading)',
+      async (_mode, _value, offset, summary) => {
+        const { markup, record } = completeRecord(offset);
+        const render = async (study: Record<string, unknown>) =>
+          renderResults(await run(study, summary));
+        expect(await misreadLines(record, render)).toEqual([]);
+
+        // The registry's own escapes reach the text as they came.
+        const result = await run(record, summary);
+        const text = renderResults(result);
+        const paths = summary
+          ? [
+              'outcomeMeasuresModule.outcomeMeasures.classes.categories.measurements.comment',
+              'outcomeMeasuresModule.outcomeMeasures.analyses.pValueComment',
+              'outcomeMeasuresModule.outcomeMeasures.analyses.estimateComment',
+              'outcomeMeasuresModule.outcomeMeasures.analyses.groupDescription',
+              'moreInfoModule.limitationsAndCaveats.description',
+            ].map((path) => `resultsSection.${path}`)
+          : [...markup.keys()].filter((path) => path.startsWith('resultsSection.'));
+        expect(paths).toHaveLength(summary ? 5 : 31);
+        expect(paths.filter((path) => !text.includes(markup.get(path)!))).toEqual([]);
+
+        if (!summary) {
+          const modules = completeRecord(offset).record.resultsSection as Record<
+            string,
+            Record<string, unknown>
+          >;
+          expect(result.results[0]).toMatchObject({
+            outcomes: modules.outcomeMeasuresModule!.outcomeMeasures,
+            adverseEvents: modules.adverseEventsModule,
+            participantFlow: modules.participantFlowModule,
+            baseline: modules.baselineCharacteristicsModule,
+            moreInfo: modules.moreInfoModule,
+          });
+        }
+      },
+    );
+
+    it.each(MODES)(
+      'escapes an adverse event and its organ system (%s mode)',
+      async (_mode, summary) => {
+        const event = {
+          term: '>= 3 *late* rash',
+          organSystem: 'Skin [and] subcutaneous_',
+          stats: [{ groupId: 'EG000', numAffected: 1, numAtRisk: 9 }],
+        };
+        const study = makeStudy('NCT12345678', true, {
+          adverseEventsModule: {
+            eventGroups: [{ id: 'EG000', title: 'CYP2C19*2 Carriers' }],
+            seriousEvents: [event],
+            frequencyThreshold: 'any *kind*',
+          },
+        });
+        const text = renderResults(await run(study as Record<string, unknown>, summary));
+        expect(text).toContain('- EG000: CYP2C19\\*2 Carriers');
+        expect(text).toContain('Frequency threshold: any \\*kind\\*');
+        expect(text).toContain('- \\>= 3 \\*late\\* rash _(Skin \\[and\\] subcutaneous\\_)_');
+        const reads = readMarkdown(text);
+        expect(reads).toContain('>= 3 *late* rash (Skin [and] subcutaneous_)');
+        expect(reads).toContain('1/9');
+      },
+    );
+
+    it.each(
+      MODES.flatMap(([mode, summary]) =>
+        ['', '   ', undefined].map((term) => [mode, term, summary] as const),
+      ),
+    )(
+      'names an adverse event with a blank term Unspecified (%s mode, %j)',
+      async (_mode, term, summary) => {
+        const study = makeStudy('NCT12345678', true, {
+          adverseEventsModule: {
+            eventGroups: [{ id: 'EG000', title: 'Arm A' }],
+            otherEvents: [
+              {
+                ...(term === undefined ? {} : { term }),
+                organSystem: 'Skin',
+                stats: [{ groupId: 'EG000', numAffected: 1, numAtRisk: 9 }],
+              },
+            ],
+          },
+        });
+        const text = renderResults(await run(study as Record<string, unknown>, summary));
+        expect(text.split('\n')).toContain(
+          summary
+            ? '- Unspecified _(Skin)_ [other] — EG000: 1/9'
+            : '- Unspecified _(Skin)_ — EG000: 1/9',
+        );
+      },
+    );
+
+    it('escapes a citation and a retraction source of a study without posted results', async () => {
+      const study = withReferences(makeStudy('NCT12345678', false), [
+        {
+          type: 'RESULT',
+          citation: '1. CYP2D6*4 and _in vitro_ [Abstract]',
+          pmid: '1',
+          retractions: [{ source: 'Lancet *Oncol*', pmid: '2' }],
+        },
+      ]);
+      const text = renderResults(await run(study as Record<string, unknown>, false));
+      expect(text).toContain('- 1\\. CYP2D6\\*4 and \\_in vitro\\_ \\[Abstract\\] (PMID: 1)');
+      expect(text).toContain('  Retracted — Lancet \\*Oncol\\*, PMID: 2');
+    });
+
+    it('escapes a module key no formatter reads as plain text', () => {
+      const text = renderResults({
+        results: [
+          {
+            nctId: 'NCT12345678',
+            title: 'X',
+            hasResults: true,
+            moreInfo: { futureNote: 'HLA-A*24 [new]' },
+          },
+        ],
+      });
+      expect(text).toContain('Future Note: HLA-A\\*24 \\[new\\]');
     });
   });
 
@@ -5986,6 +6138,625 @@ describe('getStudyResults', () => {
           return input;
         });
       });
+    });
+  });
+
+  describe('adverseEventTerm keeps the matching events (#251)', () => {
+    type AdverseEvent = { organSystem?: string; stats?: unknown[]; term?: string };
+
+    const event = (term: string, organSystem: string, ...affected: number[]): AdverseEvent => ({
+      term,
+      organSystem,
+      stats: affected.map((numAffected, i) => ({
+        groupId: `EG00${i}`,
+        numAffected,
+        numAtRisk: i === 0 ? 1306 : 655,
+      })),
+    });
+
+    /** Event groups whose totals count every event of the study, as upstream publishes them. */
+    const eventGroups = [
+      { id: 'EG000', title: 'Sema 2.4 mg', seriousNumAffected: 128, seriousNumAtRisk: 1306 },
+      { id: 'EG001', title: 'Placebo', seriousNumAffected: 42, seriousNumAtRisk: 655 },
+    ];
+
+    const aeStudy = (nctId: string, adverseEventsModule: Record<string, unknown>) =>
+      makeStudy(nctId, true, {
+        adverseEventsModule: {
+          timeFrame: 'Week 0 to week 75',
+          eventGroups,
+          ...adverseEventsModule,
+        },
+      });
+
+    const GI = 'Gastrointestinal disorders';
+    const INFECTIONS = 'Infections and infestations';
+
+    /** NCT03548935's module, cut to six of its events (a 5% threshold). */
+    const semaglutide = aeStudy('NCT03548935', {
+      frequencyThreshold: '5',
+      seriousEvents: [
+        event('Acute myocardial infarction', 'Cardiac disorders', 2, 1),
+        event('Anaemia', 'Blood and lymphatic system disorders', 2, 0),
+        event('Diarrhoea', GI, 1, 0),
+        event('Pancreatitis acute', GI, 2, 0),
+      ],
+      otherEvents: [event('Diarrhoea', GI, 411, 104), event('Nausea', GI, 577, 114)],
+    });
+
+    /** NCT04184622's, cut to seven. */
+    const tirzepatide = aeStudy('NCT04184622', {
+      frequencyThreshold: '5',
+      seriousEvents: [
+        event('Obstructive pancreatitis', GI, 2, 0),
+        event('Pancreatitis', GI, 0, 1),
+        event('Pancreatitis acute', GI, 0, 3),
+        event('Gastroenteritis', INFECTIONS, 1, 0),
+        event('Ovarian germ cell endodermal sinus tumour stage i', 'Neoplasms', 0, 1),
+        event('Thalamus haemorrhage', 'Nervous system disorders', 0, 1),
+      ],
+      otherEvents: [event('Diarrhoea', GI, 51, 128)],
+    });
+
+    interface Entry {
+      adverseEvents?: Record<string, unknown>;
+      filtersApplied?: Record<string, unknown>;
+      outcomes?: unknown[];
+    }
+
+    /** One call through the assembled pipeline: parse → handler → output parse → format. */
+    const call = async (args: Record<string, unknown>, ...studies: RawStudyShape[]) => {
+      mockService.getStudiesBatch.mockResolvedValue(studies);
+      const result = await runToolContract(getStudyResults, {
+        nctIds: studies.map((s) => s.protocolSection!.identificationModule!.nctId!),
+        ...args,
+      } as never);
+      const structured = result.structuredContent as {
+        error?: { code: number; data: Record<string, unknown>; message: string };
+        results: Entry[];
+        truncated?: boolean;
+      };
+      return {
+        entry: structured.results?.[0] as Entry,
+        structured,
+        text: (result.content as Array<{ text?: string }>).map((b) => b.text ?? '').join('\n'),
+        wire: result,
+      };
+    };
+
+    const termsOf = (entry: Entry, list: 'otherEvents' | 'seriousEvents') =>
+      (entry.adverseEvents![list] as AdverseEvent[]).map((e) => e.term);
+    const topTerms = (entry: Entry) =>
+      (entry.adverseEvents!.topEvents as Array<{ term: string }>).map((e) => e.term);
+
+    it('keeps the rows naming the term and leaves the rest of the module as published', async () => {
+      const { entry, structured, text } = await call(
+        { sections: ['adverseEvents'], adverseEventTerm: 'pancreatitis' },
+        semaglutide,
+      );
+      expect(entry.adverseEvents).toEqual({
+        timeFrame: 'Week 0 to week 75',
+        frequencyThreshold: '5',
+        eventGroups,
+        seriousEvents: [event('Pancreatitis acute', GI, 2, 0)],
+        otherEvents: [],
+      });
+      expect(entry.filtersApplied).toEqual({
+        adverseEventTerm: ['pancreatitis'],
+        matchedSeriousEvents: 1,
+        matchedOtherEvents: 0,
+        totalSeriousEvents: 4,
+        totalOtherEvents: 2,
+      });
+      expect(structured).not.toHaveProperty('truncated');
+      expect(text).toContain(
+        'Frequency threshold: 5%\nFiltered by adverseEventTerm `pancreatitis`: 1 of 4 serious and 0 of 2 other events match. Group totals count every event, not only the matching ones. Other events below the study’s 5% threshold are not listed.\nEvent Groups:\n',
+      );
+      expect(text).toContain('\n**Serious Events** (1)\n- Pancreatitis acute');
+      expect(text).not.toContain('Anaemia');
+      expect(text).not.toContain('**Other Events**');
+      expect(text).not.toContain('No event matched');
+      expect(text).not.toContain('Bounded:');
+      expect(text).not.toContain('Truncated:');
+    });
+
+    it('reports each study of a batch on its own', async () => {
+      const { structured, text } = await call(
+        { adverseEventTerm: 'pancreatitis' },
+        semaglutide,
+        tirzepatide,
+      );
+      expect(structured.results.map((r) => termsOf(r, 'seriousEvents'))).toEqual([
+        ['Pancreatitis acute'],
+        ['Obstructive pancreatitis', 'Pancreatitis', 'Pancreatitis acute'],
+      ]);
+      expect(structured.results.map((r) => r.filtersApplied!.matchedSeriousEvents)).toEqual([1, 3]);
+      expect(text).toContain('1 of 4 serious and 0 of 2 other events match.');
+      expect(text).toContain('3 of 6 serious and 0 of 1 other events match.');
+    });
+
+    it('keeps a study with no match, its groups and threshold included, and says how terms match', async () => {
+      const { structured, text } = await call({ adverseEventTerm: 'MI' }, semaglutide, tirzepatide);
+      for (const entry of structured.results) {
+        expect(entry.adverseEvents).toMatchObject({
+          eventGroups,
+          frequencyThreshold: '5',
+          otherEvents: [],
+          seriousEvents: [],
+        });
+        expect(entry.filtersApplied).toMatchObject({
+          matchedSeriousEvents: 0,
+          matchedOtherEvents: 0,
+          unmatchedAdverseEventTerms: ['MI'],
+        });
+      }
+      expect(
+        text.split(
+          '\nNo event matched `MI`: terms are matched as the study reported them, with no synonym lookup.\n',
+        ),
+      ).toHaveLength(3);
+    });
+
+    it.each([
+      ['diarrhea', ['Diarrhoea'], ['Diarrhoea']],
+      ['hemorrhage', ['Thalamus haemorrhage'], []],
+      ['tumor', ['Ovarian germ cell endodermal sinus tumour stage i'], []],
+      ['gastro', ['Gastroenteritis'], ['Diarrhoea']],
+      // By organ system alone.
+      ['infections', ['Gastroenteritis'], []],
+    ])('finds %j in either list, by term or by organ system', async (term, serious, other) => {
+      const study = aeStudy('NCT04184622', {
+        seriousEvents: [
+          event('Diarrhoea', 'Investigations', 1),
+          event('Gastroenteritis', INFECTIONS, 1),
+          event('Ovarian germ cell endodermal sinus tumour stage i', 'Neoplasms', 1),
+          event('Thalamus haemorrhage', 'Nervous system disorders', 1),
+        ],
+        otherEvents: [event('Diarrhoea', GI, 128)],
+      });
+      const { entry } = await call({ adverseEventTerm: term }, study);
+      expect(termsOf(entry, 'seriousEvents')).toEqual(serious);
+      expect(termsOf(entry, 'otherEvents')).toEqual(other);
+    });
+
+    it.each([
+      ['a list', ['pancreatitis', 'heart attack', 'acute', 'stroke']],
+      ['a JSON-stringified list', '["pancreatitis","heart attack","acute","stroke"]'],
+    ])(
+      'joins %s with OR, each row once, and names the entries that matched nothing',
+      async (_name, adverseEventTerm) => {
+        const { entry, text } = await call({ adverseEventTerm }, semaglutide);
+        expect(termsOf(entry, 'seriousEvents')).toEqual([
+          'Acute myocardial infarction',
+          'Pancreatitis acute',
+        ]);
+        expect(entry.filtersApplied).toEqual({
+          adverseEventTerm: ['pancreatitis', 'heart attack', 'acute', 'stroke'],
+          matchedSeriousEvents: 2,
+          matchedOtherEvents: 0,
+          totalSeriousEvents: 4,
+          totalOtherEvents: 2,
+          unmatchedAdverseEventTerms: ['heart attack', 'stroke'],
+        });
+        expect(text).toContain(
+          'Filtered by adverseEventTerm `pancreatitis` or `heart attack` or `acute` or `stroke`: 2 of 4 serious',
+        );
+        expect(text).toContain('\nNo event matched `heart attack` or `stroke`: terms are matched');
+      },
+    );
+
+    it('takes an entry holding a comma as one term, never two', async () => {
+      const study = aeStudy('NCT12345678', {
+        seriousEvents: [
+          event('Injury', 'Injury, poisoning and procedural complications', 1),
+          event('Food poisoning', INFECTIONS, 1),
+        ],
+      });
+      const { entry } = await call({ adverseEventTerm: 'injury, poisoning' }, study);
+      expect(termsOf(entry, 'seriousEvents')).toEqual(['Injury']);
+    });
+
+    it.each([
+      ['5', '5%'],
+      ['.5', '.5%'],
+      ['0,001', '0,001%'],
+      ['0', undefined],
+      ['0.0', undefined],
+      ['00', undefined],
+      ['any', undefined],
+      [undefined, undefined],
+    ])(
+      'with a threshold of %j names unlisted events below %j',
+      async (frequencyThreshold, named) => {
+        for (const summary of [false, true]) {
+          const { text } = await call(
+            { adverseEventTerm: 'nausea', summary },
+            aeStudy('NCT12345678', {
+              ...(frequencyThreshold === undefined ? {} : { frequencyThreshold }),
+              otherEvents: [event('Nausea', GI, 5)],
+            }),
+          );
+          const sentence = /Other events below .* are not listed\./.exec(text)?.[0];
+          expect(sentence).toBe(
+            named && `Other events below the study’s ${named} threshold are not listed.`,
+          );
+        }
+      },
+    );
+
+    it.each([false, true])(
+      'leaves an event list the study does not publish absent (summary: %s)',
+      async (summary) => {
+        const seriousOnly = await call(
+          { adverseEventTerm: 'nausea', summary },
+          aeStudy('NCT12345678', { seriousEvents: [event('Nausea', GI, 1)] }),
+        );
+        expect(seriousOnly.entry.adverseEvents).not.toHaveProperty('otherEvents');
+        expect(seriousOnly.entry.filtersApplied).toEqual({
+          adverseEventTerm: ['nausea'],
+          matchedSeriousEvents: 1,
+          totalSeriousEvents: 1,
+        });
+        expect(seriousOnly.text).toContain('`nausea`: 1 of 1 serious events match. Group');
+
+        const neither = await call(
+          { adverseEventTerm: 'nausea', summary },
+          aeStudy('NCT12345678', {}),
+        );
+        expect(neither.entry.filtersApplied).toEqual({
+          adverseEventTerm: ['nausea'],
+          unmatchedAdverseEventTerms: ['nausea'],
+        });
+        expect(neither.text).toContain(
+          '`nausea`: the study lists no serious or other events. Group',
+        );
+      },
+    );
+
+    it('matches a row by whichever of term and organ system it carries', async () => {
+      const study = aeStudy('NCT12345678', {
+        seriousEvents: [{ term: 'Rash' }, { organSystem: 'Skin disorders' }, {}],
+      });
+      const { entry } = await call({ adverseEventTerm: ['rash', 'skin', 'undefined'] }, study);
+      expect(entry.adverseEvents!.seriousEvents).toEqual([
+        { term: 'Rash' },
+        { organSystem: 'Skin disorders' },
+      ]);
+      expect(entry.filtersApplied!.unmatchedAdverseEventTerms).toEqual(['undefined']);
+    });
+
+    it.each([false, true])(
+      'adds nothing to a study without posted results or without adverse events (summary: %s)',
+      async (summary) => {
+        const { structured } = await call(
+          { adverseEventTerm: 'nausea', summary },
+          makeStudy('NCT00000001', false),
+          makeStudy('NCT00000002', true, { participantFlowModule: { groups: [] } }),
+        );
+        for (const entry of structured.results) {
+          expect(entry).not.toHaveProperty('filtersApplied');
+          expect(entry).not.toHaveProperty('adverseEvents');
+        }
+      },
+    );
+
+    it.each([false, true])(
+      'reads "" as omitted, and an omitted filter adds no key and no line (summary: %s)',
+      async (summary) => {
+        const omitted = await call({ summary }, semaglutide);
+        const blank = await call({ summary, adverseEventTerm: '' }, semaglutide);
+        expect(blank.structured).toEqual(omitted.structured);
+        expect(blank.text).toBe(omitted.text);
+        expect(omitted.entry).not.toHaveProperty('filtersApplied');
+        expect(omitted.text).not.toContain('adverseEventTerm');
+      },
+    );
+
+    describe('paging', () => {
+      /** Five serious and three other matching events among as many that do not match. */
+      const interleaved = (kind: string, matching: number) =>
+        Array.from({ length: matching * 2 }, (_, i) =>
+          i % 2 ? event(`${kind} rash ${i}`, 'Skin', i) : event(`${kind} pain ${i}`, 'General', i),
+        );
+      const study = aeStudy('NCT12345678', {
+        seriousEvents: interleaved('Serious', 5),
+        otherEvents: interleaved('Other', 3),
+      });
+
+      it('caps the matching rows of each list and names the next offset among them', async () => {
+        const { entry, structured, text } = await call(
+          { sections: 'adverseEvents', adverseEventTerm: 'rash', adverseEventLimit: 2 },
+          study,
+        );
+        expect(termsOf(entry, 'seriousEvents')).toEqual(['Serious rash 1', 'Serious rash 3']);
+        expect(termsOf(entry, 'otherEvents')).toEqual(['Other rash 1', 'Other rash 3']);
+        expect(entry.filtersApplied).toEqual({
+          adverseEventTerm: ['rash'],
+          matchedSeriousEvents: 5,
+          matchedOtherEvents: 3,
+          totalSeriousEvents: 10,
+          totalOtherEvents: 6,
+          adverseEventLimit: 2,
+          nextSeriousEventOffset: 2,
+          nextOtherEventOffset: 2,
+        });
+        expect(structured.truncated).toBe(true);
+        expect(text).toContain(
+          '_Bounded: returning 2 of 5 matching serious adverse events (next seriousEventOffset 2); 2 of 3 matching other adverse events (next otherEventOffset 2). Re-run clinicaltrials_get_study_results with the named next offset and the same adverseEventTerm to continue, or raise adverseEventLimit for a larger page._',
+        );
+        expect(text).toContain('5 of 10 serious and 3 of 6 other events match.');
+        expect(text).toContain('Truncated:');
+      });
+
+      it('returns every matching row exactly once across a walk of both lists', async () => {
+        for (const adverseEventLimit of [1, 2, 3, 5]) {
+          const walked = { otherEvents: [] as unknown[], seriousEvents: [] as unknown[] };
+          let next: Record<string, unknown> | undefined = {};
+          for (let page = 0; next; page++) {
+            if (page > 10) throw new Error('walk never reached the end of the lists');
+            const { entry, structured, text } = await call(
+              { adverseEventTerm: 'rash', adverseEventLimit, ...next },
+              study,
+            );
+            const serious = entry.adverseEvents!.seriousEvents as unknown[];
+            const other = entry.adverseEvents!.otherEvents as unknown[];
+            walked.seriousEvents.push(...serious);
+            walked.otherEvents.push(...other);
+            expect(renderedItems(text, /^- (?:Serious|Other) rash /)).toHaveLength(
+              serious.length + other.length,
+            );
+            const meta = entry.filtersApplied!;
+            expect(meta).toMatchObject({ matchedSeriousEvents: 5, matchedOtherEvents: 3 });
+            const { nextSeriousEventOffset, nextOtherEventOffset } = meta;
+            expect(structured.truncated).toBe(
+              page > 0 || nextSeriousEventOffset !== undefined || nextOtherEventOffset !== undefined
+                ? true
+                : undefined,
+            );
+            // A list that has ended is parked at its end while the other goes on.
+            next =
+              nextSeriousEventOffset === undefined && nextOtherEventOffset === undefined
+                ? undefined
+                : {
+                    seriousEventOffset: nextSeriousEventOffset ?? 5,
+                    otherEventOffset: nextOtherEventOffset ?? 3,
+                  };
+          }
+          expect(walked).toEqual({
+            seriousEvents: [1, 3, 5, 7, 9].map((i) => event(`Serious rash ${i}`, 'Skin', i)),
+            otherEvents: [1, 3, 5].map((i) => event(`Other rash ${i}`, 'Skin', i)),
+          });
+        }
+      });
+
+      it('returns an empty list with the matched count for an offset past the matching rows', async () => {
+        // 7 is inside the study's ten serious events and past the five that match.
+        const { entry, structured, text } = await call(
+          { sections: 'adverseEvents', adverseEventTerm: 'rash', seriousEventOffset: 7 },
+          study,
+        );
+        expect(entry.adverseEvents!.seriousEvents).toEqual([]);
+        expect(termsOf(entry, 'otherEvents')).toHaveLength(3);
+        expect(entry.filtersApplied).toEqual({
+          adverseEventTerm: ['rash'],
+          matchedSeriousEvents: 5,
+          matchedOtherEvents: 3,
+          totalSeriousEvents: 10,
+          totalOtherEvents: 6,
+          seriousEventOffset: 7,
+        });
+        expect(structured.truncated).toBe(true);
+        expect(text).toContain(
+          '_Bounded: returning 0 of 5 matching serious adverse events (from seriousEventOffset 7). Nothing remains past this window; re-run clinicaltrials_get_study_results with a lower seriousEventOffset and the same adverseEventTerm to reach the rows before it._',
+        );
+      });
+
+      it('names a limit that cut nothing nowhere, though the whole list is longer than it', async () => {
+        const { entry, structured, text } = await call(
+          { adverseEventTerm: 'rash', adverseEventLimit: 5 },
+          study,
+        );
+        expect(entry.filtersApplied).not.toHaveProperty('adverseEventLimit');
+        expect(structured).not.toHaveProperty('truncated');
+        expect(text).not.toContain('Bounded:');
+      });
+
+      it('leaves the filter out of the route when only outcome measures were cut', async () => {
+        const { entry, structured, text } = await call(
+          { adverseEventTerm: 'serious', outcomeLimit: 1 },
+          resultsStudy(3, 2, 2),
+        );
+        expect(entry.outcomes).toHaveLength(1);
+        expect(entry.filtersApplied).toEqual({
+          adverseEventTerm: ['serious'],
+          matchedSeriousEvents: 2,
+          matchedOtherEvents: 0,
+          totalSeriousEvents: 2,
+          totalOtherEvents: 2,
+          totalOutcomes: 3,
+          outcomeLimit: 1,
+          nextOutcomeOffset: 1,
+        });
+        expect(structured.truncated).toBe(true);
+        expect(text).toContain(
+          '_Bounded: returning 1 of 3 outcome measures (next outcomeOffset 1). Re-run clinicaltrials_get_study_results with the named next offset to continue, or raise outcomeLimit for a larger page._',
+        );
+      });
+    });
+
+    describe('summary mode', () => {
+      /** Twenty-five common events, then a rare one that never makes the unfiltered top 20. */
+      const crowded = aeStudy('NCT12345678', {
+        seriousEvents: [
+          ...Array.from({ length: 25 }, (_, i) => event(`Common ${i}`, 'General', 100 + i)),
+          event('Pancreatitis', GI, 1),
+        ],
+        otherEvents: [event('Pancreatitis chronic', GI, 3)],
+      });
+
+      it('ranks the matching events only, beside the study’s own counts and group totals', async () => {
+        const unfiltered = await call({ summary: true }, crowded);
+        expect(topTerms(unfiltered.entry)).not.toContain('Pancreatitis');
+
+        const { entry, structured, text } = await call(
+          { summary: true, adverseEventTerm: 'pancreatitis' },
+          crowded,
+        );
+        expect(topTerms(entry)).toEqual(['Pancreatitis chronic', 'Pancreatitis']);
+        const { topEvents: _kept, ...rest } = entry.adverseEvents!;
+        const { topEvents: _all, ...unfilteredRest } = unfiltered.entry.adverseEvents!;
+        expect(rest).toEqual(unfilteredRest);
+        expect(rest).toMatchObject({ seriousEventCount: 26, otherEventCount: 1 });
+        expect(entry.filtersApplied).toEqual({
+          adverseEventTerm: ['pancreatitis'],
+          matchedSeriousEvents: 1,
+          matchedOtherEvents: 1,
+          totalSeriousEvents: 26,
+          totalOtherEvents: 1,
+        });
+        expect(structured).not.toHaveProperty('truncated');
+        expect(text).toContain('1 of 26 serious and 1 of 1 other events match.');
+        expect(text).toContain('**Most frequent matching events** (top 2 by participants affected');
+      });
+
+      it('keeps the 20-event limit over the matching events, whose counts say how many there are', async () => {
+        const { entry, text } = await call(
+          { summary: true, adverseEventTerm: 'common', adverseEventLimit: 1 },
+          crowded,
+        );
+        expect(topTerms(entry)).toHaveLength(20);
+        expect(entry.filtersApplied).toMatchObject({ matchedSeriousEvents: 25 });
+        expect(entry.filtersApplied).not.toHaveProperty('adverseEventLimit');
+        expect(text).toContain('25 of 26 serious and 0 of 1 other events match.');
+      });
+
+      it('leaves topEvents absent when nothing matches', async () => {
+        const { entry, text } = await call(
+          { summary: true, adverseEventTerm: 'heart attack' },
+          crowded,
+        );
+        expect(entry.adverseEvents).not.toHaveProperty('topEvents');
+        expect(entry.adverseEvents).toMatchObject({ seriousEventCount: 26 });
+        expect(text).toContain('No event matched `heart attack`:');
+        expect(text).not.toContain('Most frequent');
+      });
+    });
+
+    it.each([false, true])('keeps channel parity (summary: %s)', async (summary) => {
+      const { structured, text } = await call(
+        {
+          sections: 'adverseEvents',
+          summary,
+          adverseEventTerm: ['pancreatitis', 'heart attack'],
+          ...(summary ? {} : { adverseEventLimit: 1, seriousEventOffset: 1 }),
+        },
+        tirzepatide,
+      );
+      expect(missingLeaves(structured, text)).toEqual([]);
+      expect(missingBooleanLeaves(structured as ResultsOutput, renderResults)).toEqual([]);
+    });
+
+    it.each(['a*b* `c`', '[link](http://x)', '<b>pain</b>', 'line\n# one'])(
+      'echoes the entry %j as a caller can send it back',
+      async (adverseEventTerm) => {
+        const { text } = await call({ sections: 'adverseEvents', adverseEventTerm }, semaglutide);
+        // Once where the filter is named, once where it is reported unmatched.
+        expect(readMarkdown(text).split(adverseEventTerm)).toHaveLength(3);
+      },
+    );
+
+    describe('refusals', () => {
+      it.each([
+        ['a blank', ' '],
+        ['an empty list', []],
+        ['a stringified empty list', '[]'],
+        ['a list of one empty string', ['']],
+        ['a list with a blank entry', ['nausea', ' ']],
+        ['a sign alone', '%'],
+        ['a list with a sign alone', ['nausea', '+/-']],
+        ['an invisible character', '\u200b'],
+        ['an apostrophe entity', '&#39;'],
+      ])('answers %s with blank_value and fetches nothing', async (_name, adverseEventTerm) => {
+        const { structured, text } = await call({ adverseEventTerm }, semaglutide);
+        expect(structured.error).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: { reason: 'blank_value', param: 'adverseEventTerm' },
+        });
+        expect(text).toContain("Parameter 'adverseEventTerm'");
+        expect(mockService.getStudiesBatch).not.toHaveBeenCalled();
+      });
+
+      it('names the entry with no letter or digit and what to send instead', async () => {
+        const { structured, wire } = await call(
+          { adverseEventTerm: ['nausea', '+/-'] },
+          semaglutide,
+        );
+        expect(structured.error!.message).toBe(
+          "Parameter 'adverseEventTerm' was supplied with the entry '+/-', which holds no letter or digit to match an event on.",
+        );
+        expect(structured.error!.data.value).toBe('+/-');
+        expect(wireRecoveryHint(wire)).toBe(
+          'Give every adverseEventTerm entry at least one letter or digit, such as "pancreatitis", or omit the parameter to get every event.',
+        );
+      });
+
+      it.each([
+        { sections: 'outcomes' },
+        { sections: ['outcomes', 'baseline'], summary: true },
+        { sections: 'outcomes', seriousEventOffset: 1 },
+      ])('refuses the filter with %j before fetching, as filter_not_applicable', async (args) => {
+        const { structured, wire } = await call(
+          { adverseEventTerm: 'nausea', ...args },
+          semaglutide,
+        );
+        expect(structured.error).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'filter_not_applicable',
+            param: 'adverseEventTerm',
+            section: 'adverseEvents',
+          },
+        });
+        expect(wireRecoveryHint(wire)).toContain('Add adverseEvents to sections');
+        expect(mockService.getStudiesBatch).not.toHaveBeenCalled();
+      });
+
+      it('ignores an empty filter beside sections that leave adverse events out', async () => {
+        const { structured } = await call(
+          { adverseEventTerm: '', sections: 'participantFlow' },
+          semaglutide,
+        );
+        expect(structured.error).toBeUndefined();
+      });
+
+      it.each([
+        ['a list', (terms: string[]) => terms],
+        ['a stringified list', (terms: string[]) => JSON.stringify(terms)],
+      ])('takes 500 entries in %s and refuses 501 before fetching', async (_name, shape) => {
+        const entries = Array.from({ length: 501 }, (_, i) => `term${i}`);
+        const taken = await call({ adverseEventTerm: shape(entries.slice(1)) }, semaglutide);
+        expect(taken.entry.filtersApplied!.adverseEventTerm).toHaveLength(500);
+
+        mockService.getStudiesBatch.mockClear();
+        const { text, wire } = await call({ adverseEventTerm: shape(entries) }, semaglutide);
+        expect(wire.isError).toBe(true);
+        expect(readMarkdown(text)).toContain(
+          'adverseEventTerm: Too big: expected at most 500 entries (received 501)',
+        );
+        expect(mockService.getStudiesBatch).not.toHaveBeenCalled();
+      });
+    });
+
+    it('carries both cautions of the filtered text in the output descriptions', () => {
+      const results = getStudyResults.output!.shape.results as unknown as {
+        element: { shape: Record<string, { description?: string }> };
+      };
+      const { adverseEvents, filtersApplied } = results.element.shape;
+      expect(adverseEvents!.description).toContain(
+        'With adverseEventTerm, seriousEvents, otherEvents, and topEvents hold the matching events only; the event counts and every group total still count all of the study’s events.',
+      );
+      expect(adverseEvents!.description).toContain('may still have occurred below it');
+      expect(filtersApplied!.description).toContain('adverseEventTerm');
     });
   });
 

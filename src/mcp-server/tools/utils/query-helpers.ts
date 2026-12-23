@@ -3,6 +3,8 @@
  * @module mcp-server/tools/utils/query-helpers
  */
 
+import { BRACKET_OPERATORS, OPERATOR_WORDS, quoteOperatorWords } from './expression-syntax.js';
+
 /**
  * Normalize `string | string[]` to `string[]`.
  *
@@ -260,30 +262,6 @@ export function buildAdvancedFilter(
 }
 
 /**
- * The operators that take a `[…]` argument. `EXPAND` and `COVER` are upstream's
- * short forms of `EXPANSION` and `COVERAGE`.
- */
-const BRACKET_OPERATORS = [
-  'AREA',
-  'RANGE',
-  'SEARCH',
-  'DISTANCE',
-  'EXPANSION',
-  'EXPAND',
-  'COVERAGE',
-  'COVER',
-  'TILT',
-];
-
-/**
- * The words upstream reads as operators when one is a whole operand: `ALL`
- * matches every study, `MISSING` none, and the rest are refused. Upstream
- * matches them case-sensitively, so `all` and `Missing` are plain words, and so
- * are `MIN` and `MAX` outside a `RANGE[]` (#230).
- */
-const OPERATOR_WORDS = new Set([...BRACKET_OPERATORS, 'ALL', 'AND', 'OR', 'NOT', 'MISSING']);
-
-/**
  * Render a condition as one operand of an OR join: quoted as a phrase when
  * upstream would not read it as the term it names, otherwise bare, since
  * quoting a field expression, a hyphenated condition, or a group such as
@@ -296,11 +274,13 @@ const OPERATOR_WORDS = new Set([...BRACKET_OPERATORS, 'ALL', 'AND', 'OR', 'NOT',
  *   `HER2()` is refused;
  * - a `[` that follows no operator name, which is refused (#230).
  *
- * The last two leave an expression bare: a term holding an operator's `[`, or
- * AND, OR, or NOT as a whole word between delimiters. Quoted, the rest of it
+ * The last two leave an expression bare (`isExpression`). Quoted, the rest of it
  * would be lost with the one part — `(asthma)OR(HER2(+))` finds the asthma
  * studies bare and none quoted — and a fault ClinicalTrials.gov names, such as
  * an unknown field or `area[…]` in lowercase, would pass for no match.
+ *
+ * An operator word that is one operand of a term left bare is quoted by itself,
+ * in place: `ALL(relapsed)` is sent as `"ALL"(relapsed)` (`quoteOperatorWords`).
  *
  * An embedded `"` is stripped rather than escaped. Upstream Essie has no
  * working escape for a literal quote inside a quoted phrase and does not fail
@@ -311,47 +291,57 @@ const OPERATOR_WORDS = new Set([...BRACKET_OPERATORS, 'ALL', 'AND', 'OR', 'NOT',
  */
 export function quoteQueryTerm(term: string): string {
   const sanitized = term.replaceAll('"', '');
-  return /\s/.test(sanitized) || sanitized.endsWith('\\') || misreadAsSyntax(sanitized)
-    ? quotedPhrase(sanitized)
-    : sanitized;
+  return readTerm(sanitized) === 'phrase' ? quotedPhrase(sanitized) : quoteOperatorWords(sanitized);
 }
 
 /**
- * Whether upstream reads a term as syntax that stands for nothing the term
- * names, by the rules `quoteQueryTerm` lists. Takes a term with no whitespace
- * and no trailing backslash.
+ * Whether a condition is query syntax its caller wrote, which `quoteQueryTerm`
+ * sends as written, rather than the name of a condition: it holds an operator's
+ * `[`, or AND, OR, or NOT as a whole word between delimiters.
  */
-function misreadAsSyntax(term: string): boolean {
+export function isExpression(term: string): boolean {
+  return readTerm(term.replaceAll('"', '')) === 'expression';
+}
+
+/**
+ * How a condition without its double quotes is to be sent, by the rules
+ * `quoteQueryTerm` lists: as one quoted phrase, or bare as the expression or the
+ * name it is.
+ */
+function readTerm(term: string): 'expression' | 'name' | 'phrase' {
+  if (/\s/.test(term) || term.endsWith('\\')) return 'phrase';
   const loneWord = /^[(),]*([A-Z]+)[(),]*$/.exec(term)?.[1];
-  if (loneWord && OPERATOR_WORDS.has(loneWord)) return true;
+  if (loneWord && OPERATOR_WORDS.has(loneWord)) return 'phrase';
 
   /** Each open delimiter's closer, and how many pieces of text came before it. */
   const open: { closer: string; textBefore: number }[] = [];
   let textCount = 0;
   let word = '';
-  let isExpression = false;
+  let holdsOperator = false;
   let hasMisreadPart = false;
   // A backslash shields the next character, including another backslash.
   for (const [piece] of term.matchAll(/\\.|[()[\],]|[^\\()[\],]+/gu)) {
     if (piece === '(' || piece === '[') {
       if (piece === '[') {
-        if (BRACKET_OPERATORS.includes(word.toUpperCase())) isExpression = true;
+        if (BRACKET_OPERATORS.includes(word.toUpperCase())) holdsOperator = true;
         else hasMisreadPart = true;
       }
       open.push({ closer: piece === '(' ? ')' : ']', textBefore: textCount });
     } else if (piece === ')' || piece === ']') {
       const opened = open.pop();
-      if (opened?.closer !== piece) return true;
+      if (opened?.closer !== piece) return 'phrase';
       if (piece === ')' && opened.textBefore === textCount) hasMisreadPart = true;
     } else if (piece !== ',') {
-      if (/^(?:AND|OR|NOT)$/.test(piece)) isExpression = true;
+      if (/^(?:AND|OR|NOT)$/.test(piece)) holdsOperator = true;
       if (/[\p{L}\p{N}]/u.test(piece)) textCount++;
       word += piece;
       continue;
     }
     word = '';
   }
-  return open.length > 0 || (hasMisreadPart && !isExpression);
+  if (open.length > 0) return 'phrase';
+  if (holdsOperator) return 'expression';
+  return hasMisreadPart ? 'phrase' : 'name';
 }
 
 /**

@@ -1046,28 +1046,29 @@ describe('over-long requests (#163)', () => {
     studies: unknown[];
   };
 
-  it('search_studies queries the leading 563 of 1,000 IDs and names the other 437 on both surfaces', async () => {
-    // `/v2/studies` (11) + `?format=json` (12) + `&filter.ids=` (12) + 14n − 3,
-    // with 256 of the 8,177 bytes held for the paging parameters: n ≤ 563.
-    mockFetch.mockResolvedValue(jsonResponse({ studies: [study('NCT00000000')], totalCount: 563 }));
+  it('search_studies queries the leading 546 of 1,000 IDs and names the other 454 on both surfaces', async () => {
+    // `/v2/studies` (11) + `?format=json` (12) + `&filter.ids=` (12) + 14n − 3 +
+    // the compact index's field list (232) and `%7CNCTIdAlias` (13), with 256 of
+    // the 8,177 bytes held for the paging parameters: n ≤ 546.
+    mockFetch.mockResolvedValue(jsonResponse({ studies: [study('NCT00000000')], totalCount: 546 }));
     const requested = ids(1000);
     const result = await runToolContract(searchStudies, { nctIds: requested });
     const sc = result.structuredContent as Wire;
 
     expect(result.isError).toBeFalsy();
-    expect(sentIds(0)).toEqual(ids(563));
-    expect(sc.deferredNctIds).toEqual(ids(437, 563));
+    expect(sentIds(0)).toEqual(ids(546));
+    expect(sc.deferredNctIds).toEqual(ids(454, 546));
     expect([...(sentIds(0) ?? []), ...(sc.deferredNctIds ?? [])]).toEqual(requested);
-    expect(sc.searchCriteria?.nctIds).toEqual(ids(563));
+    expect(sc.searchCriteria?.nctIds).toEqual(ids(546));
     expect(seenText(result)).toContain(
-      `Pass them as nctIds in a follow-up call with the same criteria: ${ids(437, 563).join(', ')}`,
+      `Pass them as nctIds in a follow-up call with the same criteria: ${ids(454, 546).join(', ')}`,
     );
   });
 
   it('search_studies queries the same IDs on the next page of a deferring walk', async () => {
     freshService();
     mockFetch.mockResolvedValueOnce(
-      jsonResponse({ studies: [study('NCT00000000')], totalCount: 563, nextPageToken: longToken }),
+      jsonResponse({ studies: [study('NCT00000000')], totalCount: 546, nextPageToken: longToken }),
     );
     const first = await runToolContract(searchStudies, { nctIds: ids(1000), pageSize: 1 });
     freshService();
@@ -1080,7 +1081,7 @@ describe('over-long requests (#163)', () => {
 
     expect(fetchedUrls()[1]?.searchParams.get('pageToken')).toBe(longToken);
     expect(sentIds(1)).toEqual(sentIds(0));
-    expect((next.structuredContent as Wire).deferredNctIds).toHaveLength(437);
+    expect((next.structuredContent as Wire).deferredNctIds).toHaveLength(454);
     expect((next.structuredContent as Wire).deferredNctIds).toEqual(
       (first.structuredContent as Wire).deferredNctIds,
     );
@@ -1171,6 +1172,254 @@ describe('over-long requests (#163)', () => {
       expect(fetchedUrls()).toHaveLength(1);
     },
   );
+});
+
+/**
+ * The compact index asks ClinicalTrials.gov for the leaves it reads instead of
+ * whole records, when the request has room for the list (#252). Driven through
+ * the real service, so the request asserted is the one that goes out.
+ */
+describe('the compact index requests its own leaves (#252)', () => {
+  const LEAVES =
+    'NCTId|BriefTitle|OverallStatus|HasResults|StartDate|PrimaryCompletionDate|Phase|EnrollmentCount|LeadSponsorName|Condition|LocationFacility|LocationCity|LocationState|LocationCountry|LocationStatus';
+  /** A service that checks names, with a page cap of ClinicalTrials.gov's own 1,000. */
+  const checking = () =>
+    mockGetService.mockReturnValue(
+      new ClinicalTrialsService({ ...config, maxPageSize: 1000 }, { maxRetries: 0 }),
+    );
+  const targetBytes = (url: URL) => url.pathname.length + url.search.length;
+
+  it.each([
+    { name: 'a plain search', input: {}, fields: LEAVES },
+    {
+      name: 'a geoFilter search',
+      input: { geoFilter: 'distance(47.6062,-122.3321,50mi)' },
+      fields: `${LEAVES}|LocationGeoPoint`,
+    },
+    { name: 'an ID lookup', input: { nctIds: 'NCT00000001' }, fields: `${LEAVES}|NCTIdAlias` },
+  ])('in one request, with no metadata read, for $name', async ({ input, fields }) => {
+    checking();
+    mockFetch.mockResolvedValue(jsonResponse({ studies: [study('NCT00000001')], totalCount: 1 }));
+    const result = await runToolContract(searchStudies, { pageSize: 1000, ...input });
+
+    expect(result.isError).toBeFalsy();
+    expect(fetchedUrls().map((url) => url.pathname)).toEqual(['/v2/studies']);
+    expect(fetchedUrls()[0]?.searchParams.get('fields')).toBe(fields);
+    expect(fetchedUrls()[0]?.searchParams.get('pageSize')).toBe('1000');
+    expect(result.structuredContent).not.toHaveProperty('requestedFields');
+  });
+
+  /**
+   * `/v2/studies` (11) + `?format=json` (12) + `&query.term=` (12) + the pad +
+   * the enrollment exclusion (`&filter.advanced=NOT+AREA%5BEnrollmentCount%5D99999999`,
+   * 54) + `&countTotal=true` (16) + `&pageSize=1000` (14) comes to 119 + pad, and
+   * the list adds 232.
+   */
+  it.each([
+    { pad: 7826, bytes: 8177, fields: LEAVES, pageSize: '1000' },
+    { pad: 7827, bytes: 7945, fields: null, pageSize: '200' },
+    { pad: 7925, bytes: 8043, fields: null, pageSize: '200' },
+  ])(
+    'answers a $pad-byte query in one request of $bytes bytes at $pageSize a page',
+    async ({ pad, bytes, fields, pageSize }) => {
+      checking();
+      mockFetch.mockResolvedValue(
+        jsonResponse({
+          studies: ids(200).map(study),
+          totalCount: 900,
+          nextPageToken: 'tok_page2',
+        }),
+      );
+      const result = await runToolContract(searchStudies, {
+        query: 'a'.repeat(pad),
+        pageSize: 1000,
+      });
+      const sc = result.structuredContent as { cap?: number; studies: unknown[] };
+
+      expect(result.isError).toBeFalsy();
+      expect(fetchedUrls()).toHaveLength(1);
+      expect(targetBytes(fetchedUrls()[0]!)).toBe(bytes);
+      expect(fetchedUrls()[0]?.searchParams.get('fields')).toBe(fields);
+      expect(fetchedUrls()[0]?.searchParams.get('pageSize')).toBe(pageSize);
+      expect(sc.studies[0]).toEqual({
+        nctId: 'NCT00000000',
+        briefTitle: 'Study NCT00000000',
+        hasResults: false,
+      });
+      expect(sc.cap).toBe(fields ? undefined : 200);
+    },
+  );
+});
+
+/**
+ * A registry of four studies answering `filter.ids` as ClinicalTrials.gov does
+ * (2026-12-22): a previous ID resolves to its study, repeats of a study collapse,
+ * an unknown ID is dropped, and each record holds the requested leaves alone.
+ */
+describe('search_studies accounts for every queried ID (#247)', () => {
+  const REGISTRY = [
+    { nctId: 'NCT00000102' },
+    { nctId: 'NCT00080912', nctIdAliases: ['NCT00797173'] },
+    { nctId: 'NCT00359619', nctIdAliases: ['NCT00359502', 'NCT00359528'] },
+    { nctId: 'NCT03548935' },
+  ];
+  const answer = (url: URL) => {
+    const { searchParams: q } = url;
+    const asked = q.get('filter.ids')?.split('|') ?? [];
+    const matched = REGISTRY.filter(
+      ({ nctId, nctIdAliases = [] }) =>
+        [nctId, ...nctIdAliases].some((id) => asked.includes(id)) &&
+        (!q.has('query.cond') || nctId === 'NCT03548935'),
+    );
+    const fields = q.get('fields')?.split('|') ?? [];
+    const start = Number(q.get('pageToken')?.slice('tok_'.length) ?? 0);
+    const end = start + Number(q.get('pageSize'));
+    return jsonResponse({
+      studies: matched.slice(start, end).map(({ nctId, nctIdAliases }) => {
+        const identificationModule = {
+          ...(fields.includes('NCTId') ? { nctId } : {}),
+          ...(fields.includes('NCTIdAlias') && nctIdAliases ? { nctIdAliases } : {}),
+          ...(fields.includes('BriefTitle') ? { briefTitle: `Title of ${nctId}` } : {}),
+        };
+        return {
+          ...(fields.some((name) => name !== 'HasResults')
+            ? { protocolSection: { identificationModule } }
+            : {}),
+          ...(fields.includes('HasResults') ? { hasResults: true } : {}),
+        };
+      }),
+      ...(q.get('countTotal') === 'true' && !q.has('pageToken')
+        ? { totalCount: matched.length }
+        : {}),
+      ...(end <= matched.length ? { nextPageToken: `tok_${end}` } : {}),
+    });
+  };
+  type Wire = {
+    deferredNctIds?: string[];
+    nextPageToken?: string;
+    notice?: string;
+    studies: { canonicalNctId?: string; requestedAliases?: string[] }[];
+    unmatchedNctIds?: string[];
+  };
+  const search = async (input: Record<string, unknown>) => {
+    mockGetService.mockReturnValue(
+      new ClinicalTrialsService(config, { maxRetries: 0, validateFieldsLocally: false }),
+    );
+    mockFetch.mockImplementation((url: string) => Promise.resolve(answer(new URL(url))));
+    const result = await runToolContract(searchStudies, input);
+    expect(result.isError).toBeFalsy();
+    return { sc: result.structuredContent as Wire, seen: seenText(result) };
+  };
+  const SIX = [
+    'NCT00797173',
+    'NCT99999999',
+    'NCT00080912',
+    'NCT00359502',
+    'NCT00359528',
+    'NCT03548935',
+  ];
+
+  describe.each([
+    { shape: 'the compact index', fields: undefined, records: undefined },
+    {
+      shape: 'BriefTitle alone',
+      fields: ['BriefTitle'],
+      records: (nctId: string) => ({
+        protocolSection: { identificationModule: { briefTitle: `Title of ${nctId}` } },
+      }),
+    },
+    { shape: 'HasResults alone', fields: ['HasResults'], records: () => ({ hasResults: true }) },
+  ])('with $shape', ({ fields, records }) => {
+    const run = (input: Record<string, unknown>) => search({ ...input, fields });
+
+    it('names an unregistered ID and links a previous one', async () => {
+      const { sc, seen } = await run({ nctIds: ['NCT00797173', 'NCT99999999', 'NCT00000102'] });
+
+      expect(sc.unmatchedNctIds).toEqual(['NCT99999999']);
+      expect(seen).toContain('matches no study in this search: NCT99999999');
+      expect(sc.studies[1]).toMatchObject({
+        requestedAliases: ['NCT00797173'],
+        canonicalNctId: 'NCT00080912',
+      });
+      expect(seen).toContain('NCT00080912 (requested as NCT00797173)');
+      expect(sc).not.toHaveProperty('notice');
+      if (records) {
+        expect(sc.studies).toEqual([
+          records('NCT00000102'),
+          {
+            ...records('NCT00080912'),
+            requestedAliases: ['NCT00797173'],
+            canonicalNctId: 'NCT00080912',
+          },
+        ]);
+      }
+    });
+
+    it.each([
+      { nctIds: ['NCT00797173', 'NCT00080912'], aliases: ['NCT00797173'] },
+      { nctIds: ['NCT00359502', 'NCT00359528'], aliases: ['NCT00359502', 'NCT00359528'] },
+    ])('returns one study for $nctIds, with nothing unmatched', async ({ nctIds, aliases }) => {
+      const { sc } = await run({ nctIds });
+      expect(sc.studies.map((s) => s.requestedAliases)).toEqual([aliases]);
+      expect(sc).not.toHaveProperty('unmatchedNctIds');
+      expect(sc).not.toHaveProperty('notice');
+    });
+
+    it('says an unmatched ID may be excluded by the condition', async () => {
+      const { sc } = await run({
+        nctIds: ['NCT03548935', 'NCT00797173'],
+        conditionQuery: 'obesity',
+      });
+      expect(sc.unmatchedNctIds).toEqual(['NCT00797173']);
+      expect(sc.notice).toContain('may be registered and excluded by the other search criteria');
+    });
+
+    it('settles six IDs of three studies at a pageSize of 3, not 2', async () => {
+      const short = await run({ nctIds: SIX, pageSize: 2 });
+      expect(short.sc).not.toHaveProperty('unmatchedNctIds');
+      expect(short.sc.notice).toContain('2 of the 3 studies');
+      expect(short.sc.notice).toContain('Set pageSize to 3');
+
+      const next = await run({ nctIds: SIX, pageSize: 2, pageToken: short.sc.nextPageToken });
+      expect(next.sc.studies).toHaveLength(1);
+      expect(next.sc).not.toHaveProperty('unmatchedNctIds');
+      expect(next.sc).not.toHaveProperty('notice');
+
+      const whole = await run({ nctIds: SIX, pageSize: 3 });
+      expect(whole.sc.unmatchedNctIds).toEqual(['NCT99999999']);
+      expect(whole.sc).not.toHaveProperty('notice');
+      expect(whole.sc).not.toHaveProperty('nextPageToken');
+    });
+  });
+
+  it('defers the same IDs on every page of a walk, counting the leaves it added', async () => {
+    // 11 + 12 + 12 + 14n − 3 + `&fields=BriefTitle` (18) + `%7CNCTId%7CNCTIdAlias` (21) ≤ 7921.
+    const list = [...SIX, ...ids(700, 90_000_000)];
+    const first = await search({ nctIds: list, fields: ['BriefTitle'], pageSize: 1 });
+    const next = await search({
+      nctIds: list,
+      fields: ['BriefTitle'],
+      pageSize: 1,
+      pageToken: first.sc.nextPageToken,
+    });
+    expect(first.sc.deferredNctIds).toEqual(list.slice(560));
+    expect(next.sc.deferredNctIds).toEqual(first.sc.deferredNctIds);
+  });
+
+  it('says so when the IDs could not be checked, and answers as it did without the leaves', async () => {
+    const { sc, seen } = await search({
+      nctIds: ['NCT00797173'],
+      fields: ['BriefTitle'],
+      query: 'a'.repeat(7830),
+    });
+    expect(fetchedUrls()[0]?.searchParams.get('fields')).toBe('BriefTitle');
+    expect(sc.studies).toEqual([
+      { protocolSection: { identificationModule: { briefTitle: 'Title of NCT00080912' } } },
+    ]);
+    expect(sc.notice).toMatch(/^The request had no room for the two ID fields/);
+    expect(seen).toContain(sc.notice);
+    expect(sc).not.toHaveProperty('unmatchedNctIds');
+  });
 });
 
 describe('AREA[] field names reach upstream in the spelling it accepts (#170)', () => {
@@ -1369,15 +1618,16 @@ describe('AREA[] field names reach upstream in the spelling it accepts (#170)', 
 
   it('search_studies fits nctIds on the corrected text, which a fold to a longer piece lengthens', async () => {
     /**
-     * `/v2/studies?format=json` (23) + `&query.term=` (12) + 6,428 + `&filter.ids=`
-     * (12) + 14n − 3 + `&filter.advanced=` (17) + `AREA%5BLeadSponsorName%5Dx` (26),
-     * within the 7,921 bytes left after the paging reserve: n ≤ 100. Measured on
+     * `/v2/studies?format=json` (23) + `&query.term=` (12) + 6,183 + `&filter.ids=`
+     * (12) + 14n − 3 + `&filter.advanced=` (17) + `AREA%5BLeadSponsorName%5Dx` (26)
+     * + the compact index's field list with NCTIdAlias (245), within the 7,921
+     * bytes left after the paging reserve: n ≤ 100. Measured on
      * `AREA%5Bsponsor%5Dx` (18), the fit would have taken 101.
      */
     validating();
     const nctIds = ids(200);
     const run = (advancedFilter: string) =>
-      runToolContract(searchStudies, { query: 'a'.repeat(6428), nctIds, advancedFilter });
+      runToolContract(searchStudies, { query: 'a'.repeat(6183), nctIds, advancedFilter });
     const [corrected, canonical] = await throttled(async () => [
       await run('AREA[sponsor]x'),
       await run('AREA[LeadSponsorName]x'),
@@ -1738,12 +1988,12 @@ describe('a valid field upstream refuses where it stands (#183, #187)', () => {
   );
 
   /**
-   * find_eligible runs no AREA[] name pass and takes no advancedFilter, but a
-   * conditions entry without whitespace reaches query.cond as written, so it can
-   * carry either refusal; the main search is the request upstream refuses. Its
-   * fields lie outside the AREA fixture, so its service skips the local field
-   * check, as this file's default service does, and neither refusal reads the
-   * field index.
+   * find_eligible corrects AREA[] names in query alone and takes no
+   * advancedFilter, but a conditions entry without whitespace reaches query.cond
+   * as written, so it can carry either refusal; the main search is the request
+   * upstream refuses. Its fields lie outside the AREA fixture, so its service
+   * skips the local field check, as this file's default service does, and
+   * neither refusal reads the field index.
    */
   describe('find_eligible, through a conditions entry', () => {
     const patient = {

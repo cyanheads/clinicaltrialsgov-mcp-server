@@ -8,11 +8,14 @@ import { JsonRpcErrorCode, McpError } from '@cyanheads/mcp-ts-core/errors';
 import { getClinicalTrialsService } from '@/services/clinical-trials/clinical-trials-service.js';
 import type { RawStudyShape, StudyContact } from '@/services/clinical-trials/types.js';
 import { nctIdSchema } from '../utils/_schemas.js';
+import { eventTermMatcher, hasMatchableText } from '../utils/adverse-event-terms.js';
 import {
   contactPhone,
   countLabel,
+  formatEchoValue,
   formatReferenceLines,
   formatRemainingStudyFields,
+  inlineText,
   oneLine,
   UNCAPPED_FIELDS,
 } from '../utils/format-helpers.js';
@@ -48,6 +51,14 @@ const NCT_IDS_PER_CALL = 20;
  * repair standing and every input shape reports the same ceiling rejection.
  */
 const NCT_ID_ENTRY_CEILING = 500;
+
+/**
+ * Hard ceiling on `adverseEventTerm` entries. Each is compared with every
+ * distinct event text of the call's studies on this server's own thread, so an
+ * unbounded list would hold up every other call. Checked at the root on the
+ * list `toArray` reads, so a JSON-stringified list meets it too.
+ */
+const EVENT_TERM_ENTRY_CEILING = 500;
 
 /**
  * Which section each offset bounds. An offset is only meaningful when the call
@@ -393,10 +404,12 @@ const EVENT_GROUP_TOTALS = [
  * as upstream sends them; a total the study does not publish stays absent. The
  * reporting threshold rides along verbatim: other events are listed only at or
  * above it, so it is what tells an unlisted event from one reported below it.
+ * `ranked` is the module whose events topEvents ranks: `ae` itself, or its
+ * matching events when the call filters them, while the counts stay the study's.
  */
-function summarizeAdverseEvents(ae: Record<string, unknown>) {
+function summarizeAdverseEvents(ae: Record<string, unknown>, ranked: Record<string, unknown>) {
   const groups = ae.eventGroups as Array<Record<string, unknown>> | undefined;
-  const topEvents = topAdverseEvents(ae);
+  const topEvents = topAdverseEvents(ranked);
   return {
     timeFrame: ae.timeFrame,
     // Gated as format() reads it, so the key and its line appear together.
@@ -503,9 +516,16 @@ function summarizeMoreInfo(mi: Record<string, unknown>) {
   };
 }
 
-/** What the caller-requested bounds actually trimmed on one study's results. */
+/**
+ * What the caller-requested bounds actually trimmed on one study's results, and
+ * what `adverseEventTerm` matched in it.
+ */
 interface ResultsFilterMeta {
   adverseEventLimit?: number | undefined;
+  /** The entries applied. The matched and unmatched keys are set only beside it. */
+  adverseEventTerm?: string[] | undefined;
+  matchedOtherEvents?: number | undefined;
+  matchedSeriousEvents?: number | undefined;
   nextOtherEventOffset?: number | undefined;
   nextOutcomeOffset?: number | undefined;
   nextSeriousEventOffset?: number | undefined;
@@ -516,6 +536,7 @@ interface ResultsFilterMeta {
   totalOtherEvents?: number | undefined;
   totalOutcomes?: number | undefined;
   totalSeriousEvents?: number | undefined;
+  unmatchedAdverseEventTerms?: string[] | undefined;
 }
 
 /** One list's caller-supplied bounds — where to start, and how many to take. */
@@ -583,6 +604,52 @@ function capOutcomes(
   return w.items;
 }
 
+/** The `adverseEventTerm` entries of a call, with the matcher its studies share. */
+interface EventTermFilter {
+  entries: string[];
+  matchedBy: ReturnType<typeof eventTermMatcher>;
+}
+
+/**
+ * Cut the serious and other event lists to the events whose term or organ system
+ * an `adverseEventTerm` entry matches, in upstream order. Everything else in the
+ * module comes back as published, the event group totals included, so `meta`
+ * takes how many events matched out of how many the study lists. A list the
+ * study does not publish stays absent from both.
+ */
+function filterAdverseEvents(
+  ae: Record<string, unknown>,
+  { entries, matchedBy }: EventTermFilter,
+  meta: ResultsFilterMeta,
+): Record<string, unknown> {
+  const unmatched = new Set(entries);
+  const keep = (events: Array<Record<string, unknown>>) =>
+    events.filter((ev) => {
+      const hits = [...matchedBy(text(ev.term)), ...matchedBy(text(ev.organSystem))];
+      for (const entry of hits) unmatched.delete(entry);
+      return hits.length > 0;
+    });
+
+  const kept = { ...ae };
+  meta.adverseEventTerm = entries;
+  const seriousEvents = ae.seriousEvents as Array<Record<string, unknown>> | undefined;
+  if (seriousEvents) {
+    const matching = keep(seriousEvents);
+    kept.seriousEvents = matching;
+    meta.matchedSeriousEvents = matching.length;
+    meta.totalSeriousEvents = seriousEvents.length;
+  }
+  const otherEvents = ae.otherEvents as Array<Record<string, unknown>> | undefined;
+  if (otherEvents) {
+    const matching = keep(otherEvents);
+    kept.otherEvents = matching;
+    meta.matchedOtherEvents = matching.length;
+    meta.totalOtherEvents = otherEvents.length;
+  }
+  if (unmatched.size > 0) meta.unmatchedAdverseEventTerms = [...unmatched];
+  return kept;
+}
+
 /**
  * Window the serious and other event lists of a full-mode adverse-events
  * module. The two walk on their own axes — their lengths are uncorrelated, so
@@ -636,13 +703,22 @@ function capAdverseEvents(
 type RO = Record<string, unknown>;
 
 /**
+ * `text` for a value the registry types as plain text, as `inlineText` writes
+ * it. A comment, description, population, details, or notes field is one of
+ * `MARKUP_FIELDS` instead: it arrives escaped and is read with `text`.
+ */
+function plainText(value: unknown): string | undefined {
+  return inlineText(text(value));
+}
+
+/**
  * Key a rendered cell by the group id it belongs to. The id is the join key
  * upstream publishes and `renderGroupRoster` prints untruncated once per
  * section; a shortened title is not a substitute, since two arms can differ
  * only past the truncation point and then render the same label (#128).
  */
 function cellGroup(groupId: unknown): string {
-  return text(groupId) ?? 'Group';
+  return plainText(groupId) ?? 'Group';
 }
 
 /**
@@ -653,10 +729,10 @@ function cellGroup(groupId: unknown): string {
 function cellValue(m: MeasurementFields): string {
   const comment = text(m.comment);
   return [
-    m.value != null ? String(m.value) : '',
-    m.spread != null ? `±${m.spread}` : '',
+    plainText(m.value),
+    m.spread != null ? inlineText(`±${m.spread}`) : '',
     m.lowerLimit != null || m.upperLimit != null
-      ? `[${m.lowerLimit ?? ''} to ${m.upperLimit ?? ''}]`
+      ? `[${plainText(m.lowerLimit) ?? ''} to ${plainText(m.upperLimit) ?? ''}]`
       : '',
     comment ? `(${comment})` : '',
   ]
@@ -684,7 +760,7 @@ function renderGroupRoster(obj: RO, indent: string, lines: string[], label = 'Gr
   lines.push(`${indent}${label}:`);
   for (const g of groups) {
     const head = [text(g.id), text(g.title)].filter(Boolean).join(': ');
-    lines.push(oneLine(`${indent}- ${head || 'Group'}`));
+    lines.push(`${indent}- ${inlineText(head || 'Group')}`);
     const desc = text(g.description);
     if (desc) lines.push(`${indent}  ${desc}`);
     const rollup = [
@@ -701,7 +777,8 @@ function renderGroupRoster(obj: RO, indent: string, lines: string[], label = 'Gr
  * Full-mode rows key on the upstream `groupId`; summary-mode rows arrive from
  * `condenseDenoms` already resolved to a `group` title, since that channel
  * publishes no roster to resolve an id against. `noun` sets a row apart from
- * the measure-level `Denominator` line — a summary's shown class names itself.
+ * the measure-level `Denominator` line — a summary's shown class names itself,
+ * escaped by the caller.
  */
 function renderDenoms(
   denoms: unknown,
@@ -712,13 +789,13 @@ function renderDenoms(
   for (const d of (denoms as Array<RO> | undefined) ?? []) {
     const counts = ((d.counts as Array<RO> | undefined) ?? [])
       .map((c) => {
-        const g = text(c.group) ?? cellGroup(c.groupId);
-        return c.value != null ? `${g}: ${c.value}` : g;
+        const g = plainText(c.group) ?? cellGroup(c.groupId);
+        return c.value != null ? `${g}: ${plainText(c.value) ?? ''}` : g;
       })
       .join(', ');
-    const units = text(d.units);
+    const units = plainText(d.units);
     const label = units ? `${noun} (${units})` : noun;
-    lines.push(oneLine(`${indent}${[label, counts].filter(Boolean).join(': ')}`));
+    lines.push(`${indent}${[label, counts].filter(Boolean).join(': ')}`);
   }
 }
 
@@ -732,7 +809,7 @@ function countsByGroup(rows: unknown): string {
     .map((r) => {
       const comment = text(r.comment);
       const count = [r.numSubjects, r.numUnits].filter((v) => v != null).join(' / ') || '?';
-      return `${cellGroup(r.groupId)}: ${count}${comment ? ` (${comment})` : ''}`;
+      return `${cellGroup(r.groupId)}: ${inlineText(count)}${comment ? ` (${comment})` : ''}`;
     })
     .join(', ');
 }
@@ -751,11 +828,11 @@ function measurementCell(m: RO): string | undefined {
  */
 function renderClasses(classes: unknown, indent: string, lines: string[]): void {
   for (const cls of (classes as Array<RO> | undefined) ?? []) {
-    const clsTitle = oneLine(text(cls.title));
+    const clsTitle = plainText(cls.title);
     if (clsTitle) lines.push(`${indent}_${clsTitle}_`);
     renderDenoms(cls.denoms, `${indent}  `, lines);
     for (const cat of (cls.categories as Array<RO> | undefined) ?? []) {
-      const catTitle = oneLine(text(cat.title));
+      const catTitle = plainText(cat.title);
       const cells = ((cat.measurements as Array<RO> | undefined) ?? [])
         .map(measurementCell)
         .filter((v): v is string => Boolean(v));
@@ -777,19 +854,23 @@ function analysisGroups(a: RO): string {
   if (!Array.isArray(a.groupIds)) return '';
   const titles = (Array.isArray(a.groups) ? a.groups : []) as unknown[];
   const cells = (a.groupIds as string[]).map((id, i) => {
-    const title = oneLine(text(titles[i]));
+    const title = text(titles[i]);
     return title && title !== id ? `${id} (${title})` : id;
   });
-  return `groups: ${cells.join(', ')}`;
+  return inlineText(`groups: ${cells.join(', ')}`);
 }
 
-/** Render one analysis (summary or full) as a single-line bullet. */
+/**
+ * Render one analysis (summary or full) as a single-line bullet. A label that
+ * belongs to a value is escaped with it, which leaves `p=>0.05` as it reads:
+ * only at the start of the text would the `>` need a backslash.
+ */
 function formatAnalysisLine(a: RO): string {
   const ci = [
-    a.ciPctValue != null ? `${a.ciPctValue}%` : '',
+    a.ciPctValue != null ? inlineText(`${a.ciPctValue}%`) : '',
     text(a.ciNumSides),
     a.ciLowerLimit != null || a.ciUpperLimit != null
-      ? `CI [${a.ciLowerLimit ?? ''}, ${a.ciUpperLimit ?? ''}]`
+      ? `CI [${plainText(a.ciLowerLimit) ?? ''}, ${plainText(a.ciUpperLimit) ?? ''}]`
       : '',
     text(a.ciLowerLimitComment),
     text(a.ciUpperLimitComment),
@@ -797,23 +878,23 @@ function formatAnalysisLine(a: RO): string {
     .filter(Boolean)
     .join(' ');
   const parts = [
-    a.statisticalMethod ? `Method: ${a.statisticalMethod}` : '',
+    a.statisticalMethod ? inlineText(`Method: ${a.statisticalMethod}`) : '',
     text(a.statisticalComment),
-    a.pValue ? `p=${a.pValue}` : '',
+    a.pValue ? inlineText(`p=${a.pValue}`) : '',
     text(a.pValueComment),
     a.testedNonInferiority != null
       ? `non-inferiority tested: ${a.testedNonInferiority ? 'yes' : 'no'}`
       : '',
     a.nonInferiorityType ? `(${a.nonInferiorityType})` : '',
     text(a.nonInferiorityComment),
-    a.paramValue ? `${a.paramType ?? 'estimate'}=${a.paramValue}` : '',
+    a.paramValue ? inlineText(`${a.paramType ?? 'estimate'}=${a.paramValue}`) : '',
     a.dispersionType ? `dispersion: ${a.dispersionType}` : '',
-    a.dispersionValue != null ? `±${a.dispersionValue}` : '',
+    a.dispersionValue != null ? inlineText(`±${a.dispersionValue}`) : '',
     ci,
     text(a.estimateComment),
     text(a.otherAnalysisDescription),
     analysisGroups(a),
-    oneLine(text(a.groupDescription)),
+    text(a.groupDescription),
   ].filter(Boolean);
   return parts.length ? oneLine(`  Analysis: ${parts.join(', ')}`) : '';
 }
@@ -826,13 +907,13 @@ interface BoundedList {
   noun: string;
   offset?: number | undefined;
   offsetParam: string;
-  /** Upstream length — absent when the list was never trimmed. */
+  /** Length of the list the window was cut from: upstream's, or the matching events'. */
   total?: number | undefined;
 }
 
 /**
  * Render one trimmed list's disclosure: how many items came back out of the
- * upstream total, where the window started, and where the next one starts.
+ * list's total, where the window started, and where the next one starts.
  * Every number `filtersApplied` carries is named here — a continuation value the
  * text channel never prints is reachable in one channel and not the other,
  * which is the parity defect the bounds exist inside of, not beside.
@@ -869,9 +950,15 @@ function paramNames(lists: BoundedList[], key: 'limitParam' | 'offsetParam'): st
  * summary page — where the adverse-event bounds never apply — is pointed at the
  * outcome bounds alone. A trimmed list with no next offset ran to its end, which
  * leaves only the rows before its offset to reach.
+ *
+ * Under `adverseEventTerm` an event offset counts the matching events, so those
+ * lists are measured against the matched count and the route keeps the filter.
+ * The filter sets the event totals on its own, so a trim is read off the offsets:
+ * `windowList` echoes one or names the next for every window that cut anything.
  */
 function formatCaps(meta: ResultsFilterMeta, lines: string[]) {
   const aeLimit = meta.adverseEventLimit;
+  const matching = meta.adverseEventTerm ? 'matching ' : '';
   const lists: BoundedList[] = [
     {
       noun: 'outcome measures',
@@ -883,30 +970,35 @@ function formatCaps(meta: ResultsFilterMeta, lines: string[]) {
       next: meta.nextOutcomeOffset,
     },
     {
-      noun: 'serious adverse events',
+      noun: `${matching}serious adverse events`,
       limitParam: 'adverseEventLimit',
       offsetParam: 'seriousEventOffset',
-      total: meta.totalSeriousEvents,
+      total: meta.matchedSeriousEvents ?? meta.totalSeriousEvents,
       limit: meta.nextSeriousEventOffset != null ? aeLimit : undefined,
       offset: meta.seriousEventOffset,
       next: meta.nextSeriousEventOffset,
     },
     {
-      noun: 'other adverse events',
+      noun: `${matching}other adverse events`,
       limitParam: 'adverseEventLimit',
       offsetParam: 'otherEventOffset',
-      total: meta.totalOtherEvents,
+      total: meta.matchedOtherEvents ?? meta.totalOtherEvents,
       limit: meta.nextOtherEventOffset != null ? aeLimit : undefined,
       offset: meta.otherEventOffset,
       next: meta.nextOtherEventOffset,
     },
   ];
-  const trimmed = lists.filter((l) => l.total != null);
+  const trimmed = lists.filter((l) => l.offset != null || l.next != null);
   if (!trimmed.length) return;
   const continuing = trimmed.filter((l) => l.next != null);
+  const routed = continuing.length ? continuing : trimmed;
+  const sameTerm =
+    matching && routed.some((l) => l.limitParam === 'adverseEventLimit')
+      ? ' and the same adverseEventTerm'
+      : '';
   const route = continuing.length
-    ? `Re-run clinicaltrials_get_study_results with the named next offset to continue, or raise ${paramNames(continuing, 'limitParam')} for a larger page.`
-    : `Nothing remains past this window; re-run clinicaltrials_get_study_results with a lower ${paramNames(trimmed, 'offsetParam')} to reach the rows before it.`;
+    ? `Re-run clinicaltrials_get_study_results with the named next offset${sameTerm} to continue, or raise ${paramNames(continuing, 'limitParam')} for a larger page.`
+    : `Nothing remains past this window; re-run clinicaltrials_get_study_results with a lower ${paramNames(trimmed, 'offsetParam')}${sameTerm} to reach the rows before it.`;
   lines.push(`_Bounded: returning ${trimmed.map(formatBound).join('; ')}. ${route}_`);
 }
 
@@ -950,8 +1042,8 @@ const OUTCOME_READ = new Set([
 function formatOutcomes(outcomes: RO[], lines: string[]) {
   lines.push(`\n### Outcomes (${countLabel(outcomes.length, 'measure')})`);
   for (const o of outcomes) {
-    const title = text(o.title) ?? 'Untitled';
-    const timeFrame = text(o.timeFrame);
+    const title = plainText(o.title) ?? 'Untitled';
+    const timeFrame = plainText(o.timeFrame);
     const groupCount =
       (o.groupCount as number | undefined) ??
       (Array.isArray(o.groups) ? (o.groups as unknown[]).length : undefined);
@@ -973,7 +1065,7 @@ function formatOutcomes(outcomes: RO[], lines: string[]) {
       .filter(Boolean)
       .join(', ');
     lines.push(
-      oneLine(`- **${title}**${meta ? ` (${meta})` : ''}${timeFrame ? ` [${timeFrame}]` : ''}`),
+      `- **${title}**${meta ? ` (${inlineText(meta)})` : ''}${timeFrame ? ` [${timeFrame}]` : ''}`,
     );
 
     // Long-form prose keeps its own line and its paragraph breaks.
@@ -982,8 +1074,8 @@ function formatOutcomes(outcomes: RO[], lines: string[]) {
     const population = text(o.populationDescription);
     if (population) lines.push(`  Population: ${population}`);
     if (o.calculatePct != null) lines.push(`  Percentages: ${o.calculatePct ? 'yes' : 'no'}`);
-    const unitsAnalyzed = text(o.typeUnitsAnalyzed);
-    const denomUnits = text(o.denomUnitsSelected);
+    const unitsAnalyzed = plainText(o.typeUnitsAnalyzed);
+    const denomUnits = plainText(o.denomUnitsSelected);
     const anticipatedPosting = text(o.anticipatedPostingDate);
     const outcomeUnits = [
       unitsAnalyzed ? `Units analyzed: ${unitsAnalyzed}` : '',
@@ -1008,11 +1100,11 @@ function formatOutcomes(outcomes: RO[], lines: string[]) {
         from?.classDenoms,
         '  ',
         lines,
-        `${from?.classTitle ?? 'Shown class'} denominator`,
+        `${inlineText(from?.classTitle) ?? 'Shown class'} denominator`,
       );
       const label = [from?.classTitle, from?.categoryTitle].filter(Boolean).join(' — ');
-      const cells = topStats.map((s) => `${s.group}: ${cellValue(s)}`);
-      lines.push(oneLine(`  ${label ? `${label}: ` : ''}${cells.join(' | ')}`));
+      const cells = topStats.map((s) => `${inlineText(s.group)}: ${cellValue(s)}`);
+      lines.push(oneLine(`  ${label ? `${inlineText(label)}: ` : ''}${cells.join(' | ')}`));
       if (from?.note) lines.push(`  _${from.note}_`);
     }
 
@@ -1059,17 +1151,61 @@ const ADVERSE_EVENTS_READ = new Set([
   'otherEvents',
 ]);
 
-function formatAdverseEvents(ae: RO, lines: string[]) {
+/** The caller's entries as they are sent back, joined the way the filter reads them. */
+function echoEntries(entries: string[]): string {
+  return entries.map(formatEchoValue).join(' or ');
+}
+
+/**
+ * Say what `adverseEventTerm` matched in the study, above the event groups whose
+ * totals it does not touch. An empty list here is easily read as "did not
+ * occur", so the line also names what the list leaves out: other events below a
+ * reporting threshold, when it is a percentage above 0, and events the study
+ * filed under another name than an unmatched entry.
+ */
+function formatEventFilter(
+  { adverseEventTerm, unmatchedAdverseEventTerms, ...meta }: ResultsFilterMeta,
+  threshold: string | undefined,
+  lines: string[],
+): void {
+  if (!adverseEventTerm) return;
+  const counts = [
+    meta.matchedSeriousEvents != null
+      ? `${meta.matchedSeriousEvents} of ${meta.totalSeriousEvents} serious`
+      : '',
+    meta.matchedOtherEvents != null
+      ? `${meta.matchedOtherEvents} of ${meta.totalOtherEvents} other`
+      : '',
+  ].filter(Boolean);
+  const sentences = [
+    `Filtered by adverseEventTerm ${echoEntries(adverseEventTerm)}: ${counts.length ? `${counts.join(' and ')} events match` : 'the study lists no serious or other events'}.`,
+    'Group totals count every event, not only the matching ones.',
+    threshold && NUMERIC_THRESHOLD.test(threshold) && /[1-9]/.test(threshold)
+      ? `Other events below the study’s ${threshold}% threshold are not listed.`
+      : '',
+  ];
+  lines.push(sentences.filter(Boolean).join(' '));
+  if (unmatchedAdverseEventTerms) {
+    lines.push(
+      `No event matched ${echoEntries(unmatchedAdverseEventTerms)}: terms are matched as the study reported them, with no synonym lookup.`,
+    );
+  }
+}
+
+function formatAdverseEvents(ae: RO, meta: ResultsFilterMeta, lines: string[]) {
   lines.push('\n### Adverse Events');
-  const timeFrame = oneLine(text(ae.timeFrame));
+  const timeFrame = plainText(ae.timeFrame);
   if (timeFrame) lines.push(`Assessment period: ${timeFrame}`);
   const description = text(ae.description);
   if (description) lines.push(description);
   const threshold = oneLine(text(ae.frequencyThreshold));
-  if (threshold)
-    lines.push(`Frequency threshold: ${threshold}${NUMERIC_THRESHOLD.test(threshold) ? '%' : ''}`);
+  if (threshold) {
+    const percent = NUMERIC_THRESHOLD.test(threshold) ? '%' : '';
+    lines.push(`Frequency threshold: ${inlineText(threshold)}${percent}`);
+  }
   const mortality = oneLine(text(ae.allCauseMortalityComment));
   if (mortality) lines.push(`All-cause mortality: ${mortality}`);
+  formatEventFilter(meta, threshold, lines);
 
   // Summary shape — counts, the roster with each group's totals, and the ranked
   // top-events view keyed against it; no raw event arrays. Detected on the
@@ -1086,14 +1222,16 @@ function formatAdverseEvents(ae: RO, lines: string[]) {
     const topEvents = ae.topEvents as Array<RO> | undefined;
     if (topEvents?.length) {
       lines.push(
-        `\n**Most frequent events** (top ${topEvents.length} by participants affected in any one event group; affected/at risk per group)`,
+        `\n**Most frequent ${meta.adverseEventTerm ? 'matching events' : 'events'}** (top ${topEvents.length} by participants affected in any one event group; affected/at risk per group)`,
       );
       for (const ev of topEvents) {
-        const sys = ev.organSystem ? ` _(${ev.organSystem as string})_` : '';
+        const organSystem = plainText(ev.organSystem);
+        const sys = organSystem ? ` _(${organSystem})_` : '';
         const cells = ((ev.byGroup as Array<RO> | undefined) ?? [])
           .map((s) => `${cellGroup(s.groupId)}: ${eventCounts(s.numAffected, s.numAtRisk)}`)
           .join(' | ');
-        lines.push(oneLine(`- ${ev.term}${sys} [${ev.kind}]${cells ? ` — ${cells}` : ''}`));
+        const term = plainText(ev.term) ?? 'Unspecified';
+        lines.push(`- ${term}${sys} [${ev.kind}]${cells ? ` — ${cells}` : ''}`);
       }
     }
     return;
@@ -1108,8 +1246,8 @@ function formatAdverseEvents(ae: RO, lines: string[]) {
     lines.push(`\n**${label}** (${events.length})`);
     for (const ev of events) {
       const meta = [
-        text(ev.organSystem),
-        text(ev.sourceVocabulary),
+        plainText(ev.organSystem),
+        plainText(ev.sourceVocabulary),
         text(ev.assessmentType),
       ].filter(Boolean);
       const statStr = ((ev.stats as Array<RO> | undefined) ?? [])
@@ -1120,7 +1258,7 @@ function formatAdverseEvents(ae: RO, lines: string[]) {
         .join(', ');
       lines.push(
         oneLine(
-          `- ${ev.term}${meta.length ? ` _(${meta.join(' | ')})_` : ''}${statStr ? ` — ${statStr}` : ''}`,
+          `- ${plainText(ev.term) ?? 'Unspecified'}${meta.length ? ` _(${meta.join(' | ')})_` : ''}${statStr ? ` — ${statStr}` : ''}`,
         ),
       );
       const notes = text(ev.notes);
@@ -1166,19 +1304,19 @@ function formatParticipantFlow(pf: RO, lines: string[]) {
   if (recruitment) lines.push(`Recruitment: ${recruitment}`);
   const preAssignment = text(pf.preAssignmentDetails);
   if (preAssignment) lines.push(`Pre-assignment: ${preAssignment}`);
-  const unitsAnalyzed = oneLine(text(pf.typeUnitsAnalyzed));
+  const unitsAnalyzed = plainText(pf.typeUnitsAnalyzed);
   if (unitsAnalyzed) lines.push(`Units analyzed: ${unitsAnalyzed}`);
   renderGroupRoster(pf, '', lines);
 
   for (const period of (pf.periods as Array<RO> | undefined) ?? []) {
-    const periodTitle = oneLine(text(period.title));
+    const periodTitle = plainText(period.title);
     if (periodTitle) lines.push(`\n**${periodTitle}**`);
     for (const ms of (period.milestones as Array<RO> | undefined) ?? []) {
       const achStr = countsByGroup(ms.achievements);
       const msComment = text(ms.comment);
       lines.push(
         oneLine(
-          `- **${text(ms.type) ?? 'Milestone'}**: ${achStr}${msComment ? ` — ${msComment}` : ''}`,
+          `- **${plainText(ms.type) ?? 'Milestone'}**: ${achStr}${msComment ? ` — ${msComment}` : ''}`,
         ),
       );
     }
@@ -1188,7 +1326,7 @@ function formatParticipantFlow(pf: RO, lines: string[]) {
       const dComment = text(d.comment);
       lines.push(
         oneLine(
-          `- Drop/Withdraw — ${text(d.type) ?? 'reason'}: ${rStr}${dComment ? ` — ${dComment}` : ''}`,
+          `- Drop/Withdraw — ${plainText(d.type) ?? 'reason'}: ${rStr}${dComment ? ` — ${dComment}` : ''}`,
         ),
       );
     }
@@ -1219,10 +1357,8 @@ function formatBaseline(bl: RO, lines: string[]) {
     ].filter(Boolean);
     if (parts.length) lines.push(parts.join(' | '));
     for (const m of measures ?? []) {
-      const meta = [text(m.paramType), text(m.unitOfMeasure)].filter(Boolean);
-      lines.push(
-        oneLine(`- ${text(m.title) ?? 'Measure'}${meta.length ? ` (${meta.join(', ')})` : ''}`),
-      );
+      const meta = [text(m.paramType), text(m.unitOfMeasure)].filter(Boolean).join(', ');
+      lines.push(`- ${plainText(m.title) ?? 'Measure'}${meta ? ` (${inlineText(meta)})` : ''}`);
     }
     return;
   }
@@ -1230,14 +1366,14 @@ function formatBaseline(bl: RO, lines: string[]) {
   // Full shape — population context, the arm roster, then every measure's tree.
   const population = text(bl.populationDescription);
   if (population) lines.push(`Population: ${population}`);
-  const unitsAnalyzed = oneLine(text(bl.typeUnitsAnalyzed));
+  const unitsAnalyzed = plainText(bl.typeUnitsAnalyzed);
   if (unitsAnalyzed) lines.push(`Units analyzed: ${unitsAnalyzed}`);
   renderGroupRoster(bl, '', lines);
   renderDenoms(bl.denoms, '', lines);
 
   for (const m of measures ?? []) {
-    const title = text(m.title) ?? 'Measure';
-    const unit = text(m.unitOfMeasure);
+    const title = plainText(m.title) ?? 'Measure';
+    const unit = plainText(m.unitOfMeasure);
     const desc = [text(m.paramType), text(m.dispersionType)].filter(Boolean).join(', ');
     lines.push(oneLine(`- **${title}**${unit ? ` (${unit})` : ''}${desc ? ` [${desc}]` : ''}`));
     const mDescription = text(m.description);
@@ -1245,7 +1381,7 @@ function formatBaseline(bl: RO, lines: string[]) {
     const mPopulation = text(m.populationDescription);
     if (mPopulation) lines.push(`  Population: ${mPopulation}`);
     if (m.calculatePct != null) lines.push(`  Percentages: ${m.calculatePct ? 'yes' : 'no'}`);
-    const denomUnits = oneLine(text(m.denomUnitsSelected));
+    const denomUnits = plainText(m.denomUnitsSelected);
     if (denomUnits) lines.push(`  Denominator units: ${denomUnits}`);
     renderDenoms(m.denoms, '  ', lines);
     renderClasses(m.classes, '  ', lines);
@@ -1279,8 +1415,13 @@ function formatMoreInfo(mi: RO, lines: string[]) {
   }
   if (poc) {
     const phone = contactPhone(poc as StudyContact);
-    const parts = [poc.title, poc.organization, poc.email, phone].filter(Boolean);
-    if (parts.length) lines.push(oneLine(`**Point of Contact:** ${parts.join(' | ')}`));
+    const parts = [
+      plainText(poc.title),
+      plainText(poc.organization),
+      plainText(poc.email),
+      phone,
+    ].filter(Boolean);
+    if (parts.length) lines.push(`**Point of Contact:** ${parts.join(' | ')}`);
   }
   renderUnreadKeys(mi, MORE_INFO_READ, lines);
 }
@@ -1319,7 +1460,7 @@ function resultPublicationsOf(study: RawStudyShape): ResultPublication[] {
 }
 
 export const getStudyResults = tool('clinicaltrials_get_study_results', {
-  description: `Fetch clinical trial results data from ClinicalTrials.gov for completed studies — outcome measures with statistics, adverse events, participant flow, baseline characteristics, and results metadata (limitations & caveats, certain-agreement disclosure restrictions, results point of contact). Posted results exist only for studies where hasResults is true; the entry for a study without them names, in resultPublications, the journal articles its record lists as reporting its results (RESULT references, with PMID and citation), when it lists any. Use clinicaltrials_search_studies first to find studies with results. Each call fetches up to ${NCT_IDS_PER_CALL} distinct NCT IDs and returns any further IDs in deferredNctIds for a follow-up call. A results-rich record can exceed 500KB per study in full mode — bound it with summary=true, narrower sections, or the outcomeLimit / adverseEventLimit caps; outcomeLimit / outcomeOffset also page summarized outcomes. A bounded list is resumable: outcomeOffset / seriousEventOffset / otherEventOffset start the next window, and each study's filtersApplied reports what was trimmed and the next offset for every list left short. A previous (alias) NCT ID resolves to its canonical study, named in canonicalNctId.`,
+  description: `Fetch clinical trial results data from ClinicalTrials.gov for completed studies — outcome measures with statistics, adverse events, participant flow, baseline characteristics, and results metadata (limitations & caveats, certain-agreement disclosure restrictions, results point of contact). Posted results exist only for studies where hasResults is true; the entry for a study without them names, in resultPublications, the journal articles its record lists as reporting its results (RESULT references, with PMID and citation), when it lists any. Use clinicaltrials_search_studies first to find studies with results. For one event across studies, adverseEventTerm keeps only the adverse events naming it, such as "pancreatitis". Each call fetches up to ${NCT_IDS_PER_CALL} distinct NCT IDs and returns any further IDs in deferredNctIds for a follow-up call. A results-rich record can exceed 500KB per study in full mode — bound it with summary=true, narrower sections, or the outcomeLimit / adverseEventLimit caps; outcomeLimit / outcomeOffset also page summarized outcomes. A bounded list is resumable: outcomeOffset / seriousEventOffset / otherEventOffset start the next window, and each study's filtersApplied reports what was trimmed and the next offset for every list left short. A previous (alias) NCT ID resolves to its canonical study, named in canonicalNctId.`,
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -1330,8 +1471,15 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
     {
       reason: 'blank_value',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A parameter was supplied with a blank, whitespace-only, or empty-list value.',
+      when: 'A parameter was supplied with a blank, whitespace-only, or empty-list value, or adverseEventTerm with an entry holding no letter or digit. An exact empty string for adverseEventTerm is not blank: it reads as omitted.',
       recovery: RECOVERY_HINTS.blank_value,
+    },
+    {
+      reason: 'filter_not_applicable',
+      code: JsonRpcErrorCode.ValidationError,
+      when: 'adverseEventTerm was supplied with a sections filter that excludes adverseEvents, the one section it filters.',
+      recovery:
+        'Add adverseEvents to sections, or send it alone to get only the matching events; to keep the sections as they are, drop adverseEventTerm.',
     },
     {
       reason: 'offset_not_applicable',
@@ -1358,7 +1506,7 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
     {
       reason: 'retry_deadline_exceeded',
       code: JsonRpcErrorCode.Timeout,
-      when: 'ClinicalTrials.gov did not answer within the call’s time budget, which covers every request, retry, and wait the call makes — the batch, any batch re-sent without a refused ID, and any per-ID fetches share it.',
+      when: 'ClinicalTrials.gov did not answer within the call’s time budget, which covers every request, retry, and wait the call makes — the batch, any batch re-sent without a refused ID, and any per-ID fetches share it — or too little of that budget was left to send the next request.',
       recovery: RECOVERY_HINTS.retry_deadline_exceeded,
       retryable: true,
       thrownBy: 'service',
@@ -1366,7 +1514,7 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
     {
       reason: 'upstream_timeout',
       code: JsonRpcErrorCode.Timeout,
-      when: 'ClinicalTrials.gov answered HTTP 504 (gateway timeout) or 408 (request timeout), or sent no answer within the per-attempt timeout, on every attempt of a batch request (the first, or one re-sent without a refused ID) or of a per-ID fetch.',
+      when: 'ClinicalTrials.gov answered the last attempt of a batch request (the first, or one re-sent without a refused ID) or of a per-ID fetch with HTTP 504 (gateway timeout) or 408 (request timeout), or sent no answer to it within the per-attempt timeout, and no other could follow: the retries were spent, or this server’s own request queue had no place for another within the call’s time budget.',
       recovery: RECOVERY_HINTS.upstream_timeout,
       retryable: true,
       thrownBy: 'service',
@@ -1374,7 +1522,7 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
     {
       reason: 'upstream_unavailable',
       code: JsonRpcErrorCode.ServiceUnavailable,
-      when: 'Every attempt of a batch request (the first, or one re-sent without a refused ID) or of a per-ID fetch failed on ClinicalTrials.gov’s side — HTTP 500, 502, or 503, a dropped connection or one the network gave up opening, or a 200 body that is not the JSON the route serves (an HTML page, unparseable text, the wrong shape) — or it answered that request with another 5xx, such as 505, or the connection was refused or its host name did not resolve, none of which is retried.',
+      when: 'The last attempt of a batch request (the first, or one re-sent without a refused ID) or of a per-ID fetch failed on ClinicalTrials.gov’s side — HTTP 500, 502, or 503, a dropped connection or one the network gave up opening, or a 200 body that is not the JSON the route serves (an HTML page, unparseable text, the wrong shape) — and no other could follow: the retries were spent, or this server’s own request queue had no place for another within the call’s time budget. Also when ClinicalTrials.gov answered that request with another 5xx, such as 505, or the connection was refused or its host name did not resolve, none of which is retried.',
       recovery: RECOVERY_HINTS.upstream_unavailable,
       retryable: true,
       thrownBy: 'service',
@@ -1420,7 +1568,19 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
         .boolean()
         .default(false)
         .describe(
-          'Return condensed summaries instead of full data. Full mode renders every row and field on both output channels, so a large results set can exceed 500KB per study; summary mode typically cuts that to a few KB, scaling with the measure count and the participant flow’s groups × periods rather than to a fixed ceiling. An outcome summary keeps the title, type, timeframe, paramType, dispersionType, unit, group/class/analysis counts, per-group denominators, a top-line projection of a single class/category cell — labelled with the class and category titles it came from, that class’s own denominators, and a count of the siblings it omits — and the first statistical analysis with its group description and compared groups named by title. The measurements outside that cell and the remaining analyses are dropped; re-run with summary=false to reach them. An adverse-event summary keeps each event group’s death, serious, and other totals beside the ranked topEvents; a participant-flow summary keeps the group roster and every period’s milestones with per-group counts, leaving milestone comments and drop/withdraw reasons to full mode. outcomeLimit / outcomeOffset page the summarized outcome list as they page full mode; the adverse-event bounds do not apply here, since topEvents ranks the whole event list. For a middle ground, keep full mode and cap the two lists that carry the bulk with outcomeLimit / adverseEventLimit.',
+          'Return condensed summaries instead of full data. Full mode renders every row and field on both output channels, so a large results set can exceed 500KB per study; summary mode typically cuts that to a few KB, scaling with the measure count and the participant flow’s groups × periods rather than to a fixed ceiling. An outcome summary keeps the title, type, timeframe, paramType, dispersionType, unit, group/class/analysis counts, per-group denominators, a top-line projection of a single class/category cell — labelled with the class and category titles it came from, that class’s own denominators, and a count of the siblings it omits — and the first statistical analysis with its group description and compared groups named by title. The measurements outside that cell and the remaining analyses are dropped; re-run with summary=false to reach them. An adverse-event summary keeps each event group’s death, serious, and other totals beside the ranked topEvents; a participant-flow summary keeps the group roster and every period’s milestones with per-group counts, leaving milestone comments and drop/withdraw reasons to full mode. outcomeLimit / outcomeOffset page the summarized outcome list as they page full mode; the adverse-event bounds do not apply here, since topEvents ranks the whole event list, or every event adverseEventTerm keeps. For a middle ground, keep full mode and cap the two lists that carry the bulk with outcomeLimit / adverseEventLimit.',
+        ),
+      adverseEventTerm: z
+        .union([
+          z.string().describe('A single term.'),
+          z
+            .array(z.string())
+            .meta({ maxItems: EVENT_TERM_ENTRY_CEILING })
+            .describe(`Several terms joined with OR, at most ${EVENT_TERM_ENTRY_CEILING} entries.`),
+        ])
+        .optional()
+        .describe(
+          'Keep only the serious and other adverse events whose term or organ system contains this text, or any entry of a list, e.g. "pancreatitis" or ["pancreatitis", "cholelithiasis"]. Case and accents are ignored, punctuation reads as a space, and British and American spellings find each other (diarrhea finds Diarrhoea). An entry of three characters or fewer matches whole words only, so MI does not match Anaemia, and so does a first or last word of one or two, so "hepatitis A" does not match Hepatitis acute. Terms are matched as the study reported them, with no synonym lookup: "heart attack" does not find Myocardial infarction, so list the names an event may go by. A comma does not split an entry. Applied to every study before adverseEventLimit and the event offsets, which then page the matching events, and before the topEvents ranking in summary mode. The event groups with their totals, timeFrame, and frequencyThreshold come back unfiltered, as does every other section, so pair it with sections: ["adverseEvents"]. filtersApplied reports how many events matched and which entries matched none. Omit for every event. Rejected when sections excludes adverseEvents.',
         ),
       outcomeLimit: z
         .number()
@@ -1436,7 +1596,7 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
         .min(1)
         .optional()
         .describe(
-          'Optional cap on the number of serious and other adverse events returned per study, applied to each list separately in upstream order. Omit for no cap (every event); a limit at or past a list’s length returns that whole list. Applies to full mode only — summary mode already ranks the top 20 by the most participants affected in any one event group. Event groups are never capped. Upstream totals preserved in filtersApplied.totalSeriousEvents / totalOtherEvents only when the cap trims a list.',
+          'Optional cap on the number of serious and other adverse events returned per study, applied to each list separately in upstream order — to its matching events when adverseEventTerm is given. Omit for no cap (every event); a limit at or past a list’s length returns that whole list. Applies to full mode only — summary mode already ranks the top 20 by the most participants affected in any one event group. Event groups are never capped. Upstream totals are in filtersApplied.totalSeriousEvents / totalOtherEvents when the cap trims a list or adverseEventTerm is given.',
         ),
       outcomeOffset: z
         .number()
@@ -1452,7 +1612,7 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
         .min(0)
         .optional()
         .describe(
-          'Optional index of the first serious adverse event to return, in upstream order. Omit or 0 to start at the first. Pages independently of otherEventOffset — the two lists have uncorrelated lengths — and pairs with adverseEventLimit, which bounds each list separately. Continue from filtersApplied.nextSeriousEventOffset until that field is absent. Applied to every study in the call. Rejected with summary: true or when sections excludes adverseEvents.',
+          'Optional index of the first serious adverse event to return, in upstream order; with adverseEventTerm, an index into the matching events, so keep the same filter while paging. Omit or 0 to start at the first. Pages independently of otherEventOffset — the two lists have uncorrelated lengths — and pairs with adverseEventLimit, which bounds each list separately. Continue from filtersApplied.nextSeriousEventOffset until that field is absent. Applied to every study in the call. Rejected with summary: true or when sections excludes adverseEvents.',
         ),
       otherEventOffset: z
         .number()
@@ -1460,7 +1620,7 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
         .min(0)
         .optional()
         .describe(
-          'Optional index of the first other (non-serious) adverse event to return, in upstream order. Omit or 0 to start at the first. Pages independently of seriousEventOffset and pairs with adverseEventLimit. Continue from filtersApplied.nextOtherEventOffset until that field is absent. Applied to every study in the call. Rejected with summary: true or when sections excludes adverseEvents.',
+          'Optional index of the first other (non-serious) adverse event to return, in upstream order; with adverseEventTerm, an index into the matching events, so keep the same filter while paging. Omit or 0 to start at the first. Pages independently of seriousEventOffset and pairs with adverseEventLimit. Continue from filtersApplied.nextOtherEventOffset until that field is absent. Applied to every study in the call. Rejected with summary: true or when sections excludes adverseEvents.',
         ),
     })
     // The nctIds ceiling, at the root so a repaired stringified list reports it (see NCT_ID_ENTRY_CEILING).
@@ -1475,6 +1635,19 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
         input: nctIds,
         path: [],
         message: `nctIds: Too big: expected at most ${NCT_ID_ENTRY_CEILING} entries, repeats included (received ${nctIds.length}). Each call fetches the first ${NCT_IDS_PER_CALL} distinct IDs; send a longer list across several calls.`,
+      });
+    })
+    .check((ctx) => {
+      const entries = toArray(ctx.value.adverseEventTerm);
+      if (!entries || entries.length <= EVENT_TERM_ENTRY_CEILING) return;
+      ctx.issues.push({
+        code: 'too_big',
+        origin: 'array',
+        maximum: EVENT_TERM_ENTRY_CEILING,
+        inclusive: true,
+        input: entries,
+        path: [],
+        message: `adverseEventTerm: Too big: expected at most ${EVENT_TERM_ENTRY_CEILING} entries (received ${entries.length}). Send a longer list across several calls.`,
       });
     }),
 
@@ -1544,7 +1717,7 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
               .record(z.string(), z.unknown())
               .optional()
               .describe(
-                'Adverse events. Summary mode: timeFrame, frequencyThreshold, groupCount, seriousEventCount, otherEventCount, eventGroups (each event group’s id, title, and whole-study totals — deathsNumAffected / deathsNumAtRisk, seriousNumAffected / seriousNumAtRisk, otherNumAffected / otherNumAtRisk — as upstream sends them; a total the study does not publish is absent, not 0), plus topEvents — up to 20 events ranked by the most participants affected in any one event group, each with term, organSystem, kind, and byGroup (one row per reported group stat, with groupId referencing eventGroups and numAffected and numAtRisk each present only when reported. A ? in either position means the count is unavailable). Counts are never pooled across groups: groups can overlap (a crossover or second-course group re-counts participants of its parent arm), so compare arms row by row. Full mode: frequencyThreshold, eventGroups with descriptions and per-group totals, plus seriousEvents and otherEvents with per-event term and per-group affected/at-risk stats. frequencyThreshold, in either mode, is the reporting threshold as upstream sends it: other (non-serious) events are listed only when their frequency reaches it, so an other event the study does not list may still have occurred below it. Usually a percentage ("5", "0"), occasionally text ("any"); absent when the study publishes none.',
+                'Adverse events. Summary mode: timeFrame, frequencyThreshold, groupCount, seriousEventCount, otherEventCount, eventGroups (each event group’s id, title, and whole-study totals — deathsNumAffected / deathsNumAtRisk, seriousNumAffected / seriousNumAtRisk, otherNumAffected / otherNumAtRisk — as upstream sends them; a total the study does not publish is absent, not 0), plus topEvents — up to 20 events ranked by the most participants affected in any one event group, each with term, organSystem, kind, and byGroup (one row per reported group stat, with groupId referencing eventGroups and numAffected and numAtRisk each present only when reported. A ? in either position means the count is unavailable). Counts are never pooled across groups: groups can overlap (a crossover or second-course group re-counts participants of its parent arm), so compare arms row by row. Full mode: frequencyThreshold, eventGroups with descriptions and per-group totals, plus seriousEvents and otherEvents with per-event term and per-group affected/at-risk stats. With adverseEventTerm, seriousEvents, otherEvents, and topEvents hold the matching events only; the event counts and every group total still count all of the study’s events. frequencyThreshold, in either mode, is the reporting threshold as upstream sends it: other (non-serious) events are listed only when their frequency reaches it, so an other event the study does not list may still have occurred below it. "0" lists every event. Usually a percentage ("5", "0"), occasionally text ("any"); absent when the study publishes none.',
               ),
             participantFlow: z
               .record(z.string(), z.unknown())
@@ -1566,6 +1739,32 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
               ),
             filtersApplied: z
               .object({
+                adverseEventTerm: z
+                  .array(z.string())
+                  .optional()
+                  .describe(
+                    'The adverseEventTerm entries applied, repeats dropped — present on each study with an adverse-events module when the input was given, whether or not anything matched.',
+                  ),
+                matchedSeriousEvents: z
+                  .number()
+                  .int()
+                  .optional()
+                  .describe(
+                    'Serious adverse events that match adverseEventTerm, before any limit or offset. Present with adverseEventTerm when the study publishes a serious event list.',
+                  ),
+                matchedOtherEvents: z
+                  .number()
+                  .int()
+                  .optional()
+                  .describe(
+                    'Other adverse events that match adverseEventTerm, before any limit or offset. Present with adverseEventTerm when the study publishes an other event list.',
+                  ),
+                unmatchedAdverseEventTerms: z
+                  .array(z.string())
+                  .optional()
+                  .describe(
+                    'The adverseEventTerm entries that matched no listed event of this study. The event may be reported under another name, or, for an other event, left out below frequencyThreshold. Absent when every entry matched.',
+                  ),
                 totalOutcomes: z
                   .number()
                   .int()
@@ -1597,14 +1796,14 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
                   .int()
                   .optional()
                   .describe(
-                    'Upstream serious adverse event count, before the bounds trimmed the list.',
+                    'Upstream serious adverse event count, before adverseEventTerm or the bounds trimmed the list.',
                   ),
                 totalOtherEvents: z
                   .number()
                   .int()
                   .optional()
                   .describe(
-                    'Upstream other adverse event count, before the bounds trimmed the list.',
+                    'Upstream other adverse event count, before adverseEventTerm or the bounds trimmed the list.',
                   ),
                 adverseEventLimit: z
                   .number()
@@ -1644,7 +1843,7 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
               })
               .optional()
               .describe(
-                'What the outcomeLimit / adverseEventLimit caps and the outcomeOffset / seriousEventOffset / otherEventOffset offsets trimmed on this study, plus the next offset for each list left short. In summary mode only the outcome bounds apply. Present only when a bound actually reduced a list — a window that started at zero and reached the end trimmed nothing. Absent means the payload is the complete upstream set for the requested sections. Offsets apply uniformly to every study in the call, so continuation is reported per study: each exhausts its lists at a different index.',
+                'What adverseEventTerm matched on this study, and what the outcomeLimit / adverseEventLimit caps and the outcomeOffset / seriousEventOffset / otherEventOffset offsets trimmed, plus the next offset for each list left short. In summary mode only adverseEventTerm and the outcome bounds apply. Present when adverseEventTerm was applied or a bound actually reduced a list — a window that started at zero and reached the end trimmed nothing. Absent means the payload is the complete upstream set for the requested sections. Offsets apply uniformly to every study in the call, so continuation is reported per study: each exhausts its lists at a different index.',
               ),
           })
           .describe('Extracted results for one study.'),
@@ -1679,7 +1878,7 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
       .boolean()
       .optional()
       .describe(
-        'True when a bound — a cap or an offset — trimmed a list on at least one study; absent when nothing was trimmed, matching filtersApplied one level down. Which study, which list, and where to resume is named in that study’s filtersApplied.',
+        'True when a bound — a cap or an offset — trimmed a list on at least one study; absent when none did. Events adverseEventTerm leaves out do not count as trimmed. Which study, which list, and where to resume is named in that study’s filtersApplied.',
       ),
   }),
 
@@ -1699,6 +1898,8 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
         ? input.sections
         : [input.sections]
       : undefined;
+    // `||`: a form-driven client sends '' for a field left empty, so it reads as omitted (#233).
+    const requestedTerms = toArray(input.adverseEventTerm || undefined);
     // An empty list is a supplied blank, not omission, and each arm answers it
     // with a different silent wrong answer: an empty `nctIds` runs the per-ID
     // loop zero times and reports `{ results: [] }` as a success, while `[]` is
@@ -1707,11 +1908,41 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
     // module. Judged here rather than at the schema — a schema-only rejection
     // runs before the handler and surfaces as a bare -32602 with no reason and
     // no recovery hint.
-    const blankParam = firstBlankListParam({ nctIds, sections: requestedSections });
+    const blankParam = firstBlankListParam({
+      nctIds,
+      sections: requestedSections,
+      adverseEventTerm: requestedTerms,
+    });
     if (blankParam) {
       throw ctx.fail('blank_value', blankValueMessage(blankParam), { param: blankParam });
     }
+    // Contained in every event text once folded, so it would keep them all.
+    const unmatchable = requestedTerms?.find((entry) => !hasMatchableText(entry));
+    if (unmatchable !== undefined) {
+      throw ctx.fail(
+        'blank_value',
+        `Parameter 'adverseEventTerm' was supplied with the entry '${unmatchable}', which holds no letter or digit to match an event on.`,
+        {
+          param: 'adverseEventTerm',
+          value: unmatchable,
+          recovery: {
+            hint: 'Give every adverseEventTerm entry at least one letter or digit, such as "pancreatitis", or omit the parameter to get every event.',
+          },
+        },
+      );
+    }
+    const adverseEventTerm = requestedTerms && [...new Set(requestedTerms)];
     const sections: Section[] = requestedSections ?? [...VALID_SECTIONS];
+
+    // Answered rather than ignored: a response with no word on the filter would
+    // leave the caller thinking no event matched.
+    if (adverseEventTerm && !sections.includes('adverseEvents')) {
+      throw ctx.fail(
+        'filter_not_applicable',
+        `Parameter 'adverseEventTerm' filters the 'adverseEvents' section, which this call's sections filter excludes.`,
+        { param: 'adverseEventTerm', section: 'adverseEvents' },
+      );
+    }
 
     // An offset the call cannot honor is answered, not swallowed. Summary mode
     // ranks the whole adverse-event list into topEvents rather than returning
@@ -1753,6 +1984,11 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
     }
 
     const service = getClinicalTrialsService();
+    const termFilter: EventTermFilter | undefined = adverseEventTerm && {
+      entries: adverseEventTerm,
+      matchedBy: eventTermMatcher(adverseEventTerm),
+    };
+    let truncated = false;
     const results: StudyResult[] = [];
     const studiesWithoutResults: string[] = [];
     const fetchErrors: Array<{ nctId: string; error: string }> = [];
@@ -1891,7 +2127,10 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
       // rows the text channel never shows (#46). The same offsets apply to every
       // study in the call; each study's own continuation lives in its
       // filtersApplied, since each exhausts its lists at a different index.
-      const meta: ResultsFilterMeta = {};
+      const bounds: ResultsFilterMeta = {};
+      // The adverseEventTerm filter runs ahead of the bounds, which then page the
+      // matching events. Kept apart from them, since it trims without truncating.
+      const filter: ResultsFilterMeta = {};
       for (const section of sections) {
         const moduleKey = SECTION_MAP[section];
         const data = rs[moduleKey];
@@ -1902,35 +2141,39 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
             const measures = capOutcomes(
               (data.outcomeMeasures as Record<string, unknown>[] | undefined) ?? [],
               { limit: input.outcomeLimit, offset: input.outcomeOffset },
-              meta,
+              bounds,
             );
             entry.outcomes = input.summary ? measures.map(summarizeOutcome) : measures;
+          } else if (section === 'adverseEvents') {
+            const kept = termFilter ? filterAdverseEvents(data, termFilter, filter) : data;
+            entry.adverseEvents = input.summary
+              ? summarizeAdverseEvents(data, kept)
+              : capAdverseEvents(
+                  kept,
+                  { limit: input.adverseEventLimit, offset: input.seriousEventOffset },
+                  { limit: input.adverseEventLimit, offset: input.otherEventOffset },
+                  bounds,
+                );
           } else if (input.summary) {
-            if (section === 'adverseEvents') entry.adverseEvents = summarizeAdverseEvents(data);
-            else if (section === 'participantFlow')
+            if (section === 'participantFlow')
               entry.participantFlow = summarizeParticipantFlow(data);
             else if (section === 'baseline') entry.baseline = summarizeBaseline(data);
             else if (section === 'moreInfo') entry.moreInfo = summarizeMoreInfo(data);
-          } else if (section === 'adverseEvents') {
-            entry.adverseEvents = capAdverseEvents(
-              data,
-              { limit: input.adverseEventLimit, offset: input.seriousEventOffset },
-              { limit: input.adverseEventLimit, offset: input.otherEventOffset },
-              meta,
-            );
           } else {
             entry[section] = data;
           }
         }
       }
-      if (Object.keys(meta).length > 0) entry.filtersApplied = meta;
+      // Batch-level roll-up of what the bounds cut, which they record only when
+      // they cut something. A caller reading one boolean learns whether any list
+      // is short before walking every study to find out.
+      if (Object.keys(bounds).length > 0) truncated = true;
+      // The filter last: a bound that cut an event list recorded the matching
+      // events as its total, and the study's own count is the one to report.
+      const applied: ResultsFilterMeta = { ...bounds, ...filter };
+      if (Object.keys(applied).length > 0) entry.filtersApplied = applied;
       results.push(entry);
     }
-
-    // Batch-level roll-up of the per-study filtersApplied, which is only ever
-    // set when a bound actually trimmed. A caller reading one boolean learns
-    // whether any list is short before walking every study to find out.
-    const truncated = results.some((r) => r.filtersApplied !== undefined);
 
     ctx.log.info('Results extracted', {
       resultCount: results.length,
@@ -1967,7 +2210,7 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
       // The requested ID leads — it is what the caller asked for — with the
       // canonical ID named beside it when following an alias landed elsewhere.
       const id = r.canonicalNctId ? `${r.nctId} (canonical ${r.canonicalNctId})` : r.nctId;
-      lines.push(`## ${id}: ${oneLine(r.title)}`);
+      lines.push(`## ${inlineText(`${id}: ${r.title}`)}`);
       // Keyed on presence, not on hasResults: the handler sets it only beside
       // hasResults false.
       const publications = r.resultPublications ?? [];
@@ -1984,7 +2227,7 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
 
       if (r.filtersApplied) formatCaps(r.filtersApplied, lines);
       if (r.outcomes?.length) formatOutcomes(r.outcomes, lines);
-      if (r.adverseEvents) formatAdverseEvents(r.adverseEvents, lines);
+      if (r.adverseEvents) formatAdverseEvents(r.adverseEvents, r.filtersApplied ?? {}, lines);
       if (r.participantFlow) formatParticipantFlow(r.participantFlow, lines);
       if (r.baseline) formatBaseline(r.baseline, lines);
       if (r.moreInfo) formatMoreInfo(r.moreInfo, lines);

@@ -139,6 +139,8 @@ describe('conditionMatchScore (#79 lexical condition re-rank)', () => {
     ['Headache', 'Headaches'],
     ['Backache', 'Backaches'],
     ['Stomachache', 'Stomachaches'],
+    ['Bone Metastasis', 'Bone Metastases'],
+    ['Sneeze', 'Sneezes'],
   ])('matches regular singular/plural %j and %j at tier 3 in either direction (#255)', (a, b) => {
     expect(conditionMatchScore([b], [a])).toBe(3);
     expect(conditionMatchScore([a], [b])).toBe(3);

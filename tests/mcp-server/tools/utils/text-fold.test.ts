@@ -96,7 +96,7 @@ describe('wordsOf (#245, #251)', () => {
   });
 });
 
-describe('singularOf (#255, #260)', () => {
+describe('singularOf (#255, #260, #263)', () => {
   it.each([
     // Regular -s plurals (stem >= 4).
     ['burns', 'burn'],
@@ -110,7 +110,7 @@ describe('singularOf (#255, #260)', () => {
     ['edemas', 'edema'],
     ['hemorrhages', 'hemorrhage'],
     ['downs', 'down'],
-    // -aches and -uses strip -s only (not -es).
+    // -aches and the -uses of a word in -use strip -s only (not -es).
     ['aches', 'ache'],
     ['headaches', 'headache'],
     ['backaches', 'backache'],
@@ -141,6 +141,64 @@ describe('singularOf (#255, #260)', () => {
     ['branches', 'branch'],
     ['arches', 'arch'],
     ['belches', 'belch'],
+    // One -z- before -es belongs to the stem, two take -es (#263).
+    ['bruizes', 'bruize'],
+    ['sneezes', 'sneeze'],
+    ['wheezes', 'wheeze'],
+    ['seizes', 'seize'],
+    // Nouns in -sis (#263).
+    ['metastases', 'metastasis'],
+    ['cholestases', 'cholestasis'],
+    ['urolithiases', 'urolithiasis'],
+    ['crises', 'crisis'],
+    ['diagnoses', 'diagnosis'],
+    ['stenoses', 'stenosis'],
+    ['acidoses', 'acidosis'],
+    ['prostheses', 'prosthesis'],
+    ['analyses', 'analysis'],
+    ['lyses', 'lysis'],
+    ['ecchymoses', 'ecchymosis'],
+    ['sepses', 'sepsis'],
+    ['urosepses', 'urosepsis'],
+    ['atelectases', 'atelectasis'],
+    ['bronchiectases', 'bronchiectasis'],
+    ['gastroschises', 'gastroschisis'],
+    ['onychoclases', 'onychoclasis'],
+    ['dermatochalases', 'dermatochalasis'],
+    // And in -xis.
+    ['epistaxes', 'epistaxis'],
+    ['anaphylaxes', 'anaphylaxis'],
+    ['trichorrhexes', 'trichorrhexis'],
+    // Nouns in -us.
+    ['viruses', 'virus'],
+    ['cytomegaloviruses', 'cytomegalovirus'],
+    ['sinuses', 'sinus'],
+    ['boluses', 'bolus'],
+    ['anuses', 'anus'],
+    // Words in -se that end like them.
+    ['noses', 'nose'],
+    ['underdoses', 'underdose'],
+    ['purposes', 'purpose'],
+    ['cheeses', 'cheese'],
+    ['diseases', 'disease'],
+    ['bases', 'base'],
+    ['transaminases', 'transaminase'],
+    ['releases', 'release'],
+    ['exercises', 'exercise'],
+    ['noises', 'noise'],
+    ['responses', 'response'],
+    ['relapses', 'relapse'],
+    ['synapses', 'synapse'],
+    ['phosphatases', 'phosphatase'],
+    ['lactases', 'lactase'],
+    ['catalases', 'catalase'],
+    ['causes', 'cause'],
+    ['menopauses', 'menopause'],
+    ['spouses', 'spouse'],
+    ['misuses', 'misuse'],
+    ['overuses', 'overuse'],
+    ['disuses', 'disuse'],
+    ['relaxes', 'relax'],
     // Len-5 -ies / sibilant -es stay >= 4 chars by stripping -s only.
     ['flies', 'flie'],
     ['boxes', 'boxe'],

@@ -47,8 +47,6 @@ describe('eventTermMatcher (#251)', () => {
     ['backaches', 'Backache'],
     ['stomachaches', 'Stomachache'],
     ['ulcers', 'Duodenal ulcer'],
-    ['ulcers', 'Colitis ulcerative'],
-    ['ulcers', 'Oesophagitis ulcerative'],
     ['fractures', 'Ankle fracture'],
     ['fractures', 'Multiple fractures'],
     ['stones', 'Bile duct stone'],
@@ -60,6 +58,27 @@ describe('eventTermMatcher (#251)', () => {
     ['rash', 'Rashes'],
     ['abscesses', 'Abscess'],
     ['abscess', 'Abscesses'],
+    // A plural's singular may still end a longer word (#263).
+    ['cysts', 'Ovarian cyst'],
+    ['aches', 'Headache'],
+    ['stones', 'Gallstone'],
+    ['chills', 'Chills (non-serious)'],
+    // `-zes` and `-ises` plurals, whatever the British fold does to the `s` (#263).
+    ['bruises', 'Bruise'],
+    ['bruise', 'Bruises'],
+    ['wheezes', 'Expiratory wheeze'],
+    ['sneezes', 'Sneeze'],
+    // Nouns in `-sis`, which the registry files in both numbers (#263).
+    ['crises', 'Hypertensive crisis'],
+    ['crisis', 'Hypertensive crises'],
+    ['epistaxes', 'Epistaxis'],
+    ['sepses', 'Neutropenic sepsis'],
+    ['metastasis', 'Metastases to bone'],
+    ['metastases', 'Hepatic metastasis'],
+    ['metabolic acidoses', 'Metabolic acidosis'],
+    ['haemolyses', 'Hemolysis'],
+    ['overdoses', 'Accidental overdose'],
+    ['viruses', 'Respiratory syncytial virus infection'],
     // British spelling combined with plural or multi-word (#257, #260).
     ['haemorrhages', 'gastric hemorrhage'],
     ['haemorrhages', 'Thalamus haemorrhage'],
@@ -104,6 +123,20 @@ describe('eventTermMatcher (#251)', () => {
     ['arms', 'Pharmacology'],
     ['lips', 'Lipid'],
     ['acute haem', 'Acute chemotherapy'],
+    // The singular of a plural entry ends at a word's edge (#263).
+    ['chills', 'Achilles tendon injury, surgical repair'],
+    ['cysts', 'Cystitis'],
+    ['cysts', 'Cholecystitis'],
+    ['hives', 'Shivering'],
+    ['scars', 'Scarlet fever'],
+    ['scars', 'Miscarriage'],
+    ['clots', 'Clotting time prolonged'],
+    ['ulcers', 'Colitis ulcerative'],
+    ['ulcers', 'Oesophagitis ulcerative'],
+    ['skin ulcers', 'Skin ulceration'],
+    ['tumours', 'Tumorous growth'],
+    ['bruises', 'Bruised ribs'],
+    ['haems', 'Haematoma'],
     ['pancreatitis', ''],
     ['pancreatitis', '†'],
   ])('%j does not find %j', (entry, text) => {
@@ -143,6 +176,13 @@ describe('eventTermMatcher (#251)', () => {
     ['myocardial inf', 'Myocardial infarction'],
   ])('still finds a longer last word inside another: %j finds %j', (entry, text) => {
     expect(matches(entry, text)).toBe(true);
+  });
+
+  it('looks for the stem anywhere when the entry is not a plural', () => {
+    expect(matches('ulcer', 'Colitis ulcerative')).toBe(true);
+    expect(matches('cyst', 'Cystitis')).toBe(true);
+    // A plural that is not the last word leaves the last word's end open.
+    expect(matches('burns inf', 'Burn infection')).toBe(true);
   });
 
   it('anchors a shortened 3-char American spelling at word start, blocking mid-word hits (#251, #257)', () => {

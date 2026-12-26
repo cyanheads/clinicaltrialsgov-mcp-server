@@ -159,22 +159,68 @@ const MAX_NON_PLURAL_S_CHARS = Math.max(...Array.from(NON_PLURAL_S, (w) => w.len
 /** Consonant + `-ies` (4-character tail). */
 const CONSONANT_IES = /^[b-df-hj-np-tv-z]ies$/;
 
-/** Sibilant `-es` (up to 5-character tail; leaves `-aches` to strip `-s`). */
-const SIBILANT_ES = /(?:ss|sh|x|z|[lnrt]ch)es$/;
+/**
+ * Sibilant `-es` (up to 5-character tail; leaves `-aches` to strip `-s`). A
+ * single `z` belongs to the singular: `sneezes` is `sneeze`, `buzzes` is `buzz`.
+ */
+const SIBILANT_ES = /(?:ss|sh|x|zz|[lnrt]ch)es$/;
+
+/**
+ * The plural of a noun in `-sis` or `-xis` (up to 7-character tail):
+ * `metastases`, `diagnoses`, `prostheses`, `paralyses`, `crises`, `sepses`,
+ * `urolithiases`, `epistaxes`. `diseases`, `phosphatases`, `relapses`, and
+ * `reflexes` end in none of these.
+ */
+const SIS_PLURAL = /(?:(?:[^o]o|[^e]e|y|sta|ecta|hala|ia|cla|cri|schi|sep)s|(?:sta|yla|rhe)x)es$/;
+
+/** The plural of a noun in `-us` (5-character tail): `viruses`, `sinuses`, but not `causes` or `spouses`. */
+const US_PLURAL = /[^ao]uses$/;
+
+/** Plurals of words in `-ose` and `-use` that `SIS_PLURAL` or `US_PLURAL` would read as another noun. */
+const SE_PLURALS = new Set([
+  'abuses',
+  'closes',
+  'disuses',
+  'doses',
+  'excuses',
+  'fuses',
+  'glucoses',
+  'hoses',
+  'misuses',
+  'noses',
+  'overdoses',
+  'overuses',
+  'poses',
+  'purposes',
+  'recluses',
+  'refuses',
+  'reuses',
+  'roses',
+  'underdoses',
+]);
+
+/** Longest word in `SE_PLURALS`, so long inputs skip Set hashing in O(1). */
+const MAX_SE_PLURAL_CHARS = Math.max(...Array.from(SE_PLURALS, (w) => w.length));
 
 /**
  * Regular English plural of a folded lowercase word reduced to its singular:
  * `burns` as `burn`, `allergies` as `allergy`, `abscesses` as `abscess`,
- * `headaches` as `headache`. Leaves words under five characters (so four-letter
- * acronyms such as `aids` and `sars` and three-letter stems stay intact),
- * non-`-s`, `-ss`/`-is`/`-us`, and `NON_PLURAL_S` words unchanged. Never
- * shortens a word below four characters.
+ * `headaches` as `headache`, `viruses` as `virus`. So is the plural of a noun in
+ * `-sis` or `-xis`, `metastases` as `metastasis`: the registry files event terms
+ * in both numbers (#263).
+ * Leaves words under five characters (so four-letter acronyms such as `aids`
+ * and `sars` and three-letter stems stay intact), non-`-s`, `-ss`/`-is`/`-us`,
+ * and `NON_PLURAL_S` words unchanged. Never shortens a word below four
+ * characters.
  */
 export function singularOf(word: string): string {
   if (word.length < 5 || !word.endsWith('s')) return word;
   if (word.endsWith('ss') || word.endsWith('is') || word.endsWith('us')) return word;
   if (word.length <= MAX_NON_PLURAL_S_CHARS && NON_PLURAL_S.has(word)) return word;
+  if (word.length <= MAX_SE_PLURAL_CHARS && SE_PLURALS.has(word)) return word.slice(0, -1);
   if (word.length >= 6 && CONSONANT_IES.test(word.slice(-4))) return `${word.slice(0, -3)}y`;
+  if (SIS_PLURAL.test(word.slice(-7))) return `${word.slice(0, -2)}is`;
   if (word.length >= 6 && SIBILANT_ES.test(word.slice(-5))) return word.slice(0, -2);
+  if (word.length >= 6 && US_PLURAL.test(word.slice(-5))) return word.slice(0, -2);
   return word.slice(0, -1);
 }

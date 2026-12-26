@@ -90,8 +90,8 @@ function sameName(a: ConditionName, b: ConditionName): boolean {
  * transparent, deterministic rule, not a relevance estimate. Recall is
  * unchanged: every upstream match is still returned, only reordered.
  *
- * Both sides become words the same way (`wordsOf`) and fold regular plurals to
- * their singular (`singularOf`), so case, accents, a possessive, a Greek letter
+ * Both sides become words the same way (`wordsOf`) and fold plurals to their
+ * singular (`singularOf`), so case, accents, a possessive, a Greek letter
  * or its name, and singular/plural forms make no difference (#245, #255).
  *
  * Tiers (best across the study's conditions × requested conditions):

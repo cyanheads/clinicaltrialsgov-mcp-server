@@ -6171,6 +6171,7 @@ describe('getStudyResults', () => {
 
     const GI = 'Gastrointestinal disorders';
     const INFECTIONS = 'Infections and infestations';
+    const MUSCULOSKELETAL = 'Musculoskeletal and connective tissue disorders';
 
     /** NCT03548935's module, cut to six of its events (a 5% threshold). */
     const semaglutide = aeStudy('NCT03548935', {
@@ -6228,6 +6229,42 @@ describe('getStudyResults', () => {
       (entry.adverseEvents![list] as AdverseEvent[]).map((e) => e.term);
     const topTerms = (entry: Entry) =>
       (entry.adverseEvents!.topEvents as Array<{ term: string }>).map((e) => e.term);
+
+    it('reads a plural entry at the end of a word, not inside a longer one (#263)', async () => {
+      /** The Achilles event as NCT02456636 publishes it, beside events the entry does name. */
+      const study = aeStudy('NCT02456636', {
+        frequencyThreshold: '0',
+        seriousEvents: [
+          event('Achilles tendon injury, surgical repair', MUSCULOSKELETAL, 1, 0),
+          event('Chills', 'General disorders', 1, 0),
+        ],
+        otherEvents: [
+          event('Chills', 'General disorders', 9, 2),
+          event('Chilly sensation', 'General disorders', 2, 1),
+        ],
+      });
+
+      const plural = await call({ sections: ['adverseEvents'], adverseEventTerm: 'chills' }, study);
+      expect(termsOf(plural.entry, 'seriousEvents')).toEqual(['Chills']);
+      expect(termsOf(plural.entry, 'otherEvents')).toEqual(['Chills']);
+      expect(plural.text).toContain(
+        'Filtered by adverseEventTerm `chills`: 1 of 2 serious and 1 of 2 other events match.',
+      );
+      expect(plural.text).not.toContain('Achilles');
+      expect(plural.text).not.toContain('Chilly');
+
+      // The singular entry still reaches inside longer words.
+      const singular = await call(
+        { sections: ['adverseEvents'], adverseEventTerm: 'chill' },
+        study,
+      );
+      expect(termsOf(singular.entry, 'seriousEvents')).toEqual([
+        'Achilles tendon injury, surgical repair',
+        'Chills',
+      ]);
+      expect(termsOf(singular.entry, 'otherEvents')).toEqual(['Chills', 'Chilly sensation']);
+      expect(singular.text).toContain('- Achilles tendon injury, surgical repair');
+    });
 
     it('keeps the rows naming the term and leaves the rest of the module as published', async () => {
       const { entry, structured, text } = await call(

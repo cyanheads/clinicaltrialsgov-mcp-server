@@ -142,6 +142,32 @@ const PROVINCE_CODES = 'AB BC MB NB NL NS NT NU ON PE QC SK YT NSW VIC QLD SA WA
   ' ',
 );
 
+/** The names behind `PROVINCE_CODES`. */
+const PROVINCE_NAMES = [
+  'Alberta',
+  'British Columbia',
+  'Manitoba',
+  'New Brunswick',
+  'Newfoundland',
+  'Newfoundland and Labrador',
+  'Nova Scotia',
+  'Northwest Territories',
+  'Nunavut',
+  'Ontario',
+  'Prince Edward Island',
+  'Quebec',
+  'Saskatchewan',
+  'Yukon',
+  'New South Wales',
+  'Victoria',
+  'Queensland',
+  'South Australia',
+  'Western Australia',
+  'Tasmania',
+  'Northern Territory',
+  'Australian Capital Territory',
+];
+
 /**
  * Names of part of a country that `AREA[LocationCountry]` reads as all of it:
  * the parts of the United Kingdom, the West Bank as the Palestinian Territories,
@@ -208,10 +234,14 @@ const PART_OF_COUNTRY_KEYS = new Set([
   ...[...PROVINCE_CODES, ...PARTS_READ_AS_WHOLE].map(foldedKey),
 ]);
 
-/** A folded name without `and` and `the`, which not every spelling of a country or region holds. */
+/**
+ * A folded name without `and` and `the`, which not every spelling of a country or
+ * region holds, and with `Saint` as `St`.
+ */
 function nameKey(name: string): string {
   return foldedWords(name)
     .filter((word) => word !== 'and' && word !== 'the')
+    .map((word) => (word === 'saint' ? 'st' : word))
     .join(' ');
 }
 
@@ -219,8 +249,9 @@ const REGION_NAMES = new Intl.DisplayNames(['en'], { type: 'region', fallback: '
 
 /**
  * The English name of every country and territory that has a two-letter code, and
- * the registry's own where a runtime can have another: `China mainland`,
- * `Türkiye`, `Hong Kong SAR China`.
+ * the registry's own where a runtime can have another (`China mainland`,
+ * `Türkiye`, `Hong Kong SAR China`, `Congo - Brazzaville`) or none, as for a
+ * country that is no more.
  */
 const COUNTRY_NAME_KEYS = new Set(
   [
@@ -231,10 +262,22 @@ const COUNTRY_NAME_KEYS = new Set(
     ...Object.keys(UNRESOLVED_COUNTRY_NAMES),
     'Hong Kong',
     'Macau',
+    'Congo',
+    'Republic of the Congo',
+    'Holy See',
+    'French Southern and Antarctic Lands',
+    'United States Minor Outlying Islands',
+    'Netherlands Antilles',
+    'Serbia and Montenegro',
+    'Yugoslavia',
+    'Federal Republic of Yugoslavia',
   ].map(nameKey),
 );
 
-const WORLD_REGION_KEYS = new Set(WORLD_REGIONS.map(nameKey));
+/** The names of places wider than a city that are neither a country nor in `PART_OF_COUNTRY_KEYS`. */
+const WIDE_AREA_KEYS = new Set(
+  [...Object.values(US_STATE_ABBREVIATIONS), ...PROVINCE_NAMES, ...WORLD_REGIONS].map(nameKey),
+);
 
 /** A name written as initials with periods: `U.S.`, `U. S`. */
 const DOTTED_INITIALS = /^(?:\p{L}\.\s*)+\p{L}?$/u;
@@ -307,12 +350,13 @@ export function isPartOfCountry(place: string): boolean {
 }
 
 /**
- * Whether a place is known to be wider than a city: a country, a part of one, or
- * a region of several. An `OR` after it joins it to what follows (`Canada, OR
- * USA`), where after a city it is Oregon (`Portland, OR USA`).
+ * Whether a place is known to be wider than a city: a country, a state, province,
+ * or other part of one, or a region of several. An `OR` after it joins it to what
+ * follows (`Canada, OR USA`), where after a city it is Oregon (`Portland, OR USA`).
+ * `Ontario`, a city in Oregon too, is read as the province.
  */
 export function isWiderThanCity(place: string): boolean {
-  return isCountryName(place) || isPartOfCountry(place) || WORLD_REGION_KEYS.has(nameKey(place));
+  return isCountryName(place) || isPartOfCountry(place) || WIDE_AREA_KEYS.has(nameKey(place));
 }
 
 /** Whether a place is the United States, by any name for it that this file holds. */

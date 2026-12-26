@@ -348,6 +348,12 @@ describe('isCountryName', () => {
     'Trinidad & Tobago',
     'The Gambia',
     'Democratic Republic of the Congo',
+    'Republic of the Congo',
+    'Saint Lucia',
+    'St. Lucia',
+    'Holy See',
+    'Serbia and Montenegro',
+    'Netherlands Antilles',
     'the Philippines',
     'UAE',
     'Holland',
@@ -365,12 +371,22 @@ describe('isCountryName', () => {
 });
 
 describe('isWiderThanCity', () => {
-  it.each(['Canada', 'UAE', 'Scotland', 'WA', 'Europe', 'the Middle East', 'EU'])(
-    'is true for %j',
-    (place) => {
-      expect(isWiderThanCity(place)).toBe(true);
-    },
-  );
+  it.each([
+    'Canada',
+    'UAE',
+    'Scotland',
+    'WA',
+    'California',
+    'District of Columbia',
+    'Ontario',
+    'Québec',
+    'New South Wales',
+    'Europe',
+    'the Middle East',
+    'EU',
+  ])('is true for %j', (place) => {
+    expect(isWiderThanCity(place)).toBe(true);
+  });
 
   it.each(['Portland', 'Oregon Health & Science University', ''])('is false for %j', (place) => {
     expect(isWiderThanCity(place)).toBe(false);

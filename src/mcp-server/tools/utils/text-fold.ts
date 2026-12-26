@@ -1,8 +1,8 @@
 /**
- * @fileoverview Accent folding and the word split shared by everything that
- * compares registry text with a caller's: place names, condition ranking, the
- * unaccented spelling a condition is also searched under, and adverse-event
- * terms.
+ * @fileoverview Accent folding, regular-plural singularization, and the word
+ * split shared by everything that compares registry text with a caller's: place
+ * names, condition ranking, the unaccented spelling a condition is also searched
+ * under, and adverse-event terms.
  * @module mcp-server/tools/utils/text-fold
  */
 
@@ -120,4 +120,61 @@ export function wordsOf(text: string): Word[] {
     const base = greekName(run) ?? run;
     return { base, full: possessive ? `${base}s` : base };
   });
+}
+
+/**
+ * Folded words ending in `s` that are singular, mass, or classical forms rather
+ * than regular `-s` plurals: stripping `s` would leave a stem that collides with
+ * unrelated words (`pancrea` inside `Pancreatitis`, `herpe` inside `Herpetic`,
+ * `varice` inside `Varicella`).
+ */
+const NON_PLURAL_S = new Set([
+  'ascites',
+  'caries',
+  'diabetes',
+  'erysipelas',
+  'facies',
+  'faeces',
+  'feces',
+  'herpes',
+  'measles',
+  'meninges',
+  'menses',
+  'mumps',
+  'pancreas',
+  'psoas',
+  'rabies',
+  'rickets',
+  'scabies',
+  'series',
+  'shingles',
+  'species',
+  'varices',
+  'vertices',
+]);
+
+/** Longest word in `NON_PLURAL_S`, so long inputs skip Set hashing in O(1). */
+const MAX_NON_PLURAL_S_CHARS = Math.max(...Array.from(NON_PLURAL_S, (w) => w.length));
+
+/** Consonant + `-ies` (4-character tail). */
+const CONSONANT_IES = /^[b-df-hj-np-tv-z]ies$/;
+
+/** Sibilant `-es` (up to 5-character tail; leaves `-aches` to strip `-s`). */
+const SIBILANT_ES = /(?:ss|sh|x|z|[lnrt]ch)es$/;
+
+/**
+ * Regular English plural of a folded lowercase word reduced to its singular:
+ * `burns` as `burn`, `allergies` as `allergy`, `abscesses` as `abscess`,
+ * `headaches` as `headache`. Leaves words under five characters (so four-letter
+ * acronyms such as `aids` and `sars` and three-letter stems stay intact),
+ * non-`-s`, `-ss`/`-is`/`-us`, and `NON_PLURAL_S` words unchanged. Never
+ * shortens a word below four characters.
+ */
+export function singularOf(word: string): string {
+  if (word.length < 5 || !word.endsWith('s')) return word;
+  if (word.endsWith('ss') || word.endsWith('is') || word.endsWith('us')) return word;
+  if (word.length <= MAX_NON_PLURAL_S_CHARS && NON_PLURAL_S.has(word)) return word;
+  if (word.length >= 6 && CONSONANT_IES.test(word.slice(-4))) return `${word.slice(0, -3)}y`;
+  if (word.length >= 6 && SIBILANT_ES.test(word.slice(-5))) return word.slice(0, -2);
+  return word.slice(0, -1);
 }

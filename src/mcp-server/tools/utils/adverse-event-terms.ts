@@ -6,7 +6,7 @@
  * @module mcp-server/tools/utils/adverse-event-terms
  */
 
-import { wordsOf } from './text-fold.js';
+import { singularOf, wordsOf } from './text-fold.js';
 
 /**
  * The longest spelling that matches whole words only. An abbreviation this
@@ -37,13 +37,17 @@ function americanSpelling(word: string): string {
 
 /**
  * The two spellings a text is compared in: as folded with possessives joined on,
- * then with possessives dropped and British spellings read as American. The
- * first stays because the second alone would lose an entry cut inside a digraph:
- * `gastro` is in `gastroenteritis` but not in `gastrenteritis`.
+ * then with possessives dropped, British spellings read as American, and regular
+ * plurals folded to their singular. The first stays because the second alone
+ * would lose an entry cut inside a digraph: `gastro` is in `gastroenteritis` but
+ * not in `gastrenteritis`.
  */
-function spellingsOf(text: string): [asFolded: string, american: string] {
+function spellingsOf(text: string): [asFolded: string, normalized: string] {
   const words = wordsOf(text);
-  return [words.map((w) => w.full).join(' '), words.map((w) => americanSpelling(w.base)).join(' ')];
+  return [
+    words.map((w) => w.full).join(' '),
+    words.map((w) => singularOf(americanSpelling(w.base))).join(' '),
+  ];
 }
 
 /**
@@ -58,29 +62,55 @@ export function hasMatchableText(entry: string): boolean {
  * One spelling of an entry as it is looked for in a text that has a space on
  * each side: with a space of its own wherever it has to end at a word's edge.
  */
-function needleOf(spelling: string): string {
+function needleOf(spelling: string, anchorStart = false): string {
   const isShort = spelling.length <= WHOLE_WORD_MAX_CHARS;
   const firstWordChars = `${spelling} `.indexOf(' ');
   const lastWordChars = spelling.length - spelling.lastIndexOf(' ') - 1;
-  const before = isShort || firstWordChars <= WHOLE_EDGE_WORD_MAX_CHARS ? ' ' : '';
+  const before = anchorStart || isShort || firstWordChars <= WHOLE_EDGE_WORD_MAX_CHARS ? ' ' : '';
   const after = isShort || lastWordChars <= WHOLE_EDGE_WORD_MAX_CHARS ? ' ' : '';
   return `${before}${spelling}${after}`;
 }
 
 /**
+ * The two needles an entry is looked for as. When a possessive-stripped base
+ * longer than three characters shortens to three under `americanSpelling`
+ * (`haem` → `hem`, `faec` → `fec`, `oede` → `ede`), anchor that normalized
+ * spelling at word start only (` ${normalized}` for a single word, or leading
+ * space on a multi-word entry such as `haem stroke`) so it finds word-initial
+ * American events while blocking mid-word hits (`Chemotherapy`, `Infection`,
+ * `Chem stroke`). Raw ≤ 3-char entries (`hem`, `MI`), ≤ 3-char possessive bases
+ * (`ear's`), and forms shortened below three (`aeoe` → `ee`) stay whole-word.
+ */
+function entryNeedles(entry: string): [asFolded: string, normalized: string] {
+  const words = wordsOf(entry);
+  const asFolded = words.map((w) => w.full).join(' ');
+  const normalizedWords = words.map((w) => singularOf(americanSpelling(w.base)));
+  const normalized = normalizedWords.join(' ');
+  const firstShortened =
+    (words[0]?.base.length ?? 0) > WHOLE_WORD_MAX_CHARS &&
+    normalizedWords[0]?.length === WHOLE_WORD_MAX_CHARS;
+  if (words.length === 1 && firstShortened) {
+    return [needleOf(asFolded), ` ${normalized}`];
+  }
+  return [needleOf(asFolded), needleOf(normalized, firstShortened)];
+}
+
+/**
  * A lookup from a registry text to the entries it contains, in the order given.
- * An entry matches in either spelling, anywhere in the text; one whose spelling
- * is three characters or fewer must match whole words, and so must a first or
- * last word of one or two. Each entry has to pass `hasMatchableText`. Results
- * are kept per text for the life of the matcher, since the studies of one call
- * repeat most terms.
+ * An entry matches in either spelling (as folded, or with British spellings read
+ * as American and regular plurals folded to their singular), anywhere in the
+ * text; one whose spelling is three characters or fewer must match whole words
+ * (except a longer British spelling shortened to three, which matches word
+ * starts), and so must a first or last word of one or two. Each entry has to
+ * pass `hasMatchableText`. Results are kept per text for the life of the
+ * matcher, since the studies of one call repeat most terms.
  */
 export function eventTermMatcher(
   entries: readonly string[],
 ): (text: string | undefined) => readonly string[] {
   const needles = entries.map((entry) => ({
     entry,
-    spellings: spellingsOf(entry).map(needleOf),
+    spellings: entryNeedles(entry),
   }));
   const byText = new Map<string, readonly string[]>();
   return (text) => {

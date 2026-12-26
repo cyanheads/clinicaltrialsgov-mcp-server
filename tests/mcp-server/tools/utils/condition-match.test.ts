@@ -87,7 +87,7 @@ describe('conditionMatchScore (#79 lexical condition re-rank)', () => {
       ['Guillain-Barré', 'Epstein-Barr Virus', 0],
       ['β-thalassemia major', 'α-Thalassemia Major', 1],
       ['β-thalassemia major', 'Beta-Thalassemia Major', 3],
-      ['Downs syndrome', 'Down Syndrome', 0],
+      ['Downs syndrome', 'Down Syndrome', 3],
       ['Metabolic Diseases', 'Metabolic Syndrome', 2],
       ['E. coli', 'E.coli', 3],
       ['糖尿病', '糖尿病', 3],
@@ -128,7 +128,71 @@ describe('conditionMatchScore (#79 lexical condition re-rank)', () => {
     },
   );
 
-  describe('stays linear on caller-sized text (#245)', { timeout: 0 }, () => {
+  it.each([
+    ['Burn', 'Burns'],
+    ['Migraine', 'Migraines'],
+    ['Kidney Stone', 'Kidney Stones'],
+    ['Allergy', 'Allergies'],
+    ['Rash', 'Rashes'],
+    ['Abscess', 'Abscesses'],
+    ['Mass', 'Masses'],
+    ['Headache', 'Headaches'],
+    ['Backache', 'Backaches'],
+    ['Stomachache', 'Stomachaches'],
+  ])('matches regular singular/plural %j and %j at tier 3 in either direction (#255)', (a, b) => {
+    expect(conditionMatchScore([b], [a])).toBe(3);
+    expect(conditionMatchScore([a], [b])).toBe(3);
+  });
+
+  it.each([
+    ['Allergy', 'Peanut Allergies', 1],
+    ['Allergies', 'Peanut Allergy', 1],
+    ['Burn', 'Thermal Burns', 1],
+    ['Burns', 'Thermal Burn', 1],
+    ['Kidney Stone', 'Calcium Phosphate Kidney Stones', 2],
+    ['Kidney Stones', 'Calcium Phosphate Kidney Stone', 2],
+    ['Burn', 'Burns Disease', 2],
+    ['Burns', 'Burn Disease', 2],
+    ['"Burns"', 'Burn', 3],
+    ['HER2+ Breast Cancers', 'HER2+ Breast Cancer', 3],
+    ['HER2+ Breast Cancers', 'HER2- Breast Cancer', 2],
+    ['β-Thalassemias', 'Beta-Thalassemia', 3],
+    ["Sjögren's Syndromes", 'Sjogren Syndrome', 3],
+  ])('scores plural/singular %j against %j as %i (#255)', (requested, study, expected) => {
+    expect(conditionMatchScore([study], [requested])).toBe(expected);
+  });
+
+  it.each([
+    ['AIDS', 'Hearing Aid'],
+    ['SARS', 'Sar'],
+    ['POTS', 'Pot'],
+    ['ARDS', 'Ard'],
+    ['Diabetes', 'Diabete'],
+    ['Herpes', 'Herpe'],
+    ['Pancreas', 'Pancrea'],
+    ['Meninges', 'Meninge'],
+    ['Varices', 'Varice'],
+    ['Sepsis', 'Sepsi'],
+    ['Pancreatitis', 'Pancreatiti'],
+    ['Thrombosis', 'Thrombosi'],
+    ['Fibrosis', 'Fibrosi'],
+    ['Metastasis', 'Metastasi'],
+    ['Abscess', 'Absces'],
+    ['Stress', 'Stres'],
+    ['Loss', 'Los'],
+    ['Mass', 'Mas'],
+    ['Lupus', 'Lupu'],
+    ['Virus', 'Viru'],
+    ['Gas', 'Ga'],
+    ['Ears', 'Ear'],
+    ['Arms', 'Arm'],
+    ['Lips', 'Lip'],
+  ])('keeps non-plural or short -s word %j distinct from %j (#255)', (a, b) => {
+    expect(conditionMatchScore([b], [a])).toBe(0);
+    expect(conditionMatchScore([a], [b])).toBe(0);
+  });
+
+  describe('stays linear on caller-sized text (#245, #255)', { timeout: 0 }, () => {
     it.each<[name: string, shape: (n: number) => string]>([
       ...LINE_BREAK_SHAPES,
       ['one long word', (n) => 'x'.repeat(n)],
@@ -137,6 +201,7 @@ describe('conditionMatchScore (#79 lexical condition re-rank)', () => {
       ['a run of apostrophes', (n) => `x${"'".repeat(n)}`],
       ['possessives', (n) => "x's ".repeat(n / 4)],
       ['combining marks', (n) => `x${'\u0301\u0323'.repeat(n / 2)}`],
+      ['regular plurals', (n) => 'allergies headaches abscesses '.repeat(n / 30)],
     ])('on %s', (_name, shape) => {
       expectLinearGrowth((text) => conditionMatchScore(["Crohn's Disease"], [text]), shape);
       expectLinearGrowth((text) => conditionMatchScore([text], ["Crohn's Disease"]), shape);

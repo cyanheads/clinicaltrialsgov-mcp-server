@@ -40,6 +40,41 @@ describe('eventTermMatcher (#251)', () => {
     ['Crohns disease', 'Crohn’s disease'],
     ["Crohn's disease", 'Crohn disease'],
     ["Crohn's disease", 'CROHNS DISEASE'],
+    ['Downs syndrome', 'Down syndrome'],
+    // Regular plurals and singulars, either way round (#260).
+    ['seizures', 'Seizure'],
+    ['headaches', 'Headache'],
+    ['backaches', 'Backache'],
+    ['stomachaches', 'Stomachache'],
+    ['ulcers', 'Duodenal ulcer'],
+    ['ulcers', 'Colitis ulcerative'],
+    ['ulcers', 'Oesophagitis ulcerative'],
+    ['fractures', 'Ankle fracture'],
+    ['fractures', 'Multiple fractures'],
+    ['stones', 'Bile duct stone'],
+    ['allergies', 'Allergy'],
+    ['allergy', 'Allergies'],
+    ['kidney injuries', 'Acute kidney injury'],
+    ['kidney injury', 'Multiple kidney injuries'],
+    ['rashes', 'Rash'],
+    ['rash', 'Rashes'],
+    ['abscesses', 'Abscess'],
+    ['abscess', 'Abscesses'],
+    // British spelling combined with plural or multi-word (#257, #260).
+    ['haemorrhages', 'gastric hemorrhage'],
+    ['haemorrhages', 'Thalamus haemorrhage'],
+    ['gastric haemorrhages', 'gastric hemorrhage'],
+    ['tumours', 'Tumor lysis syndrome'],
+    ['oedemas', 'Pulmonary oedema'],
+    ['oedemas', 'Pulmonary edema'],
+    ['oedema', 'Pulmonary oedemas'],
+    ['acute haem', 'Acute hemorrhage'],
+    ['acute haem', 'Acute haematoma'],
+    // Non-plural -s words still match themselves (#260).
+    ['sepsis', 'Sepsis'],
+    ['diabetes', 'Diabetes mellitus'],
+    ['herpes', 'Herpes zoster'],
+    ['faeces', 'Feces'],
     // Accents and punctuation.
     ['Guillain Barre', 'Guillain-Barré syndrome'],
     ['Sjögren', "Sjogren's syndrome"],
@@ -54,7 +89,21 @@ describe('eventTermMatcher (#251)', () => {
     ['heart attack', 'Myocardial infarction'],
     ['pancreatitis acute', 'Acute pancreatitis'],
     ['covid19', 'COVID-19'],
-    ['Downs syndrome', 'Down syndrome'],
+    ['sepsis', 'Septic shock'],
+    ['diabetes', 'Diabetic ketoacidosis'],
+    ['herpes', 'Herpetic keratitis'],
+    ['pancreatitis', 'Pancreatic mass'],
+    ['pancreas', 'Pancreatitis'],
+    ['varices', 'Varicella'],
+    ['meninges', 'Meningeal'],
+    ['series', 'Misery'],
+    ['AIDS', 'Hearing aid'],
+    ['gas', 'Gastric hemorrhage'],
+    ['ears', 'Early'],
+    ['ears', 'Heart'],
+    ['arms', 'Pharmacology'],
+    ['lips', 'Lipid'],
+    ['acute haem', 'Acute chemotherapy'],
     ['pancreatitis', ''],
     ['pancreatitis', '†'],
   ])('%j does not find %j', (entry, text) => {
@@ -96,11 +145,74 @@ describe('eventTermMatcher (#251)', () => {
     expect(matches(entry, text)).toBe(true);
   });
 
-  it('judges the length on each spelling, so a digraph read as one letter adds no stray match', () => {
+  it('anchors a shortened 3-char American spelling at word start, blocking mid-word hits (#251, #257)', () => {
+    // NCT00913133 haem*/hem* terms all match `haem`.
+    for (const term of [
+      'haematoma',
+      'gastric hemorrhage',
+      'hematemesis',
+      'rectal hemorrhage',
+      'splenic hematoma',
+      'subdural hematoma',
+      'vaginal hemorrhage',
+      'Haemorrhage',
+      'Hemorrhage',
+    ]) {
+      expect(matches('haem', term), `haem -> ${term}`).toBe(true);
+    }
+    for (const term of ['Chemotherapy', 'Chemical peritonitis', 'Erythema', 'Ischemia']) {
+      expect(matches('haem', term), `haem -/-> ${term}`).toBe(false);
+    }
+
     expect(matches('faec', 'Faecaloma')).toBe(true);
+    expect(matches('faec', 'Fecaloma')).toBe(true);
     expect(matches('faec', 'Infection')).toBe(false);
-    expect(matches('haem', 'Haemorrhage')).toBe(true);
-    expect(matches('haem', 'Chemotherapy')).toBe(false);
+
+    expect(matches('oede', 'Pulmonary oedema')).toBe(true);
+    expect(matches('oede', 'Pulmonary edema')).toBe(true);
+    // Mid-word `ede` (without literal `oede`, which appears verbatim in `Angioedema`) stays rejected.
+    expect(matches('oede', 'Lymphedema')).toBe(false);
+    expect(matches('oede', 'Papilledema')).toBe(false);
+
+    expect(matches('oeso', 'Oesophagitis')).toBe(true);
+    expect(matches('oeso', 'Esophagitis')).toBe(true);
+    // Mid-word `eso` (without literal `oeso`, which appears verbatim in `Gastroesophageal`) stays rejected.
+    expect(matches('oeso', 'Mesothelioma')).toBe(false);
+    expect(matches('oeso', 'Resorption')).toBe(false);
+
+    expect(matches('paed', 'Paediatric')).toBe(true);
+    expect(matches('paed', 'Pediatric')).toBe(true);
+    expect(matches('paed', 'Impeded')).toBe(false);
+
+    expect(matches('foet', 'Foetal')).toBe(true);
+    expect(matches('foet', 'Fetal')).toBe(true);
+    expect(matches('foet', 'Safety')).toBe(false);
+
+    expect(matches('oest', 'Oestrogen')).toBe(true);
+    expect(matches('oest', 'Estrogen')).toBe(true);
+    expect(matches('oest', 'Chest pain')).toBe(false);
+    expect(matches('oest', 'Cardiac arrest')).toBe(false);
+    expect(matches('oest', 'Gastrointestinal')).toBe(false);
+
+    // Multi-word entry starting with a shortened 4->3 British prefix anchors at word start too.
+    expect(matches('haem stroke', 'Hem stroke')).toBe(true);
+    expect(matches('haem stroke', 'Chem stroke')).toBe(false);
+  });
+
+  it('keeps raw <= 3-char entries, <= 3-char possessive bases, and 2-char double-shortenings whole-word (#257)', () => {
+    expect(matches('hem', 'Hem disorder')).toBe(true);
+    expect(matches('hem', 'Hemorrhage')).toBe(false);
+    expect(matches('hem', 'Haemorrhage')).toBe(false);
+    expect(matches('hem-', 'Hemorrhage')).toBe(false);
+
+    expect(matches("ear's", 'Ear pain')).toBe(true);
+    expect(matches("ear's", 'Early')).toBe(false);
+    expect(matches("lip's", 'Lip swelling')).toBe(true);
+    expect(matches("lip's", 'Lipid')).toBe(false);
+
+    expect(matches('aeoe', 'EE')).toBe(true);
+    expect(matches('aeoe', 'EEG')).toBe(false);
+    expect(matches('aeoe', 'Eel')).toBe(false);
   });
 
   it.each([
@@ -148,6 +260,7 @@ describe('stays linear on long text', { timeout: 0 }, () => {
     ['-our- and -is- in one word', (n) => 'ourisaisi'.repeat(n / 9)],
     ['short words', (n) => 'toe '.repeat(n / 4)],
     ['possessives', (n) => "x's ".repeat(n / 4)],
+    ['regular plurals', (n) => 'haemorrhages allergies abscesses '.repeat(n / 33)],
     ['one letter carrying every mark', (n) => `a${'\u0301\u0323'.repeat(n / 2)}`],
     ['no word at all', (n) => '%'.repeat(n)],
   ];

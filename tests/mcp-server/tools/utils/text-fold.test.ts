@@ -5,7 +5,7 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { unaccentLatin, wordsOf } from '@/mcp-server/tools/utils/text-fold.js';
+import { singularOf, unaccentLatin, wordsOf } from '@/mcp-server/tools/utils/text-fold.js';
 import { expectLinearGrowth, LINE_BREAK_SHAPES } from '../../../helpers/cpu-timing.js';
 
 describe('unaccentLatin (#244)', () => {
@@ -96,6 +96,131 @@ describe('wordsOf (#245, #251)', () => {
   });
 });
 
+describe('singularOf (#255, #260)', () => {
+  it.each([
+    // Regular -s plurals (stem >= 4).
+    ['burns', 'burn'],
+    ['migraines', 'migraine'],
+    ['stones', 'stone'],
+    ['seizures', 'seizure'],
+    ['ulcers', 'ulcer'],
+    ['fractures', 'fracture'],
+    ['tumors', 'tumor'],
+    ['oedemas', 'oedema'],
+    ['edemas', 'edema'],
+    ['hemorrhages', 'hemorrhage'],
+    ['downs', 'down'],
+    // -aches and -uses strip -s only (not -es).
+    ['aches', 'ache'],
+    ['headaches', 'headache'],
+    ['backaches', 'backache'],
+    ['stomachaches', 'stomachache'],
+    ['abuses', 'abuse'],
+    ['bruises', 'bruise'],
+    ['overdoses', 'overdose'],
+    ['doses', 'dose'],
+    // Consonant + -ies (len >= 6) -> -y.
+    ['allergies', 'allergy'],
+    ['injuries', 'injury'],
+    ['bodies', 'body'],
+    ['babies', 'baby'],
+    ['biopsies', 'biopsy'],
+    ['therapies', 'therapy'],
+    ['deficiencies', 'deficiency'],
+    // Sibilant -es (len >= 6) -> strip -es.
+    ['abscesses', 'abscess'],
+    ['masses', 'mass'],
+    ['illnesses', 'illness'],
+    ['rashes', 'rash'],
+    ['flushes', 'flush'],
+    ['reflexes', 'reflex'],
+    ['buzzes', 'buzz'],
+    ['itches', 'itch'],
+    ['patches', 'patch'],
+    ['twitches', 'twitch'],
+    ['branches', 'branch'],
+    ['arches', 'arch'],
+    ['belches', 'belch'],
+    // Len-5 -ies / sibilant -es stay >= 4 chars by stripping -s only.
+    ['flies', 'flie'],
+    ['boxes', 'boxe'],
+    ['ashes', 'ashe'],
+    // Vowel + -ies strips -s only.
+    ['boies', 'boie'],
+  ])('folds regular plural %j to %j', (plural, singular) => {
+    expect(singularOf(plural)).toBe(singular);
+    expect(singularOf(singular)).toBe(singular);
+  });
+
+  it.each([
+    // Short words (< 5 chars): 4-letter acronyms and 3-char stems stay intact.
+    '',
+    's',
+    'as',
+    'gas',
+    'aids',
+    'sars',
+    'pots',
+    'ards',
+    'pcos',
+    'ears',
+    'arms',
+    'lips',
+    'eyes',
+    'dies',
+    // Non-s words.
+    'burn',
+    'allergy',
+    'rash',
+    'headache',
+    'seizure',
+    // Singular -ss, -is, -us words.
+    'abscess',
+    'stress',
+    'loss',
+    'mass',
+    'dizziness',
+    'sepsis',
+    'pancreatitis',
+    'thrombosis',
+    'fibrosis',
+    'metastasis',
+    'psoriasis',
+    'cirrhosis',
+    'lupus',
+    'virus',
+    'sinus',
+    'mellitus',
+    'venous',
+    'fetus',
+    // Non-plural -s words.
+    'ascites',
+    'caries',
+    'diabetes',
+    'erysipelas',
+    'facies',
+    'faeces',
+    'feces',
+    'herpes',
+    'measles',
+    'meninges',
+    'menses',
+    'mumps',
+    'pancreas',
+    'psoas',
+    'rabies',
+    'rickets',
+    'scabies',
+    'series',
+    'shingles',
+    'species',
+    'varices',
+    'vertices',
+  ])('leaves %j unchanged', (word) => {
+    expect(singularOf(word)).toBe(word);
+  });
+});
+
 describe('stays linear on caller-sized text', { timeout: 0 }, () => {
   const shapes: ReadonlyArray<[name: string, shape: (n: number) => string]> = [
     ...LINE_BREAK_SHAPES,
@@ -105,11 +230,17 @@ describe('stays linear on caller-sized text', { timeout: 0 }, () => {
     ['possessives', (n) => "x's ".repeat(n / 4)],
     ['one long word', (n) => `${'x'.repeat(n)}'`],
     ['unfinished entities', (n) => '&#39'.repeat(n / 4)],
+    ['long plural word ending in -ies', (n) => `${'b'.repeat(n)}ies`],
+    ['long plural word ending in -tches', (n) => `${'a'.repeat(n)}tches`],
+    ['repeated -ies suffix', (n) => 'ies'.repeat(n / 3)],
   ];
   it.each(shapes)('unaccentLatin: %s', (_name, shape) => {
     expectLinearGrowth(unaccentLatin, shape);
   });
   it.each(shapes)('wordsOf: %s', (_name, shape) => {
     expectLinearGrowth(wordsOf, shape);
+  });
+  it.each(shapes)('singularOf: %s', (_name, shape) => {
+    expectLinearGrowth(singularOf, shape);
   });
 });

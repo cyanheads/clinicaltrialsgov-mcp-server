@@ -5,7 +5,7 @@
  */
 
 import { queryTermContent } from './query-helpers.js';
-import { type Word, wordsOf } from './text-fold.js';
+import { singularOf, type Word, wordsOf } from './text-fold.js';
 
 /**
  * Words that say nothing about which disease a condition is, so "Cardiovascular
@@ -25,17 +25,22 @@ const GENERIC_WORDS = new Set([
 /** A `+`, or a minus that closes a word or stands alone in parentheses: `HER2+`, `HER2-`, `HER2(-)`. */
 const SIGN = /\+|(?<=[\p{L}\p{M}\p{N}(])[-\u2013\u2212](?![\p{L}\p{M}\p{N}])/gu;
 
+/** One word of a condition name, with its regular-plural singular precomputed. */
+interface ConditionWord extends Word {
+  singular: string;
+}
+
 /** A condition name as the tiers compare it. */
 interface ConditionName {
   /** Its words that are not generic. */
-  significant: Word[];
+  significant: ConditionWord[];
   /** Its signs in order, each `+` or `-`. */
   signs: string;
-  words: Word[];
+  words: ConditionWord[];
 }
 
 function conditionName(text: string): ConditionName {
-  const words = wordsOf(text);
+  const words = wordsOf(text).map((word) => ({ ...word, singular: singularOf(word.base) }));
   return {
     words,
     significant: words.filter(({ base }) => !GENERIC_WORDS.has(base)),
@@ -44,13 +49,25 @@ function conditionName(text: string): ConditionName {
 }
 
 /** Every spelling the words go by. */
-function spellings(words: Word[]): Set<string> {
-  return new Set(words.flatMap(({ base, full }) => [base, full]));
+function spellings(words: ConditionWord[]): Set<string> {
+  return new Set(words.flatMap(({ base, full, singular }) => [base, full, singular]));
 }
 
-/** Whether two words share a spelling, as `Parkinson's` does with `Parkinson` and `Parkinsons`. */
-function sameWord(a: Word, b: Word): boolean {
-  return a.base === b.base || a.base === b.full || a.full === b.base || a.full === b.full;
+/** Whether a word shares any spelling with a known set. */
+function hasWord(known: Set<string>, { base, full, singular }: ConditionWord): boolean {
+  return known.has(base) || known.has(full) || known.has(singular);
+}
+
+/** Whether two words share a spelling, as `Parkinson's` does with `Parkinson` and `Parkinsons`, or `Burns` with `Burn`. */
+function sameWord(a: ConditionWord, b: ConditionWord): boolean {
+  return (
+    a.singular === b.singular ||
+    a.base === b.full ||
+    a.full === b.base ||
+    a.full === b.full ||
+    a.singular === b.full ||
+    a.full === b.singular
+  );
 }
 
 /** Whether two names are the same words in the same order, with the same signs. */
@@ -59,7 +76,7 @@ function sameName(a: ConditionName, b: ConditionName): boolean {
     a.words.length > 0 &&
     a.words.length === b.words.length &&
     a.signs === b.signs &&
-    a.words.every((word, i) => sameWord(word, b.words[i] as Word))
+    a.words.every((word, i) => sameWord(word, b.words[i] as ConditionWord))
   );
 }
 
@@ -73,8 +90,9 @@ function sameName(a: ConditionName, b: ConditionName): boolean {
  * transparent, deterministic rule, not a relevance estimate. Recall is
  * unchanged: every upstream match is still returned, only reordered.
  *
- * Both sides become words the same way (`wordsOf`), so case, accents, a
- * possessive, and a Greek letter or its name make no difference (#245).
+ * Both sides become words the same way (`wordsOf`) and fold regular plurals to
+ * their singular (`singularOf`), so case, accents, a possessive, a Greek letter
+ * or its name, and singular/plural forms make no difference (#245, #255).
  *
  * Tiers (best across the study's conditions × requested conditions):
  *   3 — the same name: the same words in the same order, and the same signs, so
@@ -98,7 +116,7 @@ export function conditionMatchScore(studyConditions: string[], requested: string
   for (const condition of studyConditions) {
     const study = conditionName(condition);
     const studySpellings = spellings(study.significant);
-    const inStudy = ({ base, full }: Word) => studySpellings.has(base) || studySpellings.has(full);
+    const inStudy = (word: ConditionWord) => hasWord(studySpellings, word);
     for (const request of requests) {
       if (sameName(request, study)) return 3;
       const shared = request.significant.filter(inStudy).length;
@@ -120,5 +138,5 @@ export function conditionMatchScore(studyConditions: string[], requested: string
 function isSubtype(request: ConditionName, study: ConditionName): boolean {
   if (request.words.length > 1) return true;
   const requested = spellings(request.significant);
-  return study.significant.every(({ base, full }) => requested.has(base) || requested.has(full));
+  return study.significant.every((word) => hasWord(requested, word));
 }

@@ -19,7 +19,7 @@ import {
   type StudyLocation,
 } from '@/services/clinical-trials/types.js';
 import { conditionMatchScore } from '../utils/condition-match.js';
-import { quoteSexAll } from '../utils/expression-syntax.js';
+import { expandCoteDIvoire, quoteSexAll } from '../utils/expression-syntax.js';
 import {
   contactLine,
   countLabel,
@@ -53,6 +53,7 @@ import {
 } from '../utils/query-helpers.js';
 import {
   accentNotice,
+  blankRangeSideRejection,
   conditionQueries,
   impossibleDateRejection,
   toIndexedText,
@@ -664,7 +665,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
     {
       reason: 'query_parse_error',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A conditions entry or query uses syntax the upstream Essie parser rejects — such as `(asthma)OR`, whose OR has no second term, or, in query, a `[` that is not the argument of an operator such as AREA[…], an unmatched `(`, or an unterminated quote — or carries a DISTANCE[] operand it cannot read: a latitude or longitude that is not a number or is out of range, a radius under 1, past 500 mi or 805 km, or with no mi or km unit, or no radius at all — or a RANGE[] bound that is not a date on the calendar, such as 2024-13-01. It is also the reason when ClinicalTrials.gov names no cause: it only repeats the conditions or query as sent, with no SEARCH[Location](…) in it, or answers a bare “Search error”.',
+      when: 'A conditions entry or query uses syntax the upstream Essie parser rejects — such as `(asthma)OR`, whose OR has no second term, or, in query, a `[` that is not the argument of an operator such as AREA[…], an unmatched `(`, or an unterminated quote — or carries a DISTANCE[] operand it cannot read: a latitude or longitude that is not a number or is out of range, a radius under 1, past 500 mi or 805 km, or with no mi or km unit, or no radius at all — or a RANGE[] with a blank side (such as RANGE[2015-01-01,] instead of MIN/MAX) or a bound that is not a date on the calendar, such as 2024-13-01 — or an age with no unit or an unrecognized unit (such as 0 or 18 yrs instead of 0 years or 18 years), or a date format ClinicalTrials.gov cannot read (such as 20150101 instead of yyyy-MM-dd). It is also the reason when ClinicalTrials.gov names no cause: it only repeats the conditions or query as sent, with no SEARCH[Location](…) in it, or answers a bare “Search error”.',
       recovery: RECOVERY_HINTS.query_parse_error,
     },
     {
@@ -1100,12 +1101,11 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
       state: optionalLocationPart(input.location.state),
     };
     const givenQuery = conditionQueries(conditions);
-    const impossibleDate = impossibleDateRejection({
-      conditions: givenQuery.asGiven,
-      query: givenText,
-    });
-    if (impossibleDate) {
-      const { hint, literals, message, param, value } = impossibleDate;
+    const rangeInputs = { conditions: givenQuery.asGiven, query: givenText };
+    const rangeRejection =
+      blankRangeSideRejection(rangeInputs) ?? impossibleDateRejection(rangeInputs);
+    if (rangeRejection) {
+      const { hint, literals, message, param, value } = rangeRejection;
       throw ctx.fail(
         'query_parse_error',
         message,
@@ -1170,7 +1170,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
     // AREA[] names last. Only a query that holds one reads the field metadata,
     // so any other call sends its search and counts alone (#192).
     const essie = await normalizeAreaNames(
-      { query: givenText && quoteSexAll(givenText) },
+      { query: givenText && expandCoteDIvoire(quoteSexAll(givenText)) },
       () => service.getAreaIndex(ctx),
       ctx.log,
     );
@@ -1557,7 +1557,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
             `Age ${ageUnit === 'years' ? input.age : ageTerm} is at the extreme of typical trial ranges. Few trials enroll this age group.`,
           );
         if (input.sex !== 'ALL')
-          noticeParts.push('Try sex="ALL" to include studies not restricted by sex.');
+          noticeParts.push('Studies open to all sexes are already included.');
         if (input.healthyVolunteer)
           noticeParts.push(
             'Many studies do not accept healthy volunteers. Set healthyVolunteer=false if the patient has a relevant condition.',

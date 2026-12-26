@@ -1,12 +1,13 @@
 /**
  * @fileoverview What a tool does to text before ClinicalTrials.gov reads it, and
  * what it tells the caller about how that text is read: characters the registry
- * indexes under another form, dates no calendar has, accents that narrow a
- * match, and an NCT ID that switches every other filter off.
+ * indexes under another form, blank `RANGE[]` sides and dates no calendar has,
+ * accents that narrow a match, and an NCT ID that switches every other filter
+ * off.
  * @module mcp-server/tools/utils/query-text
  */
 
-import { firstImpossibleDate } from './expression-syntax.js';
+import { firstBlankRangeSide, firstImpossibleDate } from './expression-syntax.js';
 import { isExpression, quoteQueryTerm } from './query-helpers.js';
 import { unaccentLatin } from './text-fold.js';
 
@@ -27,19 +28,95 @@ const INVISIBLE =
 /** A run of combining marks longer than any script writes, which is not composed. */
 const LONG_MARK_RUN = /\p{M}{31}/u;
 
+const LEFT_CURLY_QUOTE = '\u201c';
+const RIGHT_CURLY_QUOTE = '\u201d';
+
+/**
+ * Rewrite each closed, non-empty `“`…`”` pair outside straight `"…"` and `[…]`
+ * to straight `"…"`. Pairs containing `"`, another `“`/`”`, or ending in an odd
+ * run of backslashes stay untouched so no rewrite can split an existing phrase
+ * or produce an unclosed straight quote (which upstream rejects with HTTP 400).
+ * Single-pass linear time (#256).
+ */
+function rewriteCurlyDoubleQuotes(text: string): string {
+  if (!text.includes(LEFT_CURLY_QUOTE) || !text.includes(RIGHT_CURLY_QUOTE)) return text;
+
+  const parts: string[] = [];
+  let copied = 0;
+  let inStraight = false;
+  let inBracket = false;
+  let curlyStart = -1;
+  let hasNonSpace = false;
+  let trailingBackslashes = 0;
+
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i];
+
+    if (inStraight) {
+      if (ch === '\\') {
+        i++;
+      } else if (ch === '"') {
+        inStraight = false;
+      }
+      continue;
+    }
+
+    if (ch === '\\') {
+      trailingBackslashes++;
+      if (curlyStart !== -1) hasNonSpace = true;
+      continue;
+    }
+
+    const escaped = trailingBackslashes % 2 === 1;
+    trailingBackslashes = 0;
+
+    if (ch === '[' && !inBracket) {
+      inBracket = true;
+      if (curlyStart !== -1) hasNonSpace = true;
+    } else if (ch === ']' && inBracket) {
+      inBracket = false;
+      if (curlyStart !== -1) hasNonSpace = true;
+    } else if (ch === '"') {
+      curlyStart = -1;
+      hasNonSpace = false;
+      if (!inBracket && !escaped) inStraight = true;
+    } else if (ch === LEFT_CURLY_QUOTE) {
+      curlyStart = inBracket || escaped ? -1 : i;
+      hasNonSpace = false;
+    } else if (ch === RIGHT_CURLY_QUOTE) {
+      if (curlyStart !== -1 && hasNonSpace && !escaped) {
+        parts.push(text.slice(copied, curlyStart), '"', text.slice(curlyStart + 1, i), '"');
+        copied = i + 1;
+        inBracket = false;
+      }
+      curlyStart = -1;
+      hasNonSpace = false;
+    } else if (curlyStart !== -1 && ch !== undefined && /\S/.test(ch)) {
+      hasNonSpace = true;
+    }
+  }
+
+  if (copied === 0) return text;
+  parts.push(text.slice(copied));
+  return parts.join('');
+}
+
 /**
  * The text as ClinicalTrials.gov indexes it: a curly apostrophe straight, an
- * invisible character gone, an unseen space a space, and a letter typed with
- * separate combining marks composed. Each made the word it stood in match
- * nothing (#243), except U+200B, a space to the registry already. Quoted
- * phrases and `AREA[]` names are rewritten too, so run this before any check or
- * quoting reads the text. Dashes, curly double quotes, primes, and the no-break
- * space stay: upstream reads those itself, the quotes as spaces. Linear in the
- * length of the text.
+ * invisible character gone, an unseen space a space, a letter typed with
+ * separate combining marks composed, and each closed, non-empty pair of curly
+ * double quotes (`“`…`”`) outside straight quotes and `[…]` straightened to
+ * `"…"` (#243, #256). `Côte d’Ivoire` is the one `LocationCountry` value
+ * indexed with `’` and is handled at the Essie layer (`expandCoteDIvoire`,
+ * #258). Quoted phrases and `AREA[]` names are rewritten too, so run this
+ * before any check or quoting reads the text. Dashes, primes, other locale
+ * quote marks, and the no-break space stay: upstream reads those itself. Linear
+ * in the length of the text.
  */
 export function toIndexedText(text: string): string {
   const visible = text.replace(APOSTROPHES, "'").replace(UNSEEN_SPACES, ' ').replace(INVISIBLE, '');
-  return LONG_MARK_RUN.test(visible) ? visible : visible.normalize('NFC');
+  const composed = LONG_MARK_RUN.test(visible) ? visible : visible.normalize('NFC');
+  return rewriteCurlyDoubleQuotes(composed);
 }
 
 /** The parameters clinicaltrials_search_studies and clinicaltrials_get_study_count send as query syntax. */
@@ -79,21 +156,24 @@ export function mapQueryTexts(texts: QueryTexts, change: (text: string) => strin
   ) as QueryTexts;
 }
 
+/** A pre-request rejection of a malformed `RANGE[]` expression. */
+interface RangeRejection {
+  hint: string;
+  /** What the caller reads or sends back as written, for content[] to show as code. */
+  literals: string[];
+  message: string;
+  param: string;
+  value: string;
+}
+
 /**
  * The rejection for the first `RANGE[]` date in the parameters that no calendar
  * has, or `undefined`. Sent, one in a lower bound is read as a later date and
  * answers another question without saying so (#246).
  */
-export function impossibleDateRejection(params: Record<string, string | undefined>):
-  | {
-      hint: string;
-      /** What the caller reads or sends back as written, for content[] to show as code. */
-      literals: string[];
-      message: string;
-      param: string;
-      value: string;
-    }
-  | undefined {
+export function impossibleDateRejection(
+  params: Record<string, string | undefined>,
+): RangeRejection | undefined {
   for (const [param, text] of Object.entries(params)) {
     const value = text === undefined ? undefined : firstImpossibleDate(text);
     if (value === undefined) continue;
@@ -103,6 +183,38 @@ export function impossibleDateRejection(params: Record<string, string | undefine
       message: `Invalid date in \`${param}\`: '${value}', a bound of RANGE[], is not a date on the calendar. Write dates as yyyy-MM-dd. ClinicalTrials.gov reads a date with slashes month first, as MM/dd/yyyy.`,
       hint: 'Write the date as yyyy-MM-dd, with a month from 01 to 12 and a day that month has, such as 2024-01-15 for 15 January 2024.',
       literals: [value, 'RANGE[]', 'yyyy-MM-dd', 'MM/dd/yyyy'],
+    };
+  }
+  return undefined;
+}
+
+/**
+ * The rejection for the first closed `RANGE[]` outside quotes whose comma has a
+ * blank side (`RANGE[2015-01-01,]`, `RANGE[,18 years]`, `RANGE[,]`), or
+ * `undefined` (#261). Sent, ClinicalTrials.gov answers across five distinct
+ * parser errors depending on the field and side, none naming `MIN` or `MAX`.
+ */
+export function blankRangeSideRejection(
+  params: Record<string, string | undefined>,
+): RangeRejection | undefined {
+  for (const [param, text] of Object.entries(params)) {
+    const value = text === undefined ? undefined : firstBlankRangeSide(text);
+    if (value === undefined) continue;
+    return {
+      param,
+      value,
+      message: `Invalid RANGE[] in ${param}: '${value}' leaves a bound blank. RANGE[] requires both bounds — write MIN for no lower limit or MAX for no upper limit, as in RANGE[2015-01-01, MAX] or RANGE[MIN, 18 years].`,
+      hint: 'Write both bounds of RANGE[min, max], using MIN for no lower limit or MAX for no upper limit, such as RANGE[2015-01-01, MAX] or RANGE[MIN, 18 years].',
+      literals: [
+        param,
+        value,
+        'RANGE[]',
+        'RANGE[min, max]',
+        'RANGE[2015-01-01, MAX]',
+        'RANGE[MIN, 18 years]',
+        'MIN',
+        'MAX',
+      ],
     };
   }
   return undefined;

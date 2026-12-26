@@ -901,9 +901,9 @@ describe('an explicit field_invalid hint blaming no field reaches the wire (#206
  * case in its `when` beside the bracket and quote faults, the radius ceiling
  * among them.
  */
-describe('query_parse_error contracts name an unreadable DISTANCE[] operand and RANGE[] date', () => {
+describe('query_parse_error contracts name an unreadable DISTANCE[] operand, RANGE[] date/blank side, age unit, and date format', () => {
   const operand =
-    'or carries a DISTANCE[] operand it cannot read: a latitude or longitude that is not a number or is out of range, a radius under 1, past 500 mi or 805 km, or with no mi or km unit, or no radius at all — or a RANGE[] bound that is not a date on the calendar, such as 2024-13-01.';
+    'or carries a DISTANCE[] operand it cannot read: a latitude or longitude that is not a number or is out of range, a radius under 1, past 500 mi or 805 km, or with no mi or km unit, or no radius at all — or a RANGE[] with a blank side (such as RANGE[2015-01-01,] instead of MIN/MAX) or a bound that is not a date on the calendar, such as 2024-13-01 — or an age with no unit or an unrecognized unit (such as 0 or 18 yrs instead of 0 years or 18 years), or a date format ClinicalTrials.gov cannot read (such as 20150101 instead of yyyy-MM-dd).';
   // A 400 naming no cause: an expression holding no SEARCH[Location](…) sent back (#208), or a bare error (#246).
   const noCause =
     'It is also the reason when ClinicalTrials.gov names no cause: it only repeats an expression that holds no SEARCH[Location](…), or answers a bare “Search error”.';

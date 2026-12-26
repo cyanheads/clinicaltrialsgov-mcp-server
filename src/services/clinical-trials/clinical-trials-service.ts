@@ -309,6 +309,8 @@ export type AreaRejection =
 const LOCATION_OPERATOR_SENTENCE =
   'Cannot invoke "gov.nih.nlm.ncbi.ctg.common.datadefs.Piece.getDataType()" because the return value of "java.util.Map.get(Object)" is null';
 
+const REFUSAL_LABEL = /^Error parsing query in [^:]*:\s*/;
+
 /**
  * What a 400 body says after its `Error parsing query in <where>:` label, the
  * place upstream states a refusal; every refusal on record starts there. Two
@@ -318,7 +320,13 @@ const LOCATION_OPERATOR_SENTENCE =
  * refusal counts only at this start, where no caller text stands.
  */
 function refusalSentence(text: string): string {
-  return text.replace(/^Error parsing query in [^:]*:\s*/, '');
+  return text.replace(REFUSAL_LABEL, '');
+}
+
+/** The `Error parsing query in <where>:` label leading `text`, with one trailing space, or `''`. */
+function refusalPrefix(text: string): string {
+  const label = REFUSAL_LABEL.exec(text)?.[0].trim();
+  return label ? `${label} ` : '';
 }
 
 /**
@@ -435,6 +443,33 @@ const DISTANCE_OPERAND_SENTENCES = [
 export function isDistanceOperandRejection(text: string): boolean {
   const refusal = refusalSentence(text);
   return DISTANCE_OPERAND_SENTENCES.some((sentence) => refusal.startsWith(sentence));
+}
+
+const AGE_UNIT_REJECTION =
+  /^No enum constant gov\.nih\.nlm\.ncbi\.ctg\.esplugin\.essie\.TimeParts\.Unit\.(\S*)/;
+
+/**
+ * Read upstream's refusal of a unitless or unrecognized age unit,
+ * `No enum constant gov.nih.nlm.ncbi.ctg.esplugin.essie.TimeParts.Unit.<X>`,
+ * where the refusal starts (refusalSentence): `''` when the unit was omitted
+ * (`RANGE[0, 18]`, `RANGE[0, 6 years]`, `AREA[MinimumAge]18`), the rejected
+ * unit token otherwise (`18 yrs` → `'YR'`), or `undefined` for any other body
+ * (#261).
+ */
+export function parseAgeUnitRejection(text: string): string | undefined {
+  return AGE_UNIT_REJECTION.exec(refusalSentence(text))?.[1];
+}
+
+const UNKNOWN_DATE_FORMAT_REJECTION = /^Unknown date format for field `([^`]+)`/;
+
+/**
+ * Read upstream's refusal of an unreadable date value,
+ * `Unknown date format for field \`<path>\``, where the refusal starts
+ * (refusalSentence): the field's metadata path, or `undefined` for any other
+ * body (#261).
+ */
+export function parseUnknownDateFormat(text: string): string | undefined {
+  return UNKNOWN_DATE_FORMAT_REJECTION.exec(refusalSentence(text))?.[1];
 }
 
 /**
@@ -683,8 +718,7 @@ function operatorInLocationScope(
  * expression is a literal either way: the text a caller edits and sends back.
  */
 function noCauseNamed(text: string, expression: string): McpError {
-  const label = text.slice(0, text.length - refusalSentence(text).length).trim();
-  const lead = `${label} ClinicalTrials.gov named no cause and only repeated the expression as sent: ${expression}.`;
+  const lead = `${refusalPrefix(text)}ClinicalTrials.gov named no cause and only repeated the expression as sent: ${expression}.`;
   if (expression.includes(LOCATION_SCOPE)) {
     return operatorInLocationScope(lead, true, [expression]);
   }
@@ -808,6 +842,69 @@ function distanceOperandUnreadable(upstream: string): McpError {
     `${closed(upstream)} DISTANCE[] reads three values, DISTANCE[lat,lon,radius]: ${bounds}, as in ${RADIUS_EXAMPLE}.`,
     { reason: 'query_parse_error', recovery: { hint } },
     { literals: ['DISTANCE[]', 'DISTANCE[lat,lon,radius]', RADIUS_TERM, RADIUS_EXAMPLE] },
+  );
+}
+
+const AGE_UNITS_LIST = 'years, months, weeks, days, hours, or minutes';
+const AGE_RANGE_EXAMPLE = 'RANGE[0 years, 18 years]';
+const AGE_RANGE_MIN_EXAMPLE = 'RANGE[MIN, 18 years]';
+
+/**
+ * An age written without a unit or with an unrecognized unit
+ * (`parseAgeUnitRejection`). Replaces upstream's Java `TimeParts.Unit` enum
+ * exception with the unit rule, the six valid units, and an explicit hint in
+ * place of the declared bracket/free-text hint (#261).
+ */
+function ageUnitUnreadable(text: string, unit: string): McpError {
+  const lead = unit
+    ? `Unrecognized age unit '${unit}': every age must use a full unit name`
+    : 'Invalid age value: every age must include a unit';
+  const hint = `Write every age with one of the valid units (${AGE_UNITS_LIST}), zero included, such as ${AGE_RANGE_EXAMPLE}, or use MIN for no lower limit (${AGE_RANGE_MIN_EXAMPLE}) and MAX for no upper limit.`;
+  return validationError(
+    `${refusalPrefix(text)}${lead}, zero included (for example, ${AGE_RANGE_EXAMPLE}, or MIN for no lower limit as in ${AGE_RANGE_MIN_EXAMPLE}). Valid age units: ${AGE_UNITS_LIST}.`,
+    { reason: 'query_parse_error', recovery: { hint } },
+    {
+      literals: [
+        AGE_RANGE_EXAMPLE,
+        AGE_RANGE_MIN_EXAMPLE,
+        'MIN',
+        'MAX',
+        'years',
+        'months',
+        'weeks',
+        'days',
+        'hours',
+        'minutes',
+        ...(unit ? [unit] : []),
+      ],
+    },
+  );
+}
+
+const DATE_FORMAT_EXAMPLE = 'AREA[StartDate]RANGE[2015-01-01, MAX]';
+
+/**
+ * An unreadable date value upstream refused (`parseUnknownDateFormat`).
+ * Resolves the metadata path to its piece name when the index is available,
+ * falling back to the path otherwise, and directs the caller to `yyyy-MM-dd`
+ * with an explicit hint in place of the declared bracket/free-text hint (#261).
+ */
+function unknownDateFormat(
+  text: string,
+  fieldPath: string,
+  entry: FieldIndexEntry | undefined,
+): McpError {
+  const field = entry?.piece ?? fieldPath;
+  const example = entry?.piece ? `AREA[${entry.piece}]RANGE[2015-01-01, MAX]` : DATE_FORMAT_EXAMPLE;
+  return validationError(
+    `${refusalPrefix(text)}Unreadable date for '${field}': write dates as yyyy-MM-dd, as in ${example} (or yyyy-MM for a month, yyyy for a year, and MIN or MAX for an open range bound).`,
+    {
+      reason: 'query_parse_error',
+      recovery: {
+        hint: `Write each date for '${field}' as yyyy-MM-dd, such as ${example}, using MIN or MAX for an open bound.`,
+      },
+    },
+    { literals: [field, 'yyyy-MM-dd', 'yyyy-MM', 'yyyy', 'MIN', 'MAX', example] },
   );
 }
 
@@ -3201,7 +3298,12 @@ export class ClinicalTrialsService {
           //   3. A DISTANCE[] operand upstream cannot read (`Latitude must be a
           //      number`, `Invalid radius in DISTANCE operator`, and the rest of
           //      isDistanceOperandRejection's sentences), restated as its shape.
-          //   4. ANTLR syntax errors from a stray bracket, unbalanced parens, or an
+          //   4. An age written without a unit or with an unrecognized unit
+          //      (`No enum constant …TimeParts.Unit.<X>`, parseAgeUnitRejection),
+          //      and an unreadable date value (`Unknown date format for field
+          //      \`<path>\``, parseUnknownDateFormat), each translated with its
+          //      own hint and literals.
+          //   5. ANTLR syntax errors from a stray bracket, unbalanced parens, or an
           //      unterminated quote in a free-text field — several distinct shapes,
           //      each read by describeQueryParseError (the catch-all below), which
           //      keeps any other upstream sentence (`Search scope must be …`).
@@ -3239,6 +3341,16 @@ export class ClinicalTrialsService {
               );
             }
             if (isDistanceOperandRejection(text)) throw distanceOperandUnreadable(text.trim());
+            const ageUnit = parseAgeUnitRejection(text);
+            if (ageUnit !== undefined) throw ageUnitUnreadable(text, ageUnit);
+            const dateFieldPath = parseUnknownDateFormat(text);
+            if (dateFieldPath !== undefined) {
+              throw unknownDateFormat(
+                text,
+                dateFieldPath,
+                await this.entryAtPath(dateFieldPath, ctx),
+              );
+            }
             // ANTLR catch-all — see describeQueryParseError for why each shape
             // needs its own reading of the quoted token.
             throw validationError(

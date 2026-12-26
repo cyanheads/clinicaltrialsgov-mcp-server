@@ -1,7 +1,8 @@
 /**
  * @fileoverview One reading of ClinicalTrials.gov's query syntax (Essie), shared
  * by the checks and corrections a tool makes before it sends an expression:
- * operator words a caller meant as text, `ALL` as a value of the sex field, and
+ * operator words a caller meant as text, `ALL` as a value of the sex field,
+ * `Côte d’Ivoire` as a free-text country search, blank `RANGE[]` sides, and
  * dates in `RANGE[]` that no calendar has.
  * @module mcp-server/tools/utils/expression-syntax
  */
@@ -45,13 +46,33 @@ interface BareWord {
   text: string;
 }
 
+/** A quoted phrase outside brackets. */
+interface QuotedPhrase {
+  /** The `AREA[]` field it is a value of, directly or inside the field's group. */
+  field: string | undefined;
+  kind: 'phrase';
+  start: number;
+  text: string;
+}
+
+/** A syntax delimiter (`(`, `)`, `,`, or a stray `]`) outside quotes and brackets. */
+interface SyntaxDelimiter {
+  kind: 'delimiter';
+  start: number;
+  text: string;
+}
+
 /** What an operator's `[…]` holds. */
 interface OperatorArgument {
+  /** Whether a closing `]` ended the argument. */
+  closed: boolean;
   kind: 'argument';
   /** The word before the bracket, or `''` where none stands there. */
   operator: string;
   text: string;
 }
+
+type SyntaxPart = BareWord | QuotedPhrase | SyntaxDelimiter | OperatorArgument;
 
 /**
  * A quoted phrase, a `[…]`, one delimiter, a run of spaces, or a word. An
@@ -62,7 +83,8 @@ const TOKEN =
   /"[^"\\]*(?:\\[\s\S][^"\\]*)*"?|\[[^\]]*\]?|[()\],]|\s+|(?:\\[\s\S]?|[^\\"()[\],\s])+/gu;
 
 /**
- * Read an expression into its bare words and operator arguments, in order.
+ * Read an expression into its bare words, quoted phrases, delimiters, and
+ * operator arguments, in order.
  *
  * A field reaches its value across spaces, `NOT`, and the operators that modify
  * a value (`AREA[Sex]COVERAGE[FullMatch]ALL`), and into a group, whose every
@@ -70,7 +92,7 @@ const TOKEN =
  * upstream reads the `ALL` of `AREA[Sex]FEMALE ALL` as a term of its own.
  * Linear in the length of the text.
  */
-function* readSyntax(expression: string): Generator<BareWord | OperatorArgument> {
+function* readSyntax(expression: string): Generator<SyntaxPart> {
   /** For each open `(`, the field its operands are values of. */
   const groups: (string | undefined)[] = [];
   /** The field named last, until its value is read. */
@@ -83,11 +105,12 @@ function* readSyntax(expression: string): Generator<BareWord | OperatorArgument>
 
     if (token.startsWith('[')) {
       const operator = held?.text ?? '';
-      const text = token.slice(1, token.endsWith(']') ? -1 : undefined);
+      const closed = token.endsWith(']');
+      const text = token.slice(1, closed ? -1 : undefined);
       held = undefined;
       if (operator === 'AREA') awaitingValue = text.trim();
       else if (!VALUE_MODIFIERS.has(operator)) awaitingValue = undefined;
-      yield { kind: 'argument', operator, text };
+      yield { kind: 'argument', operator, text, closed };
       continue;
     }
 
@@ -100,9 +123,14 @@ function* readSyntax(expression: string): Generator<BareWord | OperatorArgument>
     if (token === '(') {
       groups.push(field);
       awaitingValue = undefined;
-    } else if (/^[)\],"]/.test(token)) {
+      yield { kind: 'delimiter', text: token, start: index };
+    } else if (token.startsWith('"')) {
+      awaitingValue = undefined;
+      yield { kind: 'phrase', text: token, start: index, field };
+    } else if (/^[)\],]$/.test(token)) {
       if (token === ')') groups.pop();
       awaitingValue = undefined;
+      yield { kind: 'delimiter', text: token, start: index };
     } else {
       held = { kind: 'word', text: token, start: index, field };
     }
@@ -156,6 +184,148 @@ export function quoteSexAll(expression: string): string {
   );
 }
 
+/** The names `AREA[]` takes for the site country field, in lowercase. */
+const LOCATION_COUNTRY_FIELD_NAMES = new Set([
+  'locationcountry',
+  'location-country',
+  'country',
+  'protocolsection.contactslocationsmodule.locations.country',
+]);
+
+const HAS_COTE_DIVOIRE_STRAIGHT = /côte\s+d'ivoire/iu;
+const COTE_WORD = /^côte$/iu;
+const DIVOIRE_STRAIGHT = /^d'ivoire$/iu;
+const DIVOIRE_CURLY = /^d\u2019ivoire$/iu;
+const QUOTED_COTE_STRAIGHT = /^"côte\s+d'ivoire"$/iu;
+const QUOTED_COTE_CURLY = /^"côte\s+d\u2019ivoire"$/iu;
+
+const isLocationCountryField = (field: string | undefined): boolean =>
+  field !== undefined && LOCATION_COUNTRY_FIELD_NAMES.has(field.toLowerCase());
+
+const isOrWord = (part: SyntaxPart | undefined): boolean =>
+  part?.kind === 'word' && part.text === 'OR';
+
+const isBareCurlyAt = (parts: readonly SyntaxPart[], index: number): boolean => {
+  if (index < 0) return false;
+  const first = parts[index];
+  const second = parts[index + 1];
+  return (
+    first?.kind === 'word' &&
+    second?.kind === 'word' &&
+    COTE_WORD.test(first.text) &&
+    DIVOIRE_CURLY.test(second.text)
+  );
+};
+
+const isQuotedCurly = (part: SyntaxPart | undefined): boolean =>
+  part?.kind === 'phrase' && QUOTED_COTE_CURLY.test(part.text);
+
+/** Match a straight-apostrophe `Côte d'Ivoire` span (quoted phrase or bare two-word run) at `index`. */
+function matchStraightAt(
+  parts: readonly SyntaxPart[],
+  index: number,
+): { charEnd: number; charStart: number; field: string | undefined; spanEnd: number } | undefined {
+  const part = parts[index];
+  if (!part) return undefined;
+  if (part.kind === 'phrase' && QUOTED_COTE_STRAIGHT.test(part.text)) {
+    return {
+      charStart: part.start,
+      charEnd: part.start + part.text.length,
+      spanEnd: index,
+      field: part.field,
+    };
+  }
+  const next = parts[index + 1];
+  if (
+    part.kind === 'word' &&
+    next?.kind === 'word' &&
+    COTE_WORD.test(part.text) &&
+    DIVOIRE_STRAIGHT.test(next.text)
+  ) {
+    return {
+      charStart: part.start,
+      charEnd: next.start + next.text.length,
+      spanEnd: index + 1,
+      field: part.field,
+    };
+  }
+  return undefined;
+}
+
+/**
+ * Expand `Côte d'Ivoire` (case-insensitive, straight apostrophe) outside `[…]`
+ * and outside `AREA[LocationCountry]` values to `(Côte d'Ivoire OR Côte d’Ivoire)`
+ * when bare, and `("Côte d'Ivoire" OR "Côte d’Ivoire")` when it is the entire
+ * quoted phrase (#258).
+ *
+ * ClinicalTrials.gov indexes `LocationCountry` for Côte d’Ivoire with a curly
+ * U+2019 apostrophe (the only country with an apostrophe) while indexing prose
+ * and facility names with straight `'`, so free-text `locationQuery` and `query`
+ * need both spellings to reach all studies. `AREA[LocationCountry]` resolves
+ * straight `'` itself, and longer quoted phrases stay untouched.
+ *
+ * When a caller replays an already-expanded `Côte d'Ivoire OR Côte d’Ivoire`
+ * through `toIndexedText`, the curly arm arrives straightened as a duplicate
+ * straight pair; recognizing that pair restores the curly arm without wrapping
+ * again, keeping the full `toIndexedText` → `expandCoteDIvoire` pipeline
+ * idempotent. Linear in the length of the expression.
+ */
+export function expandCoteDIvoire(expression: string): string {
+  if (!HAS_COTE_DIVOIRE_STRAIGHT.test(expression)) return expression;
+
+  const parts = [...readSyntax(expression)];
+  const out: string[] = [];
+  let copied = 0;
+  let lastCurlySpanEnd = -1;
+
+  for (let i = 0; i < parts.length; i++) {
+    const match = matchStraightAt(parts, i);
+    if (!match) continue;
+
+    const spanStart = i;
+    const { charStart, charEnd, spanEnd, field } = match;
+    i = spanEnd;
+    if (isLocationCountryField(field)) continue;
+
+    const pairedRight =
+      isOrWord(parts[spanEnd + 1]) &&
+      (isQuotedCurly(parts[spanEnd + 2]) || isBareCurlyAt(parts, spanEnd + 2));
+    const pairedLeft =
+      isOrWord(parts[spanStart - 1]) &&
+      (spanStart - 2 === lastCurlySpanEnd ||
+        isQuotedCurly(parts[spanStart - 2]) ||
+        isBareCurlyAt(parts, spanStart - 3));
+    if (pairedRight || pairedLeft) continue;
+
+    // A pair straightened by `toIndexedText` (`X OR X`) restores the curly right arm in place.
+    const rightStraight = isOrWord(parts[spanEnd + 1])
+      ? matchStraightAt(parts, spanEnd + 2)
+      : undefined;
+    if (rightStraight && !isLocationCountryField(rightStraight.field)) {
+      const rightMatched = expression.slice(rightStraight.charStart, rightStraight.charEnd);
+      out.push(
+        expression.slice(copied, rightStraight.charStart),
+        rightMatched.replaceAll("'", '\u2019'),
+      );
+      copied = rightStraight.charEnd;
+      lastCurlySpanEnd = rightStraight.spanEnd;
+      i = rightStraight.spanEnd;
+      continue;
+    }
+
+    const matched = expression.slice(charStart, charEnd);
+    out.push(
+      expression.slice(copied, charStart),
+      `(${matched} OR ${matched.replaceAll("'", '\u2019')})`,
+    );
+    copied = charEnd;
+  }
+
+  if (copied === 0) return expression;
+  out.push(expression.slice(copied));
+  return out.join('');
+}
+
 /** A `RANGE[]` bound written `yyyy-MM`, `yyyy-MM-dd`, `MM/yyyy`, or `MM/dd/yyyy`. */
 const DATE_BOUND = /^(?:(\d{4})-(\d{1,2})(?:-(\d{1,2}))?|(\d{1,2})\/(?:(\d{1,2})\/)?(\d{4}))$/;
 
@@ -190,6 +360,37 @@ export function firstImpossibleDate(expression: string): string | undefined {
     const [lower = '', upper = ''] = part.text.split(',', 2).map((bound) => bound.trim());
     if (isImpossibleDate(lower, true)) return lower;
     if (isImpossibleDate(upper, false)) return upper;
+  }
+  return undefined;
+}
+
+/**
+ * Whether `text` holds a comma whose side — before, between, or after — is
+ * empty once whitespace is trimmed. Linear in the length of `text`.
+ */
+function hasBlankCommaSide(text: string): boolean {
+  let comma = text.indexOf(',');
+  if (comma === -1) return false;
+  let start = 0;
+  while (true) {
+    if (text.slice(start, comma).trim() === '') return true;
+    start = comma + 1;
+    comma = text.indexOf(',', start);
+    if (comma === -1) return text.slice(start).trim() === '';
+  }
+}
+
+/**
+ * The first closed `RANGE[…]` outside quotes that carries a comma with an empty
+ * trimmed side (`RANGE[2015-01-01,]`, `RANGE[,2015-01-01]`, `RANGE[,]`,
+ * `RANGE[ , ]`), or `undefined` (#261). Unclosed brackets (`RANGE[2015-01-01,`)
+ * are left to ClinicalTrials.gov rather than misreported as a blank range side.
+ * Linear in the length of the expression.
+ */
+export function firstBlankRangeSide(expression: string): string | undefined {
+  for (const part of readSyntax(expression)) {
+    if (part.kind !== 'argument' || part.operator !== 'RANGE' || !part.closed) continue;
+    if (hasBlankCommaSide(part.text)) return `RANGE[${part.text}]`;
   }
   return undefined;
 }

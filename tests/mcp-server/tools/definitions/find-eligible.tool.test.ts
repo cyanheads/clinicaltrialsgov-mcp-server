@@ -560,8 +560,36 @@ describe('findEligible', () => {
         expect(await noticeFor({ age: 120 })).toContain('extreme');
       });
 
-      it('hints about sex restriction in enrichment notice', async () => {
-        expect(await noticeFor({ sex: 'MALE' })).toContain('sex="ALL"');
+      it('notes that all-sexes studies are already included for MALE and FEMALE, and omits it for ALL (#259)', async () => {
+        for (const sex of ['MALE', 'FEMALE'] as const) {
+          const notice = await noticeFor({ sex });
+          expect(notice).toContain('Studies open to all sexes are already included.');
+          expect(notice).not.toContain('sex="ALL"');
+        }
+        const allNotice = await noticeFor({ sex: 'ALL' });
+        expect(allNotice).not.toContain('open to all sexes');
+        expect(allNotice).not.toContain('sex="ALL"');
+      });
+
+      it('carries the updated sex notice on both structuredContent.notice and content[] (#259)', async () => {
+        mockService.countStudies
+          .mockResolvedValueOnce(503)
+          .mockResolvedValueOnce(29)
+          .mockResolvedValueOnce(3);
+        const result = await runToolContract(findEligible, {
+          age: 30,
+          sex: 'MALE',
+          conditions: ['postpartum hemorrhage'],
+          location: { country: 'France' },
+        });
+        const notice = (result.structuredContent as { notice: string }).notice;
+        const text = (result.content as { text: string }[]).map((b) => b.text).join('\n');
+        expect(notice).toBe(
+          'No studies found for "postpartum hemorrhage" matching the specified criteria. 3 studies match condition + location + status, but none pass the age/sex filters. Studies open to all sexes are already included.',
+        );
+        expect(notice).not.toContain('sex="ALL"');
+        expect(text).toContain('Studies open to all sexes are already included.');
+        expect(text).not.toContain('sex="ALL"');
       });
 
       it('hints about healthy volunteer restriction in enrichment notice', async () => {
@@ -574,7 +602,7 @@ describe('findEligible', () => {
 
       it('names the filters applied after status', async () => {
         expect(await noticeFor({ age: 120, sex: 'MALE', healthyVolunteer: true })).toBe(
-          'No studies found for "Type 2 Diabetes" matching the specified criteria. 5 studies match condition + location + status, but none pass the age/sex/healthy volunteer filters. Age 120 is at the extreme of typical trial ranges. Few trials enroll this age group. Try sex="ALL" to include studies not restricted by sex. Many studies do not accept healthy volunteers. Set healthyVolunteer=false if the patient has a relevant condition.',
+          'No studies found for "Type 2 Diabetes" matching the specified criteria. 5 studies match condition + location + status, but none pass the age/sex/healthy volunteer filters. Age 120 is at the extreme of typical trial ranges. Few trials enroll this age group. Studies open to all sexes are already included. Many studies do not accept healthy volunteers. Set healthyVolunteer=false if the patient has a relevant condition.',
         );
       });
     });
@@ -684,6 +712,7 @@ describe('findEligible', () => {
         it.each([
           'extreme',
           'sex="ALL"',
+          'open to all sexes',
           'healthyVolunteer=false',
           'recruitingOnly=false',
           'just the country',
@@ -3402,7 +3431,7 @@ describe('findEligible', () => {
         healthyVolunteer: true,
       });
       expect(sc.notice).toContain('recruitingOnly=false');
-      expect(sc.notice).not.toMatch(/extreme|sex="ALL"|healthyVolunteer=false/);
+      expect(sc.notice).not.toMatch(/extreme|sex="ALL"|open to all sexes|healthyVolunteer=false/);
       const text = readMarkdown(
         (result.content as { text: string }[]).map((b) => b.text).join('\n'),
       );

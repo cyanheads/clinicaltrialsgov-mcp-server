@@ -5,6 +5,8 @@
 
 import { describe, expect, it } from 'vitest';
 import {
+  expandCoteDIvoire,
+  firstBlankRangeSide,
   firstImpossibleDate,
   quoteOperatorWords,
   quoteSexAll,
@@ -28,6 +30,12 @@ const SYNTAX_SHAPES: ReadonlyArray<[name: string, shape: (n: number) => string]>
   ['closed date ranges', (n) => 'RANGE[2024-01-01, MAX] '.repeat(n / 23)],
   ['a long range bound', (n) => `RANGE[${'1'.repeat(n)}, MAX]`],
   ['a bound of spaces', (n) => `RANGE[${' '.repeat(n)}x, MAX]`],
+  ['many comma-separated non-blank range bounds', (n) => `RANGE[${'a,'.repeat(n / 2)}a]`],
+  ['unclosed blank range', (n) => `RANGE[${'a'.repeat(n)},`],
+  ["repeated Côte d'Ivoire", (n) => "Côte d'Ivoire ".repeat(n / 14)],
+  ["repeated quoted Côte d'Ivoire", (n) => '"Côte d\'Ivoire" '.repeat(n / 16)],
+  ["Côte followed by spaces without d'Ivoire", (n) => `Côte${' '.repeat(n - 5)}x`],
+  ["already paired Côte d'Ivoire", (n) => "(Côte d'Ivoire OR Côte d’Ivoire) ".repeat(n / 33)],
 ];
 
 describe('quoteOperatorWords (#242)', () => {
@@ -139,6 +147,113 @@ describe('quoteSexAll (#242)', () => {
   });
 });
 
+describe('expandCoteDIvoire (#258)', () => {
+  it.each([
+    ["Côte d'Ivoire", "(Côte d'Ivoire OR Côte d’Ivoire)"],
+    ["côte d'ivoire", "(côte d'ivoire OR côte d’ivoire)"],
+    ["CÔTE D'IVOIRE", "(CÔTE D'IVOIRE OR CÔTE D’IVOIRE)"],
+    ["Côte  d'Ivoire", "(Côte  d'Ivoire OR Côte  d’Ivoire)"],
+    ['"Côte d\'Ivoire"', '("Côte d\'Ivoire" OR "Côte d’Ivoire")'],
+    ['"côte d\'ivoire"', '("côte d\'ivoire" OR "côte d’ivoire")'],
+    ["Côte d'Ivoire AND malaria", "(Côte d'Ivoire OR Côte d’Ivoire) AND malaria"],
+    ["malaria AND Côte d'Ivoire", "malaria AND (Côte d'Ivoire OR Côte d’Ivoire)"],
+    ["NOT Côte d'Ivoire", "NOT (Côte d'Ivoire OR Côte d’Ivoire)"],
+    ["Côte d'Ivoire OR Ghana", "(Côte d'Ivoire OR Côte d’Ivoire) OR Ghana"],
+    ["Côte d'Ivoire, malaria", "(Côte d'Ivoire OR Côte d’Ivoire), malaria"],
+    ["SEARCH[Location](Côte d'Ivoire)", "SEARCH[Location]((Côte d'Ivoire OR Côte d’Ivoire))"],
+    [
+      'AREA[LocationCountry]"Ghana" OR Côte d\'Ivoire',
+      'AREA[LocationCountry]"Ghana" OR (Côte d\'Ivoire OR Côte d’Ivoire)',
+    ],
+    [
+      "AREA[LocationCountry]Ghana Côte d'Ivoire",
+      "AREA[LocationCountry]Ghana (Côte d'Ivoire OR Côte d’Ivoire)",
+    ],
+    ['AREA[Condition]"Côte d\'Ivoire"', 'AREA[Condition]("Côte d\'Ivoire" OR "Côte d’Ivoire")'],
+    [
+      "Côte d'Ivoire AND (Côte d'Ivoire OR Côte d’Ivoire)",
+      "(Côte d'Ivoire OR Côte d’Ivoire) AND (Côte d'Ivoire OR Côte d’Ivoire)",
+    ],
+  ])('expands %s idempotently', (expression, expected) => {
+    expect(expandCoteDIvoire(expression)).toBe(expected);
+    expect(expandCoteDIvoire(expected)).toBe(expected);
+  });
+
+  it.each([
+    // Longer quoted phrases and unclosed quotes stay untouched.
+    '"Centre Suisse en Côte d\'Ivoire"',
+    '"Côte d\'Ivoire trial"',
+    '"Côte d\'Ivoire',
+    // Inside brackets.
+    "AREA[Côte d'Ivoire]x",
+    "RANGE[Côte d'Ivoire, MAX]",
+    // Inside AREA[LocationCountry] (quoted, unquoted, grouped, case-insensitive, aliases).
+    'AREA[LocationCountry]"Côte d\'Ivoire"',
+    "AREA[LocationCountry]Côte d'Ivoire",
+    "AREA[LocationCountry](Côte d'Ivoire)",
+    'AREA[LocationCountry]("Côte d\'Ivoire")',
+    'AREA[LocationCountry]("Ghana" OR "Côte d\'Ivoire")',
+    'AREA[locationcountry]"Côte d\'Ivoire"',
+    'AREA[ LocationCountry ]"Côte d\'Ivoire"',
+    'AREA[LocationCountry]NOT "Côte d\'Ivoire"',
+    'AREA[LocationCountry]COVERAGE[FullMatch]"Côte d\'Ivoire"',
+    'AREA[Country]"Côte d\'Ivoire"',
+    'AREA[LOCATION-COUNTRY]"Côte d\'Ivoire"',
+    'AREA[protocolSection.contactsLocationsModule.locations.country]"Côte d\'Ivoire"',
+    // Already paired in either order (strict idempotence).
+    "(Côte d'Ivoire OR Côte d’Ivoire)",
+    '("Côte d\'Ivoire" OR "Côte d’Ivoire")',
+    "(Côte d’Ivoire OR Côte d'Ivoire)",
+    '("Côte d’Ivoire" OR "Côte d\'Ivoire")',
+    "Côte d'Ivoire OR Côte d’Ivoire",
+    '"Côte d\'Ivoire" OR "Côte d’Ivoire"',
+    // Delimiters, suffix, operator bracket, unaccented, and other apostrophe terms (#243).
+    "Côte, d'Ivoire",
+    "(Côte) d'Ivoire",
+    "Côte d'Ivoire's",
+    "Côte d'Ivoire[x]",
+    "Cote d'Ivoire",
+    "L'Aquila",
+    "Crohn's disease",
+    "Alzheimer's disease",
+    "Children's Oncology Group",
+    "St. Jude Children's Research Hospital",
+  ])('leaves %s untouched', (expression) => {
+    expect(expandCoteDIvoire(expression)).toBe(expression);
+  });
+
+  it.each([
+    [
+      'bare pair straightened by toIndexedText',
+      "(Côte d'Ivoire OR Côte d'Ivoire)",
+      "(Côte d'Ivoire OR Côte d’Ivoire)",
+    ],
+    [
+      'quoted pair straightened by toIndexedText',
+      '("Côte d\'Ivoire" OR "Côte d\'Ivoire")',
+      '("Côte d\'Ivoire" OR "Côte d’Ivoire")',
+    ],
+    [
+      'unparenthesized pair straightened by toIndexedText',
+      "Côte d'Ivoire OR Côte d'Ivoire",
+      "Côte d'Ivoire OR Côte d’Ivoire",
+    ],
+    [
+      'mixed bare and quoted pair straightened by toIndexedText',
+      'Côte d\'Ivoire OR "Côte d\'Ivoire"',
+      'Côte d\'Ivoire OR "Côte d’Ivoire"',
+    ],
+    [
+      'three straight copies do not re-wrap the trailing arm',
+      "Côte d'Ivoire OR Côte d'Ivoire OR Côte d'Ivoire",
+      "Côte d'Ivoire OR Côte d’Ivoire OR Côte d'Ivoire",
+    ],
+  ])('normalizes an already-paired %s without double-wrapping', (_label, expression, expected) => {
+    expect(expandCoteDIvoire(expression)).toBe(expected);
+    expect(expandCoteDIvoire(expected)).toBe(expected);
+  });
+});
+
 describe('firstImpossibleDate (#246)', () => {
   it.each([
     ['AREA[StartDate]RANGE[15/01/2024, MAX]', '15/01/2024'],
@@ -196,6 +311,54 @@ describe('firstImpossibleDate (#246)', () => {
   });
 });
 
+describe('firstBlankRangeSide (#261)', () => {
+  it.each([
+    ['AREA[StartDate]RANGE[2015-01-01,]', 'RANGE[2015-01-01,]'],
+    ['AREA[StartDate]RANGE[,2015-01-01]', 'RANGE[,2015-01-01]'],
+    ['AREA[StartDate]RANGE[,]', 'RANGE[,]'],
+    ['AREA[StartDate]RANGE[ , ]', 'RANGE[ , ]'],
+    ['AREA[MaximumAge]RANGE[,18 years]', 'RANGE[,18 years]'],
+    ['AREA[MaximumAge]RANGE[18 years,]', 'RANGE[18 years,]'],
+    ['AREA[EnrollmentCount]RANGE[100,]', 'RANGE[100,]'],
+    ['AREA[EnrollmentCount]RANGE[,100]', 'RANGE[,100]'],
+    ['AREA[StartDate]RANGE[2015-01-01, , 2020]', 'RANGE[2015-01-01, , 2020]'],
+    ['AREA[StartDate] RANGE [2015-01-01,]', 'RANGE[2015-01-01,]'],
+    ['AREA[StartDate]RANGE[2015-01-01,\t\n ]', 'RANGE[2015-01-01,\t\n ]'],
+    [
+      'asthma AND (AREA[StartDate]RANGE[2015-01-01, MAX] OR AREA[EnrollmentCount]RANGE[100,])',
+      'RANGE[100,]',
+    ],
+  ])('names the blank RANGE[] of %s', (expression, expected) => {
+    expect(firstBlankRangeSide(expression)).toBe(expected);
+  });
+
+  it.each([
+    // Valid ranges (dates, ages, counts, single-digit dates, whitespace around bounds).
+    'AREA[StartDate]RANGE[2015-01-01, MAX]',
+    'AREA[StartDate]RANGE[MIN, 2015-01-01]',
+    'AREA[StartDate]RANGE[2024-1-5, MAX]',
+    'AREA[MinimumAge]RANGE[0 years, 18 years]',
+    'AREA[EnrollmentCount]RANGE[100, 1000]',
+    'AREA[StartDate]RANGE[ 2015-01-01 , MAX ]',
+    'AREA[StartDate]RANGE[2015-01-01, 2020-01-01, 2021-01-01]',
+    // Quoted literal text is not an operator expression.
+    '"RANGE[2015-01-01,]"',
+    'asthma "AREA[StartDate]RANGE[,2015-01-01]" copd',
+    // Unclosed bracket stays for upstream's missing-']' syntax error.
+    'AREA[StartDate]RANGE[2015-01-01,',
+    'AREA[StartDate]RANGE[,2015-01-01',
+    'AREA[StartDate]RANGE[,',
+    // No comma, lowercase operator, or different operator.
+    'AREA[StartDate]RANGE[]',
+    'AREA[StartDate]RANGE[2015-01-01]',
+    'AREA[StartDate]range[2015-01-01,]',
+    'AREA[LocationGeoPoint]DISTANCE[47.6,-122.3,]',
+    'AREA[StartDate]2015-01-01',
+  ])('finds none in %s', (expression) => {
+    expect(firstBlankRangeSide(expression)).toBeUndefined();
+  });
+});
+
 describe('reading query syntax stays linear', { timeout: 0 }, () => {
   it.each(SYNTAX_SHAPES)('quoteOperatorWords: %s', (_name, shape) => {
     expectLinearGrowth(quoteOperatorWords, shape);
@@ -207,5 +370,13 @@ describe('reading query syntax stays linear', { timeout: 0 }, () => {
 
   it.each(SYNTAX_SHAPES)('firstImpossibleDate: %s', (_name, shape) => {
     expectLinearGrowth(firstImpossibleDate, shape);
+  });
+
+  it.each(SYNTAX_SHAPES)('firstBlankRangeSide: %s', (_name, shape) => {
+    expectLinearGrowth(firstBlankRangeSide, shape);
+  });
+
+  it.each(SYNTAX_SHAPES)('expandCoteDIvoire: %s', (_name, shape) => {
+    expectLinearGrowth(expandCoteDIvoire, shape);
   });
 });

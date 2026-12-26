@@ -22,8 +22,10 @@ import {
   getClinicalTrialsService,
   initClinicalTrialsService,
   isDistanceOperandRejection,
+  parseAgeUnitRejection,
   parseAreaRejection,
   parseEnumRejection,
+  parseUnknownDateFormat,
   parseUnsupportedFieldType,
   rangeInLocationScope,
   repeatedExpression,
@@ -6516,6 +6518,223 @@ describe('ClinicalTrialsService', () => {
       });
     });
 
+    describe('an age without a unit or with an unrecognized unit (#261)', () => {
+      const UNITS = 'years, months, weeks, days, hours, or minutes';
+      const HINT = `Write every age with one of the valid units (${UNITS}), zero included, such as RANGE[0 years, 18 years], or use MIN for no lower limit (RANGE[MIN, 18 years]) and MAX for no upper limit.`;
+
+      it.each([
+        [
+          'unitless RANGE[0, 18]',
+          'AREA[MaximumAge]RANGE[0, 18]',
+          'No enum constant gov.nih.nlm.ncbi.ctg.esplugin.essie.TimeParts.Unit.',
+        ],
+        [
+          'unitless zero in RANGE[0, 6 years]',
+          'AREA[MinimumAge]RANGE[0, 6 years]',
+          'No enum constant gov.nih.nlm.ncbi.ctg.esplugin.essie.TimeParts.Unit.',
+        ],
+        [
+          'unitless bare age 18',
+          'AREA[MinimumAge]18',
+          'No enum constant gov.nih.nlm.ncbi.ctg.esplugin.essie.TimeParts.Unit.',
+        ],
+      ] as const)(
+        'explains missing unit for %s with no Java class name or free-text tail',
+        async (_label, filterAdvanced, sentence) => {
+          route(parseError(sentence));
+          const err = await advanceUntilSettled(
+            rejection(() => validating.countStudies({ filterAdvanced }, createMockContext())),
+          );
+
+          expect(err.message).toBe(
+            `Error parsing query in advanced filter: Invalid age value: every age must include a unit, zero included (for example, RANGE[0 years, 18 years], or MIN for no lower limit as in RANGE[MIN, 18 years]). Valid age units: ${UNITS}.`,
+          );
+          expect(err.message).not.toMatch(/gov\.nih\.nlm|TimeParts|No enum constant|Free-text/);
+          expect(err.data).toEqual({ reason: 'query_parse_error', recovery: { hint: HINT } });
+          expect(err.literals).toEqual([
+            'RANGE[0 years, 18 years]',
+            'RANGE[MIN, 18 years]',
+            'MIN',
+            'MAX',
+            'years',
+            'months',
+            'weeks',
+            'days',
+            'hours',
+            'minutes',
+          ]);
+        },
+      );
+
+      it('explains an unrecognized age unit (18 yrs -> YR) with no Java class name', async () => {
+        route(
+          parseError(
+            'No enum constant gov.nih.nlm.ncbi.ctg.esplugin.essie.TimeParts.Unit.YR',
+            'Other terms',
+          ),
+        );
+        const err = await advanceUntilSettled(
+          rejection(() =>
+            validating.searchStudies({ queryTerm: 'AREA[MinimumAge]18 yrs' }, createMockContext()),
+          ),
+        );
+
+        expect(err.message).toBe(
+          `Error parsing query in Other terms: Unrecognized age unit 'YR': every age must use a full unit name, zero included (for example, RANGE[0 years, 18 years], or MIN for no lower limit as in RANGE[MIN, 18 years]). Valid age units: ${UNITS}.`,
+        );
+        expect(err.message).not.toMatch(/gov\.nih\.nlm|TimeParts|No enum constant|Free-text/);
+        expect(err.data).toEqual({ reason: 'query_parse_error', recovery: { hint: HINT } });
+        expect(err.literals).toContain('YR');
+        expect(err.literals).toContain('RANGE[0 years, 18 years]');
+      });
+
+      it('does not false-match TimeParts.Unit embedded in a repeated expression or quoted token', async () => {
+        const filterAdvanced =
+          'SEARCH[Location](AREA[LocationZip]RANGE[98000, 98199]) AND AREA[BriefTitle]"No enum constant gov.nih.nlm.ncbi.ctg.esplugin.essie.TimeParts.Unit."';
+        const repeated = `(${filterAdvanced}) AND (NOT AREA[EnrollmentCount]99999999)`;
+        route(parseError(`Error parsing query: ${repeated}`));
+        const err = await advanceUntilSettled(
+          rejection(() => validating.countStudies({ filterAdvanced }, createMockContext())),
+        );
+
+        expect(err.data).toMatchObject({ reason: 'field_invalid' });
+        expect(err.message).not.toContain('Valid age units');
+      });
+
+      it('keeps non-blank Cannot parse time for field in the generic parse error catch-all', async () => {
+        route(
+          parseError('Cannot parse time for field `protocolSection.eligibilityModule.maximumAge`'),
+        );
+        const err = await advanceUntilSettled(
+          rejection(() =>
+            validating.countStudies(
+              { filterAdvanced: 'AREA[MaximumAge]RANGE[abc, 18 years]' },
+              createMockContext(),
+            ),
+          ),
+        );
+
+        expect(err.data).toEqual({ reason: 'query_parse_error' });
+        expect(err.message).toContain('Cannot parse time for field');
+      });
+    });
+
+    describe('an unreadable date format (#261)', () => {
+      const startDateTree: FieldNode = {
+        name: 'protocolSection',
+        piece: 'ProtocolSection',
+        sourceType: 'STRUCT',
+        type: 'ProtocolSection',
+        children: [
+          {
+            name: 'statusModule',
+            piece: 'StatusModule',
+            sourceType: 'STRUCT',
+            type: 'StatusModule',
+            children: [
+              {
+                name: 'startDateStruct',
+                piece: 'StartDateStruct',
+                sourceType: 'STRUCT',
+                type: 'PartialDateStruct',
+                children: [
+                  {
+                    name: 'date',
+                    piece: 'StartDate',
+                    sourceType: 'DATE',
+                    type: 'PartialDate',
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      };
+
+      it.each([
+        ['compact 20150101', 'AREA[StartDate]RANGE[20150101, MAX]'],
+        ['month name Jan 2015', 'AREA[StartDate]RANGE[Jan 2015, MAX]'],
+        ['bare AREA[StartDate]20150101', 'AREA[StartDate]20150101'],
+      ] as const)(
+        'resolves StartDate from the metadata path for %s and directs to yyyy-MM-dd',
+        async (_label, filterAdvanced) => {
+          route(
+            parseError(
+              'Unknown date format for field `protocolSection.statusModule.startDateStruct.date`',
+            ),
+            jsonResponse([startDateTree]),
+          );
+          const err = await advanceUntilSettled(
+            rejection(() => validating.countStudies({ filterAdvanced }, createMockContext())),
+          );
+
+          expect(err.message).toBe(
+            "Error parsing query in advanced filter: Unreadable date for 'StartDate': write dates as yyyy-MM-dd, as in AREA[StartDate]RANGE[2015-01-01, MAX] (or yyyy-MM for a month, yyyy for a year, and MIN or MAX for an open range bound).",
+          );
+          expect(err.message).not.toContain('Free-text');
+          expect(err.data).toEqual({
+            reason: 'query_parse_error',
+            recovery: {
+              hint: "Write each date for 'StartDate' as yyyy-MM-dd, such as AREA[StartDate]RANGE[2015-01-01, MAX], using MIN or MAX for an open bound.",
+            },
+          });
+          expect(err.literals).toEqual([
+            'StartDate',
+            'yyyy-MM-dd',
+            'yyyy-MM',
+            'yyyy',
+            'MIN',
+            'MAX',
+            'AREA[StartDate]RANGE[2015-01-01, MAX]',
+          ]);
+        },
+      );
+
+      it('falls back to the metadata path when the index is unavailable', async () => {
+        route(
+          parseError(
+            'Unknown date format for field `protocolSection.statusModule.startDateStruct.date`',
+            'Other terms',
+          ),
+          jsonResponse(null, 404),
+        );
+        const err = await advanceUntilSettled(
+          rejection(() =>
+            validating.searchStudies(
+              { queryTerm: 'AREA[StartDate]RANGE[20150101, MAX]' },
+              createMockContext(),
+            ),
+          ),
+        );
+
+        expect(err.message).toBe(
+          "Error parsing query in Other terms: Unreadable date for 'protocolSection.statusModule.startDateStruct.date': write dates as yyyy-MM-dd, as in AREA[StartDate]RANGE[2015-01-01, MAX] (or yyyy-MM for a month, yyyy for a year, and MIN or MAX for an open range bound).",
+        );
+        expect(err.message).not.toContain('Free-text');
+        expect(err.data).toEqual({
+          reason: 'query_parse_error',
+          recovery: {
+            hint: "Write each date for 'protocolSection.statusModule.startDateStruct.date' as yyyy-MM-dd, such as AREA[StartDate]RANGE[2015-01-01, MAX], using MIN or MAX for an open bound.",
+          },
+        });
+        expect(err.literals).toContain('protocolSection.statusModule.startDateStruct.date');
+        expect(err.literals).toContain('AREA[StartDate]RANGE[2015-01-01, MAX]');
+      });
+
+      it('does not false-match Unknown date format embedded in a repeated expression', async () => {
+        const filterAdvanced =
+          'SEARCH[Location](AREA[LocationZip]RANGE[98000, 98199]) AND AREA[BriefTitle]"Unknown date format for field `protocolSection.statusModule.startDateStruct.date`"';
+        const repeated = `(${filterAdvanced}) AND (NOT AREA[EnrollmentCount]99999999)`;
+        route(parseError(`Error parsing query: ${repeated}`));
+        const err = await advanceUntilSettled(
+          rejection(() => validating.countStudies({ filterAdvanced }, createMockContext())),
+        );
+
+        expect(err.data).toMatchObject({ reason: 'field_invalid' });
+        expect(err.message).not.toContain('Unreadable date for');
+      });
+    });
+
     describe('getAreaIndex', () => {
       it('resolves the AREA index, sharing one metadata request with field validation', async () => {
         route(jsonResponse({ studies: [] }));
@@ -7208,6 +7427,30 @@ describe('ClinicalTrialsService', () => {
           }
         });
 
+        it('reads TimeParts.Unit and Unknown date format right after the label, and only there (#261)', () => {
+          const UNITLESS = 'No enum constant gov.nih.nlm.ncbi.ctg.esplugin.essie.TimeParts.Unit.';
+          const BAD_UNIT = 'No enum constant gov.nih.nlm.ncbi.ctg.esplugin.essie.TimeParts.Unit.YR';
+          const BAD_DATE =
+            'Unknown date format for field `protocolSection.statusModule.startDateStruct.date`';
+
+          expect(parseAgeUnitRejection(`Error parsing query in advanced filter: ${UNITLESS}`)).toBe(
+            '',
+          );
+          expect(parseAgeUnitRejection(`Error parsing query in advanced filter: ${BAD_UNIT}`)).toBe(
+            'YR',
+          );
+          expect(
+            parseUnknownDateFormat(`Error parsing query in advanced filter: ${BAD_DATE}`),
+          ).toBe('protocolSection.statusModule.startDateStruct.date');
+
+          for (const text of [...inCallerText(UNITLESS), ...inCallerText(BAD_UNIT)]) {
+            expect(parseAgeUnitRejection(text)).toBeUndefined();
+          }
+          for (const text of inCallerText(BAD_DATE)) {
+            expect(parseUnknownDateFormat(text)).toBeUndefined();
+          }
+        });
+
         describe('stays linear on caller-sized text', { timeout: 0 }, () => {
           it.each(SENTENCES)('%j after caller-sized text reads nothing', (sentence) => {
             expectLinearGrowth(
@@ -7261,6 +7504,64 @@ describe('ClinicalTrialsService', () => {
           ] as const)('parseEnumRejection on %s', (_name, shape, read) => {
             expectLinearGrowth((input) => {
               if ((parseEnumRejection(input) !== undefined) !== read)
+                throw new Error('unexpected reading');
+            }, shape);
+          });
+
+          it.each([
+            ...LINE_BREAK_SHAPES.map(([name, shape]) => [name, shape, false] as const),
+            [
+              'a long unrecognized unit suffix',
+              (n: number) =>
+                `Error parsing query in advanced filter: No enum constant gov.nih.nlm.ncbi.ctg.esplugin.essie.TimeParts.Unit.${'X'.repeat(n)}`,
+              true,
+            ],
+            [
+              'a long parameter label before TimeParts.Unit.',
+              (n: number) =>
+                `Error parsing query in ${'x'.repeat(n)}: No enum constant gov.nih.nlm.ncbi.ctg.esplugin.essie.TimeParts.Unit.`,
+              true,
+            ],
+            [
+              'TimeParts.Unit. after caller-sized text',
+              (n: number) =>
+                `Error parsing query in advanced filter: Error parsing query: ${'x '.repeat(n / 2)}No enum constant gov.nih.nlm.ncbi.ctg.esplugin.essie.TimeParts.Unit.`,
+              false,
+            ],
+          ] as const)('parseAgeUnitRejection on %s (#261)', (_name, shape, read) => {
+            expectLinearGrowth((input) => {
+              if ((parseAgeUnitRejection(input) !== undefined) !== read)
+                throw new Error('unexpected reading');
+            }, shape);
+          });
+
+          it.each([
+            ...LINE_BREAK_SHAPES.map(([name, shape]) => [name, shape, false] as const),
+            [
+              'an opening backtick never closed',
+              (n: number) => `Unknown date format for field \`${'x'.repeat(n)}`,
+              false,
+            ],
+            [
+              'a long path inside backticks',
+              (n: number) => `Unknown date format for field \`${'x'.repeat(n)}\``,
+              true,
+            ],
+            [
+              'a long parameter label before Unknown date format',
+              (n: number) =>
+                `Error parsing query in ${'x'.repeat(n)}: Unknown date format for field \`a.b\``,
+              true,
+            ],
+            [
+              'Unknown date format after caller-sized text',
+              (n: number) =>
+                `Error parsing query in advanced filter: Error parsing query: ${'x '.repeat(n / 2)}Unknown date format for field \`a.b\``,
+              false,
+            ],
+          ] as const)('parseUnknownDateFormat on %s (#261)', (_name, shape, read) => {
+            expectLinearGrowth((input) => {
+              if ((parseUnknownDateFormat(input) !== undefined) !== read)
                 throw new Error('unexpected reading');
             }, shape);
           });

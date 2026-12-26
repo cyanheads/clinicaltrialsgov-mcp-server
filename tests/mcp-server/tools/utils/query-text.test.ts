@@ -6,6 +6,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   accentNotice,
+  blankRangeSideRejection,
   idLookupNotice,
   impossibleDateRejection,
   isNctIdList,
@@ -59,7 +60,9 @@ describe('toIndexedText (#243)', () => {
     ['acute accent', 'Crohn´s'],
     ['prime', 'Crohn′s'],
     ['backtick', 'Crohn`s'],
-    ['curly double quotes', '“lung cancer”'],
+    ['German low-high quotes', '„lung cancer“'],
+    ['guillemets', '«lung cancer»'],
+    ['fullwidth quotes', '＂lung cancer＂'],
     ['dashes', 'COVID–19 — non‐small'],
     ['no-break space', 'lung\u00a0cancer'],
     ['line breaks and tabs', 'lung\r\n\tcancer'],
@@ -68,6 +71,15 @@ describe('toIndexedText (#243)', () => {
     ['a surrogate standing alone', 'x\ud800y'],
   ])('leaves %s as written', (_name, text) => {
     expect(toIndexedText(text)).toBe(text);
+  });
+
+  it.each([
+    ['Alzheimer’s disease', "Alzheimer's disease"],
+    ['Children’s Oncology Group', "Children's Oncology Group"],
+    ['St. Jude Children’s Research Hospital', "St. Jude Children's Research Hospital"],
+    ['L’Aquila', "L'Aquila"],
+  ])('straightens curly apostrophe in %s', (input, expected) => {
+    expect(toIndexedText(input)).toBe(expected);
   });
 
   it('rewrites phrases and field names alike', () => {
@@ -88,6 +100,66 @@ describe('toIndexedText (#243)', () => {
     const run = (marks: number) => `e${'\u0301'.repeat(marks)}`;
     expect(toIndexedText(run(30))).toBe(`\u00e9${'\u0301'.repeat(29)}`);
     expect(toIndexedText(run(31))).toBe(run(31));
+  });
+});
+
+describe('toIndexedText — curly double quotes (#256)', () => {
+  it.each([
+    ['a single phrase', '“heart failure”', '"heart failure"'],
+    ['another phrase', '“lung cancer”', '"lung cancer"'],
+    ['a single-character phrase', '“a”', '"a"'],
+    ['a phrase after AREA[]', 'AREA[Condition]“heart failure”', 'AREA[Condition]"heart failure"'],
+    [
+      'a phrase after AREA[] with invisible chars',
+      'AREA[Cond\u00adition]“heart failure”',
+      'AREA[Condition]"heart failure"',
+    ],
+    ['two separate curly pairs', '“heart” “failure”', '"heart" "failure"'],
+    ['brackets inside a curly pair', '“HER2[2+]”', '"HER2[2+]"'],
+    ['an unclosed bracket inside a curly pair', '“a [b” c]', '"a [b" c]'],
+    ['a curly pair after a bracket-containing curly pair', '“a [b” “c”', '"a [b" "c"'],
+    ['a curly apostrophe inside curly quotes', '“Crohn’s disease”', '"Crohn\'s disease"'],
+    ['Côte d’Ivoire inside curly quotes', '“Côte d’Ivoire”', '"Côte d\'Ivoire"'],
+    ['an even run of trailing backslashes', '“a\\\\”', '"a\\\\"'],
+    [
+      'a curly pair after an escaped straight quote',
+      '"a \\"b" “heart failure”',
+      '"a \\"b" "heart failure"',
+    ],
+    ['nested curly openers (inner pair only)', '“a “b”', '“a "b"'],
+    ['empty pair followed by a valid pair', '“” “heart failure”', '“” "heart failure"'],
+    ['odd-backslash pair followed by a valid pair', '“a\\” “b”', '“a\\” "b"'],
+    ['escaped straight quote in curly pair then valid pair', '“a\\"b” “c”', '“a\\"b” "c"'],
+    ['trailing lone closer after a valid pair', '“a””', '"a"”'],
+    ['closed pair followed by unclosed opener', '“a” “b', '"a" “b'],
+  ])('rewrites %s', (_name, input, expected) => {
+    expect(toIndexedText(input)).toBe(expected);
+  });
+
+  it.each([
+    ['unclosed opener', '“heart failure'],
+    ['lone closer', 'heart failure”'],
+    ['reversed pair', '”heart failure“'],
+    ['empty pair', '“”'],
+    ['trailing single backslash', '“a\\”'],
+    ['trailing three backslashes', '“a\\\\\\”'],
+    ['odd-backslash closer followed by another closer', '“a\\”b”'],
+    ['embedded straight quote', '“a"b”'],
+    ['curly pair inside straight quotes', '"heart “failure”"'],
+    ['curly pair embedded in straight quotes', '"a“b”c"'],
+    ['curly pair inside brackets', 'AREA[“heart failure”]'],
+    ['nested opener inside brackets', '“a [“b”]'],
+    ['backslash-escaped opener', '\\“heart failure”'],
+    ['whitespace-only curly pair', '“ ”'],
+    ['tab-and-nbsp curly pair', '“\t\u00a0”'],
+  ])('leaves %s untouched', (_name, input) => {
+    expect(toIndexedText(input)).toBe(input);
+  });
+
+  it('checks emptiness and trailing backslashes after stripping invisible characters', () => {
+    expect(toIndexedText('“\u200d”')).toBe('“”');
+    expect(toIndexedText('“\u200b”')).toBe('“ ”');
+    expect(toIndexedText('“a\u200d\\”')).toBe('“a\\”');
   });
 });
 
@@ -145,6 +217,40 @@ describe('impossibleDateRejection (#246)', () => {
       impossibleDateRejection({ query: 'AREA[StartDate]RANGE[2024-02-29, MAX]' }),
     ).toBeUndefined();
     expect(impossibleDateRejection({ query: undefined })).toBeUndefined();
+  });
+});
+
+describe('blankRangeSideRejection (#261)', () => {
+  it('names the parameter and RANGE[], directing to MIN and MAX', () => {
+    const rejection = blankRangeSideRejection({
+      query: 'asthma',
+      advancedFilter: 'AREA[StartDate]RANGE[2015-01-01,]',
+    });
+    expect(rejection?.param).toBe('advancedFilter');
+    expect(rejection?.value).toBe('RANGE[2015-01-01,]');
+    expect(rejection?.message).toBe(
+      "Invalid RANGE[] in advancedFilter: 'RANGE[2015-01-01,]' leaves a bound blank. RANGE[] requires both bounds — write MIN for no lower limit or MAX for no upper limit, as in RANGE[2015-01-01, MAX] or RANGE[MIN, 18 years].",
+    );
+    expect(rejection?.hint).toContain('MIN');
+    expect(rejection?.hint).toContain('MAX');
+    expect(rejection?.hint).toContain('RANGE[2015-01-01, MAX]');
+    expect(rejection?.literals).toContain('advancedFilter');
+    expect(rejection?.literals).toContain('RANGE[2015-01-01,]');
+    expect(rejection?.literals).toContain('RANGE[2015-01-01, MAX]');
+    expect(rejection?.literals).toContain('MIN');
+    expect(rejection?.literals).toContain('MAX');
+  });
+
+  it('is undefined for valid ranges, quoted blank ranges (curly quotes included), and unclosed brackets', () => {
+    expect(
+      blankRangeSideRejection({
+        advancedFilter: 'AREA[StartDate]RANGE[2015-01-01, MAX]',
+        query: '"RANGE[2015-01-01,]"',
+        conditionQuery: toIndexedText('“RANGE[2015-01-01,]”'),
+        titleQuery: 'AREA[StartDate]RANGE[2015-01-01,',
+        outcomeQuery: undefined,
+      }),
+    ).toBeUndefined();
   });
 });
 
@@ -281,6 +387,12 @@ describe('query text stays linear on caller-sized text', { timeout: 0 }, () => {
     ['invisible characters', (n) => '\u200d\u2060'.repeat(n / 2)],
     ['NCT IDs', (n) => 'NCT00000104,'.repeat(n / 12)],
     ['separators', (n) => ', '.repeat(n / 2)],
+    ['repeated open curly quotes', (n) => '“'.repeat(n)],
+    ['repeated empty curly pairs', (n) => '“”'.repeat(n / 2)],
+    ['repeated closed curly pairs', (n) => '“a” '.repeat(n / 4)],
+    ['long unclosed curly quote', (n) => `“${'a'.repeat(n - 1)}`],
+    ['curly quote with trailing backslashes', (n) => `“${'\\'.repeat(n - 2)}”`],
+    ['curly quotes inside straight quotes', (n) => `"${'“a”'.repeat(n / 3)}"`],
   ];
 
   it.each(shapes)('toIndexedText: %s', (_name, shape) => {

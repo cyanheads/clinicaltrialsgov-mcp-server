@@ -2297,3 +2297,453 @@ describe('#208 a 400 that only repeats the expression as sent', () => {
     expect(text(result)).not.toContain('\\[');
   });
 });
+
+describe('curly double quotes (#256) and Côte d’Ivoire expansion (#258)', () => {
+  const TOOLS = [
+    ['search_studies', searchStudies],
+    ['get_study_count', getStudyCount],
+  ] as const;
+  const sent = (param: string) =>
+    fetchedUrls()
+      .filter((u) => u.pathname === '/v2/studies')
+      .at(-1)
+      ?.searchParams.get(param);
+
+  it.each(TOOLS)(
+    '%s rewrites closed curly double quotes and echoes them on both surfaces',
+    async (_name, definition) => {
+      mockFetch.mockResolvedValue(jsonResponse({ studies: [], totalCount: 13_981 }));
+      const result = await runToolContract(definition, { query: '“heart failure”' });
+
+      expect(sent('query.term')).toBe('"heart failure"');
+      expect(result.structuredContent).toMatchObject({
+        searchCriteria: { query: '"heart failure"' },
+      });
+      expect(seenText(result)).toContain('query: "heart failure"');
+    },
+  );
+
+  it.each([
+    [
+      'AREA[] curly phrase',
+      { advancedFilter: 'AREA[Condition]“heart failure”', includeUnknownEnrollment: true },
+      'filter.advanced',
+      'AREA[Condition]"heart failure"',
+      { advancedFilter: 'AREA[Condition]"heart failure"' },
+    ],
+    [
+      'brackets inside curly pair',
+      { query: '“HER2[2+]”' },
+      'query.term',
+      '"HER2[2+]"',
+      { query: '"HER2[2+]"' },
+    ],
+    [
+      'curly pair inside straight quotes',
+      { query: '"heart “failure”"' },
+      'query.term',
+      '"heart “failure”"',
+      { query: '"heart “failure”"' },
+    ],
+    [
+      'unclosed curly quote',
+      { query: '“heart failure' },
+      'query.term',
+      '“heart failure',
+      { query: '“heart failure' },
+    ],
+  ])(
+    'search_studies handles %s',
+    async (_label, input, upstreamParam, expectedUpstream, expectedCriteria) => {
+      mockFetch.mockResolvedValue(jsonResponse({ studies: [], totalCount: 10 }));
+      const result = await throttled(() => runToolContract(searchStudies, input));
+
+      expect(sent(upstreamParam)).toBe(expectedUpstream);
+      expect(result.structuredContent).toMatchObject({ searchCriteria: expectedCriteria });
+    },
+  );
+
+  it('find_eligible rewrites curly quotes in query and strips them cleanly in conditions and location', async () => {
+    mockFetch.mockResolvedValue(jsonResponse({ studies: [study('NCT00000001')], totalCount: 1 }));
+    const res1 = await throttled(() =>
+      runToolContract(findEligible, {
+        age: 50,
+        sex: 'ALL',
+        conditions: ['“heart failure”'],
+        query: '“KRAS G12C”',
+        location: { country: 'United States', city: '“Seattle”' },
+      }),
+    );
+    expect(sent('query.cond')).toBe('"heart failure"');
+    expect(sent('query.term')).toBe('"KRAS G12C"');
+    expect(sent('query.locn')).toBe(
+      'SEARCH[Location](Seattle AND AREA[LocationCountry]"United States")',
+    );
+    expect(res1.structuredContent).toMatchObject({
+      searchCriteria: {
+        conditionQuery: '"heart failure"',
+        query: '"KRAS G12C"',
+      },
+    });
+  });
+
+  it('find_eligible strips rewritten curly quotes on single-word conditions', async () => {
+    mockFetch.mockResolvedValue(jsonResponse({ studies: [study('NCT00000002')], totalCount: 1 }));
+    await throttled(() =>
+      runToolContract(findEligible, {
+        age: 50,
+        sex: 'ALL',
+        conditions: ['“melanoma”'],
+        location: { country: 'United States' },
+      }),
+    );
+    expect(sent('query.cond')).toBe('melanoma');
+  });
+
+  it.each([
+    ['bare curly', 'Côte d’Ivoire', "(Côte d'Ivoire OR Côte d’Ivoire)"],
+    ['bare straight', "Côte d'Ivoire", "(Côte d'Ivoire OR Côte d’Ivoire)"],
+    ['quoted curly', '"Côte d’Ivoire"', '("Côte d\'Ivoire" OR "Côte d’Ivoire")'],
+    ['quoted straight', '"Côte d\'Ivoire"', '("Côte d\'Ivoire" OR "Côte d’Ivoire")'],
+    [
+      'curly-quoted curly (#256 + #258)',
+      '“Côte d’Ivoire”',
+      '("Côte d\'Ivoire" OR "Côte d’Ivoire")',
+    ],
+  ])(
+    'search_studies and get_study_count expand locationQuery (%s) to %s',
+    async (_label, given, expected) => {
+      for (const [, definition] of TOOLS) {
+        mockFetch.mockReset();
+        mockFetch.mockResolvedValue(jsonResponse({ studies: [], totalCount: 114 }));
+        const result = await throttled(() => runToolContract(definition, { locationQuery: given }));
+
+        expect(sent('query.locn')).toBe(expected);
+        expect(result.structuredContent).toMatchObject({
+          searchCriteria: { locationQuery: expected },
+        });
+        expect(seenText(result)).toContain(`locationQuery: ${expected}`);
+      }
+    },
+  );
+
+  it.each(TOOLS)(
+    '%s expands query for Côte d’Ivoire, skips AREA[LocationCountry], and keeps #243 straight apostrophes',
+    async (_name, definition) => {
+      mockFetch.mockReset();
+      mockFetch.mockResolvedValue(jsonResponse({ studies: [], totalCount: 132 }));
+      await throttled(() => runToolContract(definition, { query: 'Côte d’Ivoire' }));
+      expect(sent('query.term')).toBe("(Côte d'Ivoire OR Côte d’Ivoire)");
+
+      mockFetch.mockReset();
+      mockFetch.mockResolvedValue(jsonResponse({ studies: [], totalCount: 114 }));
+      await throttled(() =>
+        runToolContract(definition, {
+          advancedFilter: 'AREA[LocationCountry]“Côte d’Ivoire”',
+          includeUnknownEnrollment: true,
+        }),
+      );
+      expect(sent('filter.advanced')).toBe('AREA[LocationCountry]"Côte d\'Ivoire"');
+
+      mockFetch.mockReset();
+      mockFetch.mockResolvedValue(jsonResponse({ studies: [], totalCount: 233 }));
+      await throttled(() =>
+        runToolContract(definition, {
+          locationQuery: 'L’Aquila',
+          conditionQuery: 'Crohn’s disease',
+          sponsorQuery: 'Children’s Oncology Group',
+        }),
+      );
+      expect(sent('query.locn')).toBe("L'Aquila");
+      expect(sent('query.cond')).toBe("Crohn's disease");
+      expect(sent('query.spons')).toBe("Children's Oncology Group");
+    },
+  );
+
+  it('find_eligible keeps location.country as AREA[LocationCountry] while expanding query for Côte d’Ivoire', async () => {
+    mockFetch.mockResolvedValue(jsonResponse({ studies: [study('NCT00000003')], totalCount: 1 }));
+    const res = await throttled(() =>
+      runToolContract(findEligible, {
+        age: 35,
+        sex: 'ALL',
+        conditions: ['malaria'],
+        query: '“Côte d’Ivoire”',
+        location: { country: 'Côte d’Ivoire' },
+      }),
+    );
+
+    expect(sent('query.locn')).toBe(
+      'SEARCH[Location]((AREA[LocationCountry]"Côte d\'Ivoire" OR AREA[LocationCountry]"Cote d\'Ivoire"))',
+    );
+    expect(sent('query.term')).toBe('("Côte d\'Ivoire" OR "Côte d’Ivoire")');
+    expect(res.structuredContent).toMatchObject({
+      searchCriteria: {
+        query: '("Côte d\'Ivoire" OR "Côte d’Ivoire")',
+        location:
+          'SEARCH[Location]((AREA[LocationCountry]"Côte d\'Ivoire" OR AREA[LocationCountry]"Cote d\'Ivoire"))',
+      },
+    });
+  });
+
+  it('replaying expanded searchCriteria through toIndexedText + expandCoteDIvoire stays idempotent across all 3 tools', async () => {
+    for (const [, definition] of TOOLS) {
+      for (const replayed of [
+        "(Côte d'Ivoire OR Côte d’Ivoire)",
+        '("Côte d\'Ivoire" OR "Côte d’Ivoire")',
+      ]) {
+        mockFetch.mockReset();
+        mockFetch.mockResolvedValue(jsonResponse({ studies: [], totalCount: 114 }));
+        const result = await throttled(() =>
+          runToolContract(definition, { locationQuery: replayed }),
+        );
+        expect(sent('query.locn')).toBe(replayed);
+        expect(result.structuredContent).toMatchObject({
+          searchCriteria: { locationQuery: replayed },
+        });
+      }
+    }
+
+    mockFetch.mockReset();
+    mockFetch.mockResolvedValue(jsonResponse({ studies: [study('NCT00000003')], totalCount: 1 }));
+    await throttled(() =>
+      runToolContract(findEligible, {
+        age: 35,
+        sex: 'ALL',
+        conditions: ['malaria'],
+        query: '("Côte d\'Ivoire" OR "Côte d’Ivoire")',
+        location: { country: 'Côte d’Ivoire' },
+      }),
+    );
+    expect(sent('query.term')).toBe('("Côte d\'Ivoire" OR "Côte d’Ivoire")');
+  });
+});
+
+describe('blank RANGE[] sides, unitless/invalid ages, and unreadable dates (#261)', () => {
+  const TOOLS = [
+    ['search_studies', searchStudies],
+    ['get_study_count', getStudyCount],
+  ] as const;
+
+  const QUERY_PARAMS = [
+    'query',
+    'conditionQuery',
+    'interventionQuery',
+    'locationQuery',
+    'sponsorQuery',
+    'titleQuery',
+    'outcomeQuery',
+    'advancedFilter',
+  ] as const;
+
+  const wire = (result: { structuredContent?: unknown }) =>
+    (
+      result.structuredContent as {
+        error: { message: string; data: Record<string, unknown> };
+      }
+    ).error;
+
+  const sent = (param: string) =>
+    fetchedUrls()
+      .filter((u) => u.pathname === '/v2/studies')
+      .at(-1)
+      ?.searchParams.get(param);
+
+  const refusing = (body: string) => {
+    mockFetch.mockReset();
+    mockFetch.mockResolvedValue({
+      ok: false,
+      status: 400,
+      statusText: 'Bad Request',
+      headers: new Headers({ 'content-type': 'text/plain' }),
+      text: () => Promise.resolve(body),
+      json: () => Promise.reject(new Error('plain text')),
+    });
+  };
+
+  it.each(TOOLS)(
+    '%s rejects blank RANGE[] sides across every query/filter parameter before any upstream request',
+    async (_name, definition) => {
+      for (const param of QUERY_PARAMS) {
+        mockFetch.mockReset();
+        const result = await throttled(() =>
+          runToolContract(
+            definition,
+            { [param]: 'AREA[StartDate]RANGE[2015-01-01,]' },
+            { context: { errors: definition.errors } },
+          ),
+        );
+
+        expect(result.isError).toBe(true);
+        expect(mockFetch).not.toHaveBeenCalled();
+        const { data, message } = wire(result);
+        const hint = (data.recovery as { hint: string }).hint;
+        expect(data).toMatchObject({
+          reason: 'query_parse_error',
+          param,
+          value: 'RANGE[2015-01-01,]',
+        });
+        expect(message).toContain(`Invalid RANGE[] in ${param}: 'RANGE[2015-01-01,]'`);
+        expect(message).toContain('MIN');
+        expect(message).toContain('MAX');
+        expect(message).toContain('RANGE[2015-01-01, MAX]');
+        expect(hint).not.toBe(RECOVERY_HINTS.query_parse_error);
+        expect(seenText(result)).toContain(`Recovery: ${hint}`);
+        expect(seenText(result)).not.toContain('Free-text');
+        expect(text(result)).toContain(`\`${param}\``);
+        expect(text(result)).not.toContain(`\\\`${param}\\\``);
+        expect(text(result)).toContain('`RANGE[2015-01-01, MAX]`');
+        expect(text(result)).toContain('`RANGE[2015-01-01,]`');
+        expect(text(result)).not.toContain('RANGE\\[');
+      }
+    },
+  );
+
+  it.each([
+    ['blank upper date', 'AREA[StartDate]RANGE[2015-01-01,]', 'RANGE[2015-01-01,]'],
+    ['blank lower date', 'AREA[StartDate]RANGE[,2015-01-01]', 'RANGE[,2015-01-01]'],
+    ['blank both', 'AREA[StartDate]RANGE[,]', 'RANGE[,]'],
+    ['blank whitespace both', 'AREA[StartDate]RANGE[ , ]', 'RANGE[ , ]'],
+    ['blank lower age', 'AREA[MaximumAge]RANGE[,18 years]', 'RANGE[,18 years]'],
+    ['blank upper count', 'AREA[EnrollmentCount]RANGE[100,]', 'RANGE[100,]'],
+  ] as const)(
+    'search_studies rejects %s (%s) locally with 0 upstream requests',
+    async (_label, advancedFilter, expectedValue) => {
+      mockFetch.mockReset();
+      const result = await throttled(() =>
+        runToolContract(
+          searchStudies,
+          { advancedFilter },
+          { context: { errors: searchStudies.errors } },
+        ),
+      );
+      expect(result.isError).toBe(true);
+      expect(mockFetch).not.toHaveBeenCalled();
+      expect(wire(result).data).toMatchObject({
+        reason: 'query_parse_error',
+        param: 'advancedFilter',
+        value: expectedValue,
+      });
+    },
+  );
+
+  it('find_eligible rejects blank RANGE[] sides in conditions and query before any upstream request', async () => {
+    const base = {
+      age: 40,
+      sex: 'ALL' as const,
+      location: { country: 'United States' },
+    };
+
+    mockFetch.mockReset();
+    const fromCond = await throttled(() =>
+      runToolContract(
+        findEligible,
+        { ...base, conditions: ['asthma', 'AREA[StartDate]RANGE[2015-01-01,]'] },
+        { context: { errors: findEligible.errors } },
+      ),
+    );
+    expect(fromCond.isError).toBe(true);
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(wire(fromCond).data).toMatchObject({
+      reason: 'query_parse_error',
+      param: 'conditions',
+      value: 'RANGE[2015-01-01,]',
+    });
+
+    mockFetch.mockReset();
+    const fromQuery = await throttled(() =>
+      runToolContract(
+        findEligible,
+        { ...base, conditions: ['asthma'], query: 'AREA[MaximumAge]RANGE[,18 years]' },
+        { context: { errors: findEligible.errors } },
+      ),
+    );
+    expect(fromQuery.isError).toBe(true);
+    expect(mockFetch).not.toHaveBeenCalled();
+    expect(wire(fromQuery).data).toMatchObject({
+      reason: 'query_parse_error',
+      param: 'query',
+      value: 'RANGE[,18 years]',
+    });
+  });
+
+  it('allows straight-quoted, curly-quoted (#256), and unclosed RANGE[ forms to reach upstream', async () => {
+    for (const query of ['"RANGE[2015-01-01,]"', '“RANGE[2015-01-01,]”']) {
+      mockFetch.mockReset();
+      mockFetch.mockResolvedValue(jsonResponse({ studies: [], totalCount: 0 }));
+      const result = await throttled(() =>
+        runToolContract(getStudyCount, { query }, { context: { errors: getStudyCount.errors } }),
+      );
+      expect(result.isError).toBeFalsy();
+      expect(mockFetch).toHaveBeenCalledTimes(1);
+      expect(sent('query.term')).toBe('"RANGE[2015-01-01,]"');
+    }
+
+    // Unclosed bracket is not caught by the blank-side check; upstream reports the missing ']'.
+    refusing("Error parsing query in advanced filter: missing ']' at '<EOF>'");
+    const unclosed = await throttled(() =>
+      runToolContract(
+        getStudyCount,
+        { advancedFilter: 'AREA[StartDate]RANGE[2015-01-01,' },
+        { context: { errors: getStudyCount.errors } },
+      ),
+    );
+    expect(unclosed.isError).toBe(true);
+    expect(mockFetch).toHaveBeenCalledTimes(1);
+    expect(wire(unclosed).message).toContain("missing a closing ']'");
+  });
+
+  it.each(TOOLS)(
+    '%s renders age-unit and unreadable-date 400s with dedicated hints and code spans',
+    async (_name, definition) => {
+      refusing(
+        'Error parsing query in advanced filter: No enum constant gov.nih.nlm.ncbi.ctg.esplugin.essie.TimeParts.Unit.',
+      );
+      const unitless = await throttled(() =>
+        runToolContract(
+          definition,
+          { advancedFilter: 'AREA[MinimumAge]RANGE[0, 6 years]' },
+          { context: { errors: definition.errors } },
+        ),
+      );
+      expect(unitless.isError).toBe(true);
+      expect(wire(unitless).data).toMatchObject({ reason: 'query_parse_error' });
+      expect(wire(unitless).message).not.toMatch(/gov\.nih\.nlm|TimeParts|Free-text/);
+      expect(seenText(unitless)).not.toContain(RECOVERY_HINTS.query_parse_error);
+      expect(text(unitless)).toContain('`RANGE[0 years, 18 years]`');
+      expect(text(unitless)).not.toContain('RANGE\\[');
+
+      refusing(
+        'Error parsing query in advanced filter: No enum constant gov.nih.nlm.ncbi.ctg.esplugin.essie.TimeParts.Unit.YR',
+      );
+      const badUnit = await throttled(() =>
+        runToolContract(
+          definition,
+          { advancedFilter: 'AREA[MinimumAge]18 yrs' },
+          { context: { errors: definition.errors } },
+        ),
+      );
+      expect(badUnit.isError).toBe(true);
+      expect(wire(badUnit).message).toContain("Unrecognized age unit 'YR'");
+      expect(wire(badUnit).message).not.toMatch(/gov\.nih\.nlm|TimeParts|Free-text/);
+      expect(seenText(badUnit)).not.toContain(RECOVERY_HINTS.query_parse_error);
+
+      refusing(
+        'Error parsing query in advanced filter: Unknown date format for field `protocolSection.statusModule.startDateStruct.date`',
+      );
+      const badDate = await throttled(() =>
+        runToolContract(
+          definition,
+          { advancedFilter: 'AREA[StartDate]RANGE[20150101, MAX]' },
+          { context: { errors: definition.errors } },
+        ),
+      );
+      expect(badDate.isError).toBe(true);
+      expect(wire(badDate).data).toMatchObject({ reason: 'query_parse_error' });
+      expect(wire(badDate).message).toContain('yyyy-MM-dd');
+      expect(wire(badDate).message).not.toContain('Free-text');
+      expect(seenText(badDate)).not.toContain(RECOVERY_HINTS.query_parse_error);
+      expect(text(badDate)).toContain('`AREA[StartDate]RANGE[2015-01-01, MAX]`');
+      expect(text(badDate)).not.toContain('AREA\\[');
+    },
+  );
+});

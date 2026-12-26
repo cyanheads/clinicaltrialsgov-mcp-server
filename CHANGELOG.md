@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [2.12.4](changelog/2.12.x/2.12.4.md) — 2026-12-26
+
+locationQuery finds a country by its other names and codes, Portland, OR no longer fails to parse, and a plural adverseEventTerm has to end at a word's edge.
+
 ## [2.12.3](changelog/2.12.x/2.12.3.md) — 2026-12-25
 
 Regular plural and shortened British prefix matching, curly double-quote and Côte d'Ivoire query handling, corrected sex zero-result guidance, and actionable RANGE[], age-unit, and date-format errors.

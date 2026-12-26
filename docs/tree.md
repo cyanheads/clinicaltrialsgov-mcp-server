@@ -1,6 +1,6 @@
 # clinicaltrialsgov-mcp-server - Directory Structure
 
-Generated on: 2026-12-23 05:43:53
+Generated on: 2026-12-26 13:33:59
 
 ```text
 clinicaltrialsgov-mcp-server/
@@ -183,6 +183,7 @@ clinicaltrialsgov-mcp-server/
 │   │           ├── expression-syntax.ts
 │   │           ├── format-helpers.ts
 │   │           ├── geo-helpers.ts
+│   │           ├── location-query.ts
 │   │           ├── markup-fields.ts
 │   │           ├── place-names.ts
 │   │           ├── query-helpers.ts
@@ -239,6 +240,7 @@ clinicaltrialsgov-mcp-server/
 │   │       │   ├── expression-syntax.test.ts
 │   │       │   ├── format-helpers.test.ts
 │   │       │   ├── geo-helpers.test.ts
+│   │       │   ├── location-query.test.ts
 │   │       │   ├── place-names.test.ts
 │   │       │   ├── query-helpers.test.ts
 │   │       │   ├── query-text.test.ts

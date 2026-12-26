@@ -8,9 +8,11 @@ import { describe, expect, it } from 'vitest';
 import {
   countryFieldValue,
   isCountryInitials,
+  isCountryName,
   isPartOfCountry,
   isUnitedStates,
   isUnmistakableCountry,
+  isWiderThanCity,
   registryCountry,
   registryState,
   resolvableCountry,
@@ -333,8 +335,50 @@ describe('isUnitedStates', () => {
   );
 });
 
+// The runtime's English names differ by version: `China mainland`, `Türkiye`, `Hong Kong SAR China`.
+describe('isCountryName', () => {
+  it.each([
+    'China',
+    'Turkey',
+    'Türkiye',
+    'Hong Kong',
+    'Burma',
+    'Myanmar',
+    'Bosnia and Herzegovina',
+    'Trinidad & Tobago',
+    'The Gambia',
+    'Democratic Republic of the Congo',
+    'the Philippines',
+    'UAE',
+    'Holland',
+    '"Canada"',
+  ])('is true for %j', (place) => {
+    expect(isCountryName(place)).toBe(true);
+  });
+
+  it.each(['Boston', 'Scotland', 'CA', 'Europe', 'China Lake', 'the', 'and', ''])(
+    'is false for %j',
+    (place) => {
+      expect(isCountryName(place)).toBe(false);
+    },
+  );
+});
+
+describe('isWiderThanCity', () => {
+  it.each(['Canada', 'UAE', 'Scotland', 'WA', 'Europe', 'the Middle East', 'EU'])(
+    'is true for %j',
+    (place) => {
+      expect(isWiderThanCity(place)).toBe(true);
+    },
+  );
+
+  it.each(['Portland', 'Oregon Health & Science University', ''])('is false for %j', (place) => {
+    expect(isWiderThanCity(place)).toBe(false);
+  });
+});
+
 describe('what a place name can stand for', () => {
-  const PROVINCES = 'AB BC MB NB NL NS NT NU ON PE QC SK YT NSW VIC QLD SA WA TAS ACT NT';
+  const PROVINCES = 'AB BC MB NB NL NS NT NU ON PE QC SK YT NSW VIC QLD SA WA TAS ACT';
   it.each([
     ...US_STATE_ROWS.map(([code]) => code),
     ...PROVINCES.split(' '),

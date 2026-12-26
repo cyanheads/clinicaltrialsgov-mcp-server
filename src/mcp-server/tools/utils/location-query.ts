@@ -17,6 +17,7 @@ import {
   isPartOfCountry,
   isUnitedStates,
   isUnmistakableCountry,
+  isWiderThanCity,
 } from './place-names.js';
 import type { QueryTexts } from './query-text.js';
 
@@ -68,24 +69,37 @@ function readPlaces(text: string): Place[] | undefined {
 /**
  * The places one comma-separated entry holds: more than one where it has `OR`
  * for Oregon, with nothing after it or what follows a state in an address, as in
- * `Portland OR 97239` and `OR USA`. An `OR` between a place and the country alone
- * (`Canada OR USA`), or between two ZIP codes, joins alternatives.
+ * `Portland OR 97239` and `OR USA`. An `OR` with a place on each side and no ZIP
+ * code (`Canada OR USA`) joins alternatives.
  */
 function splitOregon(text: string, place: Place): Place[] {
   const { parts } = place;
   const at = parts.findIndex((part) => part.text === 'OR');
   if (at === -1) return [place];
   const zipEnd = OREGON_ZIP_CODE.test(parts[at + 1]?.text ?? '') ? at + 2 : at + 1;
-  const hasZip = zipEnd > at + 1;
   const country = parts.slice(zipEnd);
-  const isAlternative = hasZip
-    ? ZIP_CODE.test(parts[at - 1]?.text ?? '')
-    : at > 0 && country.length > 0;
-  if (isAlternative || (country.length > 0 && !isUnitedStates(placeOf(text, country).text)))
-    return [place];
+  if (country.length > 0) {
+    const isAlternative = at > 0 && zipEnd === at + 1;
+    if (isAlternative || !isUnitedStates(placeOf(text, country).text)) return [place];
+  }
   return [parts.slice(0, at), parts.slice(at, at + 1), parts.slice(at + 1, zipEnd), country]
     .filter((group) => group.length > 0)
     .map((group) => placeOf(text, group));
+}
+
+/**
+ * Whether an entry that is `OR` alone is Oregon: where the list ends, or goes on
+ * to an Oregon ZIP code or the United States. It joins alternatives before any
+ * other place, between two ZIP codes, and between a country, or another place
+ * wider than a city, and the United States (`Canada, OR USA`).
+ */
+function isOregon(before: Place | undefined, rest: Place[]): boolean {
+  if (!rest.every(({ text }) => OREGON_ZIP_CODE.test(text) || isUnitedStates(text))) return false;
+  const [after] = rest;
+  if (!before || !after) return true;
+  return isUnitedStates(after.text)
+    ? !isWiderThanCity(before.text)
+    : !ZIP_CODE.test(before.parts.at(-1)?.text ?? '');
 }
 
 /** The entries with each inverted country name, which a comma cut in two, put back together. */
@@ -164,12 +178,8 @@ interface Entry {
  * The parts are joined with `AND`, which upstream reads the commas as, since it
  * matches nothing across a comma between two groups or two quoted phrases.
  *
- * An entry that is `OR` alone is Oregon where the list ends or goes on to an
- * Oregon ZIP code or the United States. Before any other place it joins two
- * alternatives, and the text is returned as written.
- *
- * Text that already holds query syntax is returned as written, and so is this
- * function's own answer.
+ * Text that holds query syntax, an `OR` that is not Oregon (`isOregon`) included,
+ * is returned as written, and so is this function's own answer.
  */
 export function withCountryField(text: string): string {
   if (text.length > MAX_PLACE_CHARS) return text;
@@ -184,9 +194,7 @@ export function withCountryField(text: string): string {
   const entries: Entry[] = [];
   for (const [i, place] of places.entries()) {
     if (place.text === 'OR') {
-      const rest = places.slice(i + 1);
-      if (!rest.every(({ text }) => OREGON_ZIP_CODE.test(text) || isUnitedStates(text)))
-        return text;
+      if (!isOregon(places[i - 1], places.slice(i + 1))) return text;
       needsAnd = true;
       entries.push({ text: '"OR"' });
       continue;

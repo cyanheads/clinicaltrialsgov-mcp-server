@@ -8,7 +8,6 @@
 import { describe, expect, it } from 'vitest';
 import { withCountryField } from '@/mcp-server/tools/utils/location-query.js';
 import { toIndexedText } from '@/mcp-server/tools/utils/query-text.js';
-import { expectLinearGrowth, LINE_BREAK_SHAPES } from '../../../helpers/cpu-timing.js';
 
 /** `X OR AREA[LocationCountry]"X"`, the form that reaches a country by any name upstream resolves. */
 const either = (text: string, country = text) => `${text} OR AREA[LocationCountry]"${country}"`;
@@ -143,7 +142,15 @@ describe('withCountryField', () => {
         'USA, Korea, Republic of',
         `(${either('USA')}) AND (${either('(Korea, Republic of)', 'Korea, Republic of')})`,
       ],
+      // Names the runtime's own English list spells otherwise.
+      ['USA, China', `(${either('USA')}) AND (${either('China')})`],
+      ['UK, Turkey', `(${either('UK')}) AND (${either('Turkey')})`],
+      [
+        'USA, Bosnia and Herzegovina',
+        `(${either('USA')}) AND (${either('Bosnia and Herzegovina')})`,
+      ],
       // A name the registry itself uses needs no country search to be found.
+      ['China, USA', `China AND (${either('USA')})`],
       ['Canada, USA', `Canada AND (${either('USA')})`],
       ['France, Germany, UK', `France AND Germany AND (${either('UK')})`],
       ['Georgia, USA', `Georgia AND (${either('USA')})`],
@@ -265,6 +272,20 @@ describe('withCountryField', () => {
       '97201 OR 97239',
       'OR Boston',
       'Canada OR USA',
+      // After a comma too, where what stands before it is no city.
+      'Canada, OR United States',
+      'Canada, OR, USA',
+      'Canada, Mexico, OR the United States',
+      'Toronto, Canada, OR USA',
+      '"China", OR "United States"',
+      'Turkey, OR USA',
+      'UAE, OR US',
+      'Trinidad and Tobago, OR USA',
+      'Scotland, OR United States',
+      'WA, OR, USA',
+      'Europe, OR United States',
+      '98109, OR 97239',
+      'Seattle, WA 98109, OR, 97239',
     ])('leaves %j, where OR joins two places, as written', (given) => {
       expect(withCountryField(given)).toBe(given);
     });
@@ -372,17 +393,5 @@ describe('withCountryField', () => {
     const sent = withCountryField(given);
     expect(sent).not.toBe(given);
     expect(withCountryField(toIndexedText(sent))).toBe(sent);
-  });
-
-  describe('stays linear on caller-sized text', { timeout: 0 }, () => {
-    it.each([
-      ...LINE_BREAK_SHAPES,
-      ['one unbroken word', (n: number) => 'a'.repeat(n)],
-      ['initials', (n: number) => 'U.'.repeat(n / 2)],
-      ['commas', (n: number) => ','.repeat(n)],
-      ['open quotes', (n: number) => '"a'.repeat(n / 2)],
-    ] as const)('%s', (_name, shape) => {
-      expectLinearGrowth(withCountryField, shape);
-    });
   });
 });

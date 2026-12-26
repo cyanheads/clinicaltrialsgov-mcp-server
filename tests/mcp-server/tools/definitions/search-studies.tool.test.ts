@@ -280,7 +280,7 @@ describe('searchStudies', () => {
           queryTerm: 'general',
           queryCond: 'cancer',
           queryIntr: 'chemo',
-          queryLocn: 'Seattle',
+          queryLocn: 'Seattle OR AREA[LocationCountry]"Seattle"',
           querySpons: 'NIH',
           queryTitles: 'phase 3',
           queryOutc: 'survival',
@@ -1973,13 +1973,13 @@ describe('searchStudies', () => {
       await searchStudies.handler(
         searchStudies.input!.parse({
           query: 'NCT00000102',
-          locationQuery: 'México',
+          locationQuery: 'Montréal',
           geoFilter: 'distance(47.6,-122.9,20000mi)',
         }),
         ctx,
       );
       expect(getEnrichment(ctx).notice).toMatch(
-        /^query holds only NCT IDs.*"México", not "Mexico", in locationQuery\..*is past 12,451 mi.*coordinates\.$/,
+        /^query holds only NCT IDs.*"Montréal", not "Montreal", in locationQuery\..*is past 12,451 mi.*coordinates\.$/,
       );
     });
   });

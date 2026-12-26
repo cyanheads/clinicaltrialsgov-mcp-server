@@ -339,7 +339,8 @@ src/
       query-text.ts                     # toIndexedText, date rejection, accent and NCT-ID-only notices, condition spellings
       text-fold.ts                      # unaccentLatin, wordsOf (shared by place, condition, and event matching)
       format-helpers.ts                 # oneLine, inlineText, inlineUrl, proseText, formatSearchCriteria, formatEchoValue, formatRemainingStudyFields, contactLine, contactPhone, countLabel, formatReferenceLines
-      place-names.ts                    # country / US state synonyms -> registry spelling (find_eligible ranking)
+      place-names.ts                    # country / US state synonyms -> registry spelling (find_eligible ranking), and country names the country field misses or widens
+      location-query.ts                 # withCountryField: a plain locationQuery also searches AREA[LocationCountry]
       geo-helpers.ts                    # haversineMi, sitesByDistance (within-radius site pass), nearGeoFilter, plainDecimal, MAX_RADIUS / capGeoFilterRadius (radius cap, 12,451 mi / 20,039 km), geoFilter normalization, parsing, and rejection
       study-filters.ts                  # applyFilters (location/outcome/reference caps, nearLocation), summarizeResults
       recovery-hints.ts                 # RECOVERY_HINTS shared across tool error contracts

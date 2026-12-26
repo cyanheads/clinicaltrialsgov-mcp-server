@@ -816,7 +816,8 @@ describe('REST and generic parameter names reach their targets as inputAliases (
     ['condition', 'migraine', 'query.cond', 'migraine'],
     ...rest('query.intr', 'erenumab', 'query.intr', 'erenumab'),
     ['intervention', 'erenumab', 'query.intr', 'erenumab'],
-    ...rest('query.locn', 'Seattle', 'query.locn', 'Seattle'),
+    // A plain place is also searched as a country (#264).
+    ...rest('query.locn', 'Seattle', 'query.locn', 'Seattle OR AREA[LocationCountry]"Seattle"'),
     ...rest('query.spons', 'Pfizer', 'query.spons', 'Pfizer'),
     ['sponsor', 'Pfizer', 'query.spons', 'Pfizer'],
     ...rest('query.titles', 'headache', 'query.titles', 'headache'),
@@ -2454,7 +2455,7 @@ describe('curly double quotes (#256) and Côte d’Ivoire expansion (#258)', () 
           sponsorQuery: 'Children’s Oncology Group',
         }),
       );
-      expect(sent('query.locn')).toBe("L'Aquila");
+      expect(sent('query.locn')).toBe('L\'Aquila OR AREA[LocationCountry]"L\'Aquila"');
       expect(sent('query.cond')).toBe("Crohn's disease");
       expect(sent('query.spons')).toBe("Children's Oncology Group");
     },

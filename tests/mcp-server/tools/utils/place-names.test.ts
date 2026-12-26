@@ -5,7 +5,16 @@
  */
 
 import { describe, expect, it } from 'vitest';
-import { registryCountry, registryState } from '@/mcp-server/tools/utils/place-names.js';
+import {
+  countryFieldValue,
+  isCountryInitials,
+  isPartOfCountry,
+  isUnitedStates,
+  isUnmistakableCountry,
+  registryCountry,
+  registryState,
+  resolvableCountry,
+} from '@/mcp-server/tools/utils/place-names.js';
 import { expectLinearGrowth, LINE_BREAK_SHAPES } from '../../../helpers/cpu-timing.js';
 
 /** Every country synonym row, as measured upstream (symmetric difference 0). */
@@ -115,8 +124,6 @@ describe('registryCountry', () => {
     ['Iran (Islamic Republic of)', 'Iran'],
     ['VIET-NAM', 'Vietnam'],
     ['p.r.', 'Puerto Rico'],
-    // Folds to the US row. Upstream matches no study for U.S., so the row
-    // never ranks a site for it.
     ['U.S.', 'United States'],
   ])('folds %j to its row', (spelling, registry) => {
     expect(registryCountry(spelling)).toBe(registry);
@@ -230,14 +237,160 @@ describe('registryState', () => {
   });
 });
 
+describe('resolvableCountry', () => {
+  it.each([
+    ['UAE', 'United Arab Emirates'],
+    ['U.A.E.', 'United Arab Emirates'],
+    ['uae', 'United Arab Emirates'],
+    ['KSA', 'Saudi Arabia'],
+    ['PRC', 'China'],
+    ['PR China', 'China'],
+    ['P.R. China', 'China'],
+    ['P. R. China', 'China'],
+    ['Peoples Republic of China', 'China'],
+    ['mainland China', 'China'],
+    ['ROK', 'South Korea'],
+    ['S. Korea', 'South Korea'],
+    ['RSA', 'South Africa'],
+    ['DRC', 'Democratic Republic of the Congo'],
+    ['the DRC', 'Democratic Republic of the Congo'],
+    ['Turkiye', 'Turkey'],
+    ['The United States', 'United States'],
+    ['the  Philippines', 'Philippines'],
+    ['the USA', 'USA'],
+    ['Netherlands, The', 'Netherlands'],
+    ['Bahamas , the ', 'Bahamas'],
+    ['U.S.', 'US'],
+    ['U.S', 'US'],
+    ['N.Z.', 'NZ'],
+  ])('gives %j, which matches no study, as %j', (requested, resolved) => {
+    expect(resolvableCountry(requested)).toBe(resolved);
+  });
+
+  it.each([
+    'USA',
+    'U.S.A.',
+    'U.K.',
+    'u.k.',
+    'The Netherlands',
+    'The Gambia',
+    'The Bahamas',
+    'Czech Republic',
+    'Korea, Republic of',
+    'Türkiye',
+    'México',
+    'Côte d’Ivoire',
+    'Theland',
+    'St. Lucia',
+    '',
+    'the',
+    'the ',
+    ', the',
+    '.',
+    '__proto__',
+    'constructor',
+  ])('returns %j as given', (requested) => {
+    expect(resolvableCountry(requested)).toBe(requested);
+  });
+});
+
+describe('countryFieldValue', () => {
+  it.each([
+    ['México', 'Mexico'],
+    ['Perú', 'Peru'],
+    ['CANADÁ', 'CANADA'],
+    ['Türkiye', 'Turkey'],
+    ['Réunion', 'Reunion'],
+    ['Sénégal', 'Senegal'],
+    ['Viêt Nam', 'Viet Nam'],
+    ['the México', 'Mexico'],
+    ['UAE', 'United Arab Emirates'],
+  ])('takes the accents off the country %j: %j', (place, value) => {
+    expect(countryFieldValue(place)).toBe(value);
+  });
+
+  it.each(['Montréal', 'São Paulo', 'Nuevo León', 'Boston', 'España', '東京'])(
+    'returns %j, no country’s English name, as given',
+    (place) => {
+      expect(countryFieldValue(place)).toBe(place);
+    },
+  );
+});
+
+describe('isUnitedStates', () => {
+  it.each(['United States', 'USA', 'us', 'U.S.', 'the United States', 'United States of America'])(
+    'is true for %j',
+    (place) => {
+      expect(isUnitedStates(place)).toBe(true);
+    },
+  );
+
+  it.each(['Canada', 'US Virgin Islands', 'Puerto Rico', 'Oregon', ''])(
+    'is false for %j',
+    (place) => {
+      expect(isUnitedStates(place)).toBe(false);
+    },
+  );
+});
+
+describe('what a place name can stand for', () => {
+  const PROVINCES = 'AB BC MB NB NL NS NT NU ON PE QC SK YT NSW VIC QLD SA WA TAS ACT NT';
+  it.each([
+    ...US_STATE_ROWS.map(([code]) => code),
+    ...PROVINCES.split(' '),
+    'ca',
+    'D.C.',
+    'England',
+    'SCOTLAND',
+    'Wales',
+    'Northern Ireland',
+    'North Ireland',
+    'West Bank',
+    'Bohemia',
+  ])('reads %j as part of a country', (place) => {
+    expect(isPartOfCountry(place)).toBe(true);
+  });
+
+  it.each(['USA', 'UK', 'FR', 'PR', 'California', 'New South Wales', 'Ireland', 'Gaza', ''])(
+    'does not read %j as a part the country field widens',
+    (place) => {
+      expect(isPartOfCountry(place)).toBe(false);
+    },
+  );
+
+  it.each([
+    ['USA', true, true],
+    ['u.s.', true, true],
+    ['UK', true, true],
+    ['U.A.E.', true, true],
+    ['Czech Republic', false, true],
+    ['Korea, Republic of', false, true],
+    ['Holland', false, false],
+    ['GB', false, false],
+    ['Canada', false, false],
+    ['', false, false],
+  ])('%j: initials %j, only a country %j', (place, initials, unmistakable) => {
+    expect(isCountryInitials(place)).toBe(initials);
+    expect(isUnmistakableCountry(place)).toBe(unmistakable);
+  });
+});
+
 describe('place-name lookups stay linear on caller-sized text', { timeout: 0 }, () => {
   const lookups: Array<[name: string, fn: (input: string) => unknown]> = [
     ['registryCountry', registryCountry],
     ['registryState, state', (s) => registryState(s, 'United States')],
     ['registryState, country', (s) => registryState('WA', s)],
+    ['resolvableCountry', resolvableCountry],
   ];
+  const SHAPES = [
+    ...LINE_BREAK_SHAPES,
+    ['initials', (n: number) => `${'U. '.repeat(n / 3)}!`],
+    ['the and spaces', (n: number) => `the${' '.repeat(n)}`],
+    ['articles after commas', (n: number) => `${', the '.repeat(n / 6)}!`],
+    ['a comma and spaces', (n: number) => `a,${' '.repeat(n)}!`],
+  ] as const;
   for (const [name, fn] of lookups) {
-    it.each(LINE_BREAK_SHAPES)(`${name}: %s`, (_shape, shape) => {
+    it.each(SHAPES)(`${name}: %s`, (_shape, shape) => {
       expectLinearGrowth(fn, shape);
     });
   }

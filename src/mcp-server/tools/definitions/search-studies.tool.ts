@@ -35,6 +35,7 @@ import {
   radiusCapNotice,
   roundMi,
 } from '../utils/geo-helpers.js';
+import { searchCountryField } from '../utils/location-query.js';
 import {
   blankValueMessage,
   buildAdvancedFilter,
@@ -709,7 +710,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
         .string()
         .optional()
         .describe(
-          'Location search — city, state, country, or facility name. Matches LocationCity, LocationState, LocationCountry, LocationFacility, and LocationZip; a study matches when any of its sites does.',
+          'Location search — city, state, country, or facility name. Matches LocationCity, LocationState, LocationCountry, LocationFacility, and LocationZip; a study matches when any of its sites does. A country is also found by its other names and codes (USA, UK, Czech Republic, FR), which only AREA[LocationCountry] resolves: alone, or in a comma-separated list (Boston, USA), where the other parts, unless one holds a digit, have to match at a site in that country; searchCriteria shows the query sent. Commas mean AND, so join alternatives with OR. As text, the parts of a list can match at different sites (Paris, United States); SEARCH[Location](Paris AND AREA[LocationCountry]"United States") holds them to one. A state or province code (CA, DE) and a part of the UK (Scotland) are searched for as text alone, and OR ending a place, or before an Oregon ZIP code or the United States, is Oregon. Query syntax is sent as written.',
         ),
       sponsorQuery: z
         .string()
@@ -1023,12 +1024,15 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     const service = getClinicalTrialsService();
     // Upstream matches AREA[] field names case-sensitively; a name that misses
     // only by case is corrected here, in the caller's own text, so it is what
-    // gets sent, what the ID fit measures, and what searchCriteria echoes.
-    const essie = await normalizeAreaNames(
+    // gets sent, what the ID fit measures, and what searchCriteria echoes. A plain
+    // location then gains its search of the country field, last, so that adding it
+    // never fetches the field metadata.
+    const corrected = await normalizeAreaNames(
       mapQueryTexts(texts, (text) => expandCoteDIvoire(quoteSexAll(text))),
       () => service.getAreaIndex(ctx),
       ctx.log,
     );
+    const essie = searchCountryField(corrected);
     // The per-call page cap applies to this caller-facing page only, and is
     // the one bound on pageSize: the schema sets no maximum above it. A fields
     // list takes the cap its projection earns when that is the lower one

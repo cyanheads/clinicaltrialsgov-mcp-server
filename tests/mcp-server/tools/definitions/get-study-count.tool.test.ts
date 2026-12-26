@@ -208,7 +208,7 @@ describe('getStudyCount', () => {
         query: 'test',
         conditionQuery: 'cancer',
         interventionQuery: 'chemo',
-        locationQuery: 'Seattle',
+        locationQuery: 'Seattle OR AREA[LocationCountry]"Seattle"',
         sponsorQuery: 'NIH',
         titleQuery: 'phase 3',
         outcomeQuery: 'survival',
@@ -314,7 +314,7 @@ describe('getStudyCount', () => {
 
       expect(mockService.countStudies).toHaveBeenCalledWith(
         expect.objectContaining({
-          queryLocn: 'Boston',
+          queryLocn: 'Boston OR AREA[LocationCountry]"Boston"',
           queryTitles: 'vaccine',
           queryOutc: 'mortality',
         }),
@@ -999,15 +999,63 @@ describe('getStudyCount', () => {
 
     it('tells of an accented word, on any count, and sends it unchanged (#244)', async () => {
       const sentence =
-        'ClinicalTrials.gov can match different studies for a word written with and without its accents, and only one spelling was sent: "México", not "Mexico", in locationQuery. Join the two spellings with OR to cover both.';
-      const { reply, seen, sent } = await run({ locationQuery: 'México' });
-      expect(sent?.queryLocn).toBe('México');
+        'ClinicalTrials.gov can match different studies for a word written with and without its accents, and only one spelling was sent: "Montréal", not "Montreal", in locationQuery. Join the two spellings with OR to cover both.';
+      const { reply, seen, sent } = await run({ locationQuery: 'Montréal' });
+      expect(sent?.queryLocn).toBe('Montréal OR AREA[LocationCountry]"Montréal"');
       expect(reply.notice).toBe(sentence);
       expect(seen).toContain(sentence);
 
-      const none = await run({ locationQuery: 'México' }, 0);
+      const none = await run({ locationQuery: 'Montréal' }, 0);
       expect(none.reply.notice).toMatch(/^Try /);
       expect(none.reply.notice?.endsWith(sentence)).toBe(true);
+    });
+
+    // ClinicalTrials.gov resolves a country's other names only in its country
+    // field. The forms are tabled in the location-query suite.
+    it.each([
+      ['USA', 'USA OR AREA[LocationCountry]"USA"'],
+      ['Czech Republic', 'Czech Republic OR AREA[LocationCountry]"Czech Republic"'],
+      ['UAE', 'UAE OR AREA[LocationCountry]"United Arab Emirates"'],
+      [
+        'Boston, USA',
+        '(Boston AND USA) OR SEARCH[Location](Boston AND AREA[LocationCountry]"USA")',
+      ],
+      ['Portland, OR', 'Portland AND "OR"'],
+      // Both spellings of the country are searched, so neither is missing.
+      ['México', 'México OR AREA[LocationCountry]"Mexico"'],
+    ])('sends and echoes locationQuery %s as %s (#264)', async (locationQuery, text) => {
+      const { reply, seen, sent } = await run({ locationQuery });
+      expect(sent?.queryLocn).toBe(text);
+      expect(reply.searchCriteria?.locationQuery).toBe(text);
+      expect(seen).toContain(`locationQuery: ${text}`);
+      expect(reply).not.toHaveProperty('notice');
+      // The name it adds needs no check against the field metadata.
+      expect(mockService.getAreaIndex).not.toHaveBeenCalled();
+
+      const replay = await run({ locationQuery: text });
+      expect(replay.sent?.queryLocn).toBe(text);
+    });
+
+    it.each(['CA', 'Berlin, DE', 'Scotland', 'Boston AND USA', '98109'])(
+      'sends locationQuery %s as written (#264)',
+      async (locationQuery) => {
+        const { reply, sent } = await run({ locationQuery });
+        expect(sent?.queryLocn).toBe(locationQuery);
+        expect(reply.searchCriteria?.locationQuery).toBe(locationQuery);
+      },
+    );
+
+    it('leaves a locationQuery of NCT IDs a lookup by ID, and says so (#264)', async () => {
+      const locationQuery = 'NCT00000102, NCT00000104';
+      const { reply, sent } = await run({ locationQuery, statusFilter: 'COMPLETED' });
+      expect(sent?.queryLocn).toBe(locationQuery);
+      expect(reply.notice).toContain('locationQuery holds only NCT IDs');
+    });
+
+    it('adds the country search to locationQuery alone (#264)', async () => {
+      const { sent } = await run({ query: 'USA', sponsorQuery: 'USA' });
+      expect(sent).toMatchObject({ queryTerm: 'USA', querySpons: 'USA' });
+      expect(sent?.queryLocn).toBeUndefined();
     });
 
     it('says nothing when both spellings are there (#244)', async () => {

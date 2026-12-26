@@ -2513,6 +2513,35 @@ describe('findEligible', () => {
       expect((getEnrichment(ctx).searchCriteria as { location: string }).location).toBe(expected);
     });
 
+    // Upstream matches no study under these spellings, so the country is sent,
+    // echoed, and ranked by a name it resolves. The rest of the table is in the
+    // place-names suite.
+    it.each([
+      ['The United States', 'United States'],
+      ['U.S.', 'US'],
+      ['UAE', 'United Arab Emirates'],
+      ['Turkiye', 'Turkey'],
+      ['the México', 'México'],
+    ])('sends the country %s as %s, which upstream resolves (#264)', async (country, resolved) => {
+      const ctx = await run({ country });
+      const area = `AREA[LocationCountry]"${resolved}"`;
+      const expected =
+        resolved === 'México'
+          ? `SEARCH[Location]((${area} OR AREA[LocationCountry]"Mexico"))`
+          : `SEARCH[Location](${area})`;
+      expect(mainLocn()).toBe(expected);
+      expect(stageLocns()).toEqual([undefined, expected, expected]);
+      expect((getEnrichment(ctx).searchCriteria as { location: string }).location).toBe(expected);
+    });
+
+    it.each(['USA', 'U.S.A.', 'U.K.', 'The Netherlands', 'The Gambia', 'Czech Republic'])(
+      'sends the country %s, which upstream resolves, as written (#172)',
+      async (country) => {
+        await run({ country });
+        expect(mainLocn()).toBe(`SEARCH[Location](AREA[LocationCountry]"${country}")`);
+      },
+    );
+
     it('keeps both country arms literal when the country carries grouping characters', async () => {
       await run({ city: 'London', state: 'x', country: 'Mé)x OR (ico\\' });
       expect(skeleton(mainLocn())).toBe(
@@ -6011,6 +6040,35 @@ describe('findEligible', () => {
         expect(facilities(synonym)).toEqual(['Minneapolis']);
         expect(synonym.locationSummary).toMatchObject({ totalLocations: 2, matchedLocations: 1 });
         expect(synonym).toEqual(registry);
+      });
+
+      it.each([
+        ['The United States', 'United States', 'Dubai', 'United Arab Emirates'],
+        ['U.S.', 'United States', 'Dubai', 'United Arab Emirates'],
+        ['UAE', 'United Arab Emirates', 'Minneapolis', 'United States'],
+      ])(
+        'ranks a request for %s as %s: its own site, not the other (#264)',
+        async (country, registry, elsewhere, otherCountry) => {
+          const study = () =>
+            studyWith('NCT1', [
+              site('Elsewhere', elsewhere, '', otherCountry),
+              site('Requested', 'Somewhere', '', registry),
+            ]);
+          const candidate = await runOne(study(), { location: { country } });
+          expect(facilities(candidate)).toEqual(['Requested']);
+          expect(candidate.locationSummary).toMatchObject({
+            totalLocations: 2,
+            matchedLocations: 1,
+          });
+          expect(candidate).toEqual(await runOne(study(), { location: { country: registry } }));
+        },
+      );
+
+      it('reads WA as Washington when the country is the United States by another name (#264)', async () => {
+        const candidate = await runOne(washingtonStudy(), {
+          location: { state: 'WA', country: 'the U.S.' },
+        });
+        expect(facilities(candidate)).toEqual(['Renton', 'Seattle']);
       });
 
       it.each(['UK', 'u.k.'])(

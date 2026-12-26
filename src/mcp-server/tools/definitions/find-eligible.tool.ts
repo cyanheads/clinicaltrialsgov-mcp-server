@@ -41,7 +41,12 @@ import {
   roundMi,
   sitesByDistance,
 } from '../utils/geo-helpers.js';
-import { foldedWords, registryCountry, registryState } from '../utils/place-names.js';
+import {
+  foldedWords,
+  registryCountry,
+  registryState,
+  resolvableCountry,
+} from '../utils/place-names.js';
 import {
   blankValueMessage,
   firstBlankListParam,
@@ -772,7 +777,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
           country: z
             .string()
             .describe(
-              'Country name, e.g. "United States". Common synonyms rank sites as the registry spelling does: USA and US as United States, UK and England as United Kingdom, Czech Republic as Czechia, Republic of Korea as South Korea, and PR, GU, VI, AS, and MP as the US territories, which the registry files as countries.',
+              'Country name, e.g. "United States". Common synonyms rank sites as the registry spelling does: USA and US as United States, UK and England as United Kingdom, Czech Republic as Czechia, Republic of Korea as South Korea, and PR, GU, VI, AS, and MP as the US territories, which the registry files as countries. A spelling ClinicalTrials.gov matches no study under is sent as one it resolves: UAE as United Arab Emirates, U.S. as US, and the United States without its article.',
             ),
           state: z
             .string()
@@ -890,7 +895,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
         location: z
           .string()
           .describe(
-            'The exact locationQuery string sent: the parts AND-joined inside SEARCH[Location](…) so every part must match the same site. The city is a search term, quoted unless it is a single run of letters and digits other than an uppercase operator word (Toronto stays bare; "Winston-Salem", "L\'Aquila", and "ALL" are quoted); the state is AREA[LocationState]"…", ORed with AREA[LocationState]MISSING when a city is given; the country is AREA[LocationCountry]"…", ORed with the same spelling without diacritics when it carries any (México also tries Mexico). Any embedded double quote is stripped and any backslash in a quoted value doubled. Pass as locationQuery to clinicaltrials_search_studies to reproduce the location filter beyond the maxResults cap.',
+            'The exact locationQuery string sent: the parts AND-joined inside SEARCH[Location](…) so every part must match the same site. The city is a search term, quoted unless it is a single run of letters and digits other than an uppercase operator word (Toronto stays bare; "Winston-Salem", "L\'Aquila", and "ALL" are quoted); the state is AREA[LocationState]"…", ORed with AREA[LocationState]MISSING when a city is given; the country is AREA[LocationCountry]"…", ORed with the same spelling without diacritics when it carries any (México also tries Mexico), and a country given under a name that matches no study is written as one that does (UAE as United Arab Emirates). Any embedded double quote is stripped and any backslash in a quoted value doubled. Pass as locationQuery to clinicaltrials_search_studies to reproduce the location filter beyond the maxResults cap.',
           ),
         age: z.number().describe('Patient age, in ageUnit when present, else in years.'),
         ageUnit: z
@@ -1094,9 +1099,12 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
     }
 
     // An optional city or state with no content is unset, as an empty string
-    // already was — never forwarded as `" "` or an empty AND operand (#145).
+    // already was — never forwarded as `" "` or an empty AND operand (#145). A
+    // country upstream matches no study under (UAE, the United States, U.S.) is
+    // read as the name it does resolve, here so the query, the ranking, and the
+    // echo agree (#264).
     const location: UserLocation = {
-      country,
+      country: resolvableCountry(country),
       city: optionalLocationPart(input.location.city),
       state: optionalLocationPart(input.location.state),
     };
@@ -1146,7 +1154,8 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
     // form, so it must match that study's sites the same way (#155). A country
     // or US state synonym upstream resolves (USA, UK, WA) is compared as the
     // registry spelling it resolves to, so its sites rank as that spelling's
-    // do; the query and its echo keep the caller's spelling (#172).
+    // do; the query and its echo keep the caller's spelling wherever upstream
+    // resolves it (#172).
     const comparedCountry = registryCountry(queryTermContent(location.country));
     const inRequestedCountry = countryGate(comparedCountry);
     const gatedMatch: SiteMatchLocation = {

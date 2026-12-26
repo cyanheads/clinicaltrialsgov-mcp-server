@@ -38,7 +38,7 @@ export const OPERATOR_WORDS = new Set([...BRACKET_OPERATORS, ...JOINING_WORDS, '
 const VALUE_MODIFIERS = new Set(['EXPANSION', 'EXPAND', 'COVERAGE', 'COVER', 'TILT']);
 
 /** A word outside quotes and brackets that is not an operator's name before its `[…]`. */
-interface BareWord {
+export interface BareWord {
   /** The `AREA[]` field it is a value of, directly or inside the field's group. */
   field: string | undefined;
   kind: 'word';
@@ -47,7 +47,7 @@ interface BareWord {
 }
 
 /** A quoted phrase outside brackets. */
-interface QuotedPhrase {
+export interface QuotedPhrase {
   /** The `AREA[]` field it is a value of, directly or inside the field's group. */
   field: string | undefined;
   kind: 'phrase';
@@ -92,7 +92,7 @@ const TOKEN =
  * upstream reads the `ALL` of `AREA[Sex]FEMALE ALL` as a term of its own.
  * Linear in the length of the text.
  */
-function* readSyntax(expression: string): Generator<SyntaxPart> {
+export function* readSyntax(expression: string): Generator<SyntaxPart> {
   /** For each open `(`, the field its operands are values of. */
   const groups: (string | undefined)[] = [];
   /** The field named last, until its value is read. */

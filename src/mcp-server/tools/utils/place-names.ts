@@ -1,7 +1,8 @@
 /**
- * @fileoverview Place-name folding, and the registry spellings of the country
- * and US state synonyms ClinicalTrials.gov resolves, for ranking a study's sites
- * against a requested location.
+ * @fileoverview What place names mean to ClinicalTrials.gov: their folding, the
+ * registry spellings of the country and US state synonyms it resolves, for
+ * ranking a study's sites against a requested location, and the spellings of a
+ * country its country field does not resolve or reads as another place.
  * @module mcp-server/tools/utils/place-names
  */
 
@@ -118,6 +119,47 @@ const US_STATE_ABBREVIATIONS: Record<string, string> = {
   DC: 'District of Columbia',
 };
 
+/**
+ * Spellings of a country that `AREA[LocationCountry]` was measured to match no
+ * study under (#264), by a name it resolves. Keyed with periods and spaces gone,
+ * so `U.A.E.` and `P. R. China` reach their rows.
+ */
+const UNRESOLVED_COUNTRY_NAMES: Record<string, readonly string[]> = {
+  'United Arab Emirates': ['UAE'],
+  'Saudi Arabia': ['KSA'],
+  China: ['PRC', 'PR China', 'Peoples Republic of China', 'Mainland China'],
+  'South Korea': ['ROK', 'S Korea'],
+  'South Africa': ['RSA'],
+  'Democratic Republic of the Congo': ['DRC'],
+  Turkey: ['Turkiye'],
+};
+
+/**
+ * The codes of the Canadian provinces and territories and the Australian states.
+ * `NL`, `PE`, `SK`, and `SA` are country codes too, as US state codes are.
+ */
+const PROVINCE_CODES = 'AB BC MB NB NL NS NT NU ON PE QC SK YT NSW VIC QLD SA WA TAS ACT NT'.split(
+  ' ',
+);
+
+/**
+ * Names of part of a country that `AREA[LocationCountry]` reads as all of it:
+ * the parts of the United Kingdom, the West Bank as the Palestinian Territories,
+ * and Bohemia, a town in New York as well, as Czechia.
+ */
+const PARTS_READ_AS_WHOLE = [
+  'England',
+  'Scotland',
+  'Wales',
+  'Northern Ireland',
+  'North Ireland',
+  'West Bank',
+  'Bohemia',
+];
+
+/** Initials that name a country wherever they stand in a location. */
+const COUNTRY_INITIALS = new Set(['usa', 'us', 'uk', 'uae']);
+
 const COUNTRY_BY_KEY = new Map(
   Object.entries(COUNTRY_SYNONYMS).flatMap(([registry, synonyms]) =>
     synonyms.map((synonym) => [foldedKey(synonym), registry] as const),
@@ -129,6 +171,41 @@ const US_STATE_BY_KEY = new Map(
 );
 
 const UNITED_STATES_KEY = foldedKey('United States');
+
+/** A country name in lowercase without its periods and spaces, accents kept. */
+function compactKey(name: string): string {
+  return name.toLowerCase().replace(/[.\s]/g, '');
+}
+
+const RESOLVED_BY_COMPACT_KEY = new Map(
+  Object.entries(UNRESOLVED_COUNTRY_NAMES).flatMap(([resolved, names]) =>
+    names.map((name) => [compactKey(name), resolved] as const),
+  ),
+);
+
+/** The country names `AREA[LocationCountry]` was measured to resolve as written, in lowercase. */
+const RESOLVED_AS_WRITTEN = new Set(
+  [...Object.values(COUNTRY_SYNONYMS).flat(), 'The Bahamas', 'The Gambia'].map((name) =>
+    name.toLowerCase(),
+  ),
+);
+
+const PART_OF_COUNTRY_KEYS = new Set([
+  ...US_STATE_BY_KEY.keys(),
+  ...[...PROVINCE_CODES, ...PARTS_READ_AS_WHOLE].map(foldedKey),
+]);
+
+const REGION_NAMES = new Intl.DisplayNames(['en'], { type: 'region', fallback: 'none' });
+
+/** The English name of every country and territory that has a two-letter code, folded. */
+const ENGLISH_COUNTRY_KEYS = new Set(
+  Array.from({ length: 26 * 26 }, (_, i) =>
+    REGION_NAMES.of(String.fromCharCode(65 + Math.floor(i / 26), 65 + (i % 26))),
+  ).flatMap((name) => (name === undefined ? [] : [foldedKey(name)])),
+);
+
+/** A name written as initials with periods: `U.S.`, `U. S`. */
+const DOTTED_INITIALS = /^(?:\p{L}\.\s*)+\p{L}?$/u;
 
 /**
  * The registry's spelling of a requested country when it folds (`foldedWords`)
@@ -147,4 +224,71 @@ export function registryCountry(requested: string): string {
 export function registryState(requested: string, country: string): string {
   if (foldedKey(registryCountry(country)) !== UNITED_STATES_KEY) return requested;
   return US_STATE_BY_KEY.get(foldedKey(requested)) ?? requested;
+}
+
+/** `the` before a country's name, or after its comma as in `Netherlands, The`. */
+const ARTICLE = /^\s*the\s+(?=\S)|(?<=\S)\s?,\s*the\s*$/i;
+
+/**
+ * A spelling of a requested country that `AREA[LocationCountry]` resolves, for
+ * one it matches no study under: `UAE`, `the United States`, `U.S.` (#264). Any
+ * other name is returned as given.
+ */
+export function resolvableCountry(requested: string): string {
+  if (RESOLVED_AS_WRITTEN.has(requested.trim().toLowerCase())) return requested;
+  const name = requested.replace(ARTICLE, '');
+  const resolved = RESOLVED_BY_COMPACT_KEY.get(compactKey(name));
+  if (resolved !== undefined) return resolved;
+  return DOTTED_INITIALS.test(name.trim()) ? name.replace(/[.\s]/g, '') : name;
+}
+
+/**
+ * The value to search `AREA[LocationCountry]` for when a caller names a place
+ * that may be a country: `resolvableCountry`'s spelling, without the accents the
+ * field does not fold (`México` matches no study there). A name that is no
+ * country keeps its accents, so an unaccented spelling of a city never appears
+ * in a query that did not search the city by it.
+ */
+export function countryFieldValue(place: string): string {
+  const name = resolvableCountry(place);
+  const plain = unaccentLatin(name);
+  if (plain === name) return name;
+  return isCountryName(plain) ? resolvableCountry(plain) : name;
+}
+
+/**
+ * Whether a place is a country's name in English, or a synonym this file holds.
+ * `Georgia` and `Holland` are, whatever else they name.
+ */
+export function isCountryName(place: string): boolean {
+  const key = foldedKey(place);
+  return COUNTRY_BY_KEY.has(key) || ENGLISH_COUNTRY_KEYS.has(key);
+}
+
+/**
+ * Whether a place is part of a country whose name or code
+ * `AREA[LocationCountry]` reads as a whole one: `CA` is Canada there, `DE`
+ * Germany, `Scotland` the United Kingdom.
+ */
+export function isPartOfCountry(place: string): boolean {
+  return PART_OF_COUNTRY_KEYS.has(foldedKey(place));
+}
+
+/** Whether a place is the United States, by any name for it that this file holds. */
+export function isUnitedStates(place: string): boolean {
+  return foldedKey(registryCountry(resolvableCountry(place))) === UNITED_STATES_KEY;
+}
+
+/** Whether a word is the initials of a country: `USA`, `U.K.`, `uae`. */
+export function isCountryInitials(word: string): boolean {
+  return COUNTRY_INITIALS.has(foldedKey(word));
+}
+
+/**
+ * Whether a place can only be a country, by its initials or by a synonym of more
+ * than one word (`Czech Republic`). `Holland` is a city in Michigan as well.
+ */
+export function isUnmistakableCountry(place: string): boolean {
+  const key = foldedKey(place);
+  return COUNTRY_INITIALS.has(key) || (key.includes(' ') && COUNTRY_BY_KEY.has(key));
 }

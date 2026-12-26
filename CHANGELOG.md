@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [2.12.3](changelog/2.12.x/2.12.3.md) — 2026-12-25
+
+Regular plural and shortened British prefix matching, curly double-quote and Côte d'Ivoire query handling, corrected sex zero-result guidance, and actionable RANGE[], age-unit, and date-format errors.
+
 ## [2.12.2](changelog/2.12.x/2.12.2.md) — 2026-12-22
 
 clinicaltrials_find_eligible returns only studies open to the patient's sex and takes a biomarker or treatment query, and clinicaltrials_search_studies serves up to 1,000 studies a page.

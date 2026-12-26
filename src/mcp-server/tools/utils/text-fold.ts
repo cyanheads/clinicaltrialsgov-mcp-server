@@ -176,14 +176,14 @@ const SIS_PLURAL = /(?:(?:[^o]o|[^e]e|y|sta|ecta|hala|ia|cla|cri|schi|sep)s|(?:s
 /** The plural of a noun in `-us` (5-character tail): `viruses`, `sinuses`, but not `causes` or `spouses`. */
 const US_PLURAL = /[^ao]uses$/;
 
-/** Plurals of words in `-ose` and `-use` that `SIS_PLURAL` or `US_PLURAL` would read as another noun. */
+/** Plurals of words in `-se` that `SIS_PLURAL` or `US_PLURAL` would read as another noun. */
 const SE_PLURALS = new Set([
   'abuses',
   'closes',
   'disuses',
   'doses',
+  'elastases',
   'excuses',
-  'fuses',
   'glucoses',
   'hoses',
   'misuses',

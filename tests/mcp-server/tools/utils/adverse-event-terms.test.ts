@@ -79,6 +79,12 @@ describe('eventTermMatcher (#251)', () => {
     ['haemolyses', 'Hemolysis'],
     ['overdoses', 'Accidental overdose'],
     ['viruses', 'Respiratory syncytial virus infection'],
+    ['elastases', 'Pancreatic elastase decreased'],
+    // A stem that ends in `s` is no plural, and still crosses the two spellings (#263).
+    ['hemolys', 'Intravascular haemolysis'],
+    ['haemolys', 'Hemolysis'],
+    ['paresthes', 'Paraesthesia oral'],
+    ['anaesthes', 'Anesthesia'],
     // British spelling combined with plural or multi-word (#257, #260).
     ['haemorrhages', 'gastric hemorrhage'],
     ['haemorrhages', 'Thalamus haemorrhage'],

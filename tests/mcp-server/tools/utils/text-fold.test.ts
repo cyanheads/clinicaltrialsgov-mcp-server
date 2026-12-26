@@ -183,6 +183,7 @@ describe('singularOf (#255, #260, #263)', () => {
     ['diseases', 'disease'],
     ['bases', 'base'],
     ['transaminases', 'transaminase'],
+    ['elastases', 'elastase'],
     ['releases', 'release'],
     ['exercises', 'exercise'],
     ['noises', 'noise'],

@@ -36,24 +36,24 @@ function americanSpelling(word: string): string {
 }
 
 /**
- * A word as the second spelling of a text holds it: singular, then American. The
- * plural goes first, since the British fold turns the `-ises` of `bruises` and
- * `crises` into an ending that is no plural.
+ * The three spellings a text and an entry are compared in, word by word:
+ *
+ * 1. As folded, with possessives joined on. The others alone would lose an entry
+ *    cut inside a digraph: `gastro` is in `gastroenteritis` but not in
+ *    `gastrenteritis`.
+ * 2. With possessives dropped and British spellings read as American. The third
+ *    alone would lose a stem that ends in `s`, which reads as a plural there:
+ *    `hemolys` for `Haemolysis` (#263).
+ * 3. The same with each plural folded to its singular. The plural goes first,
+ *    since the British fold turns the `-ises` of `bruises` and `crises` into an
+ *    ending that is no plural.
  */
-function normalizedWord({ base }: Word): string {
-  return americanSpelling(singularOf(base));
-}
-
-/**
- * The two spellings a text is compared in: as folded with possessives joined on,
- * then with possessives dropped, plurals folded to their singular, and British
- * spellings read as American. The first stays because the second alone
- * would lose an entry cut inside a digraph: `gastro` is in `gastroenteritis` but
- * not in `gastrenteritis`.
- */
-function spellingsOf(text: string): [asFolded: string, normalized: string] {
-  const words = wordsOf(text);
-  return [words.map((w) => w.full).join(' '), words.map(normalizedWord).join(' ')];
+function spellingsOf(words: Word[]): [asFolded: string[], american: string[], singular: string[]] {
+  return [
+    words.map(({ full }) => full),
+    words.map(({ base }) => americanSpelling(base)),
+    words.map(({ base }) => americanSpelling(singularOf(base))),
+  ];
 }
 
 /**
@@ -84,7 +84,7 @@ function needleOf(spelling: string, anchors: Anchors = {}): string {
 }
 
 /**
- * The two needles an entry is looked for as.
+ * What an entry is looked for as in each of a text's `spellingsOf`.
  *
  * A plural last word is looked for as its singular, which must then end a word:
  * `cysts` finds `Ovarian cyst` and not `Cystitis` (#263). The caller named a
@@ -93,37 +93,37 @@ function needleOf(spelling: string, anchors: Anchors = {}): string {
  *
  * When a possessive-stripped base longer than three characters shortens to three
  * under `americanSpelling` (`haem` → `hem`, `faec` → `fec`, `oede` → `ede`),
- * anchor that normalized spelling at word start only (` ${normalized}` for a
- * single word, or leading space on a multi-word entry such as `haem stroke`) so
- * it finds word-initial American events while blocking mid-word hits
- * (`Chemotherapy`, `Infection`, `Chem stroke`). Raw ≤ 3-char entries (`hem`,
- * `MI`), ≤ 3-char possessive bases (`ear's`), and forms shortened below three
- * (`aeoe` → `ee`) stay whole-word.
+ * anchor that spelling at word start only (a leading space, on a multi-word entry
+ * such as `haem stroke` as well) so it finds word-initial American events while
+ * blocking mid-word hits (`Chemotherapy`, `Infection`, `Chem stroke`). Raw
+ * ≤ 3-char entries (`hem`, `MI`), ≤ 3-char possessive bases (`ear's`), and forms
+ * shortened below three (`aeoe` → `ee`) stay whole-word.
  */
-function entryNeedles(entry: string): [asFolded: string, normalized: string] {
+function entryNeedles(entry: string): string[] {
   const words = wordsOf(entry);
-  const asFolded = words.map((w) => w.full).join(' ');
-  const normalizedWords = words.map(normalizedWord);
-  const normalized = normalizedWords.join(' ');
-  const firstShortened =
-    (words[0]?.base.length ?? 0) > WHOLE_WORD_MAX_CHARS &&
-    normalizedWords[0]?.length === WHOLE_WORD_MAX_CHARS;
+  const [asFolded, american, singular] = spellingsOf(words);
+  const needle = (spelling: string[], end: boolean) => {
+    const start =
+      (words[0]?.base.length ?? 0) > WHOLE_WORD_MAX_CHARS &&
+      spelling[0]?.length === WHOLE_WORD_MAX_CHARS;
+    const text = spelling.join(' ');
+    return start && !end && words.length === 1 ? ` ${text}` : needleOf(text, { start, end });
+  };
   const lastBase = words.at(-1)?.base ?? '';
-  const isPlural = singularOf(lastBase) !== lastBase;
-  if (words.length === 1 && firstShortened && !isPlural) {
-    return [needleOf(asFolded), ` ${normalized}`];
-  }
-  return [needleOf(asFolded), needleOf(normalized, { start: firstShortened, end: isPlural })];
+  return [
+    needleOf(asFolded.join(' ')),
+    needle(american, false),
+    needle(singular, singularOf(lastBase) !== lastBase),
+  ];
 }
 
 /**
  * A lookup from a registry text to the entries it contains, in the order given.
- * An entry matches in either spelling (as folded, or with plurals folded to
- * their singular and British spellings read as American), anywhere in the text;
- * a plural's singular must end a word there, and one whose spelling is three
- * characters or fewer must match whole words (except a longer British spelling
- * shortened to three, which matches word starts), and so must a first or last
- * word of one or two. Each entry has to pass `hasMatchableText`. Results are
+ * An entry matches in any of the three spellings (`spellingsOf`), anywhere in the
+ * text; a plural's singular must end a word there, and one whose spelling is
+ * three characters or fewer must match whole words (except a longer British
+ * spelling shortened to three, which matches word starts), and so must a first or
+ * last word of one or two. Each entry has to pass `hasMatchableText`. Results are
  * kept per text for the life of the matcher, since the studies of one call
  * repeat most terms.
  */
@@ -139,7 +139,7 @@ export function eventTermMatcher(
     if (text === undefined) return [];
     let matched = byText.get(text);
     if (matched === undefined) {
-      const haystacks = spellingsOf(text).map((s) => ` ${s} `);
+      const haystacks = spellingsOf(wordsOf(text)).map((words) => ` ${words.join(' ')} `);
       matched = needles
         .filter(({ spellings }) => spellings.some((s, i) => haystacks[i]?.includes(s)))
         .map(({ entry }) => entry);

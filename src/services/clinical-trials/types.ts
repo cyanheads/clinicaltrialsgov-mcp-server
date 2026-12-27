@@ -132,23 +132,7 @@ export interface RawStudyShape {
   };
   documentSection?: {
     largeDocumentModule?: {
-      largeDocs?: Array<{
-        date?: string;
-        /**
-         * Where the document can be retrieved. Constructed by this server from
-         * the CDN's observed layout — upstream returns no URL — and absent when
-         * the entry carries no `filename` to build one from.
-         */
-        downloadUrl?: string;
-        filename?: string;
-        hasIcf?: boolean;
-        hasProtocol?: boolean;
-        hasSap?: boolean;
-        label?: string;
-        size?: number;
-        typeAbbrev?: string;
-        uploadDate?: string;
-      }>;
+      largeDocs?: LargeDoc[];
       noSap?: boolean;
     };
   };
@@ -395,4 +379,32 @@ export interface FieldNode {
 export interface SearchAreaGroup {
   areas: Array<{ name: string }>;
   name: string;
+}
+
+/** A document as the record lists it: every field ClinicalTrials.gov gives. */
+export interface LargeDoc {
+  date?: string;
+  /**
+   * Where the document can be retrieved. Constructed by this server from
+   * the CDN's observed layout — upstream returns no URL — and absent when
+   * the entry carries no `filename` to build one from.
+   */
+  downloadUrl?: string;
+  filename?: string;
+  hasIcf?: boolean;
+  hasProtocol?: boolean;
+  hasSap?: boolean;
+  label?: string;
+  size?: number;
+  typeAbbrev?: string;
+  uploadDate?: string;
+}
+
+/** A document that has a file to read. */
+export type StudyDocument = LargeDoc & { downloadUrl: string; filename: string };
+
+/** A study's uploaded documents, under its current NCT ID. */
+export interface StudyDocuments {
+  documents: StudyDocument[];
+  nctId: string;
 }

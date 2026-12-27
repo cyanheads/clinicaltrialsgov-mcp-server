@@ -408,7 +408,7 @@ Study
 └── hasResults (boolean)
 ```
 
-\* `downloadUrl` is **not** part of the API response. The `LargeDoc` schema defines no URL field of any kind, so this server constructs one per document from the CDN's observed layout — `https://cdn.clinicaltrials.gov/large-docs/{XX}/{nctId}/{filename}`, where `{XX}` is the last two digits of the NCT number. Observed pattern, not a documented contract. See `design.md` § Tool Designs 5.
+\* `downloadUrl` is **not** part of the API response. The `LargeDoc` schema defines no URL field of any kind, so this server constructs one per document from the CDN's observed layout — `https://cdn.clinicaltrials.gov/large-docs/{XX}/{nctId}/{filename}`, where `{XX}` is the last two digits of the NCT number. Observed pattern, not a documented contract. A filename the CDN does not hold answers `404` with an HTML page, and the `http:` form of a URL redirects (`301`) to another host (observed 2026-12-27). See `design.md` § Tool Designs 5 and 8.
 
 ---
 

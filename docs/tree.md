@@ -1,6 +1,6 @@
 # clinicaltrialsgov-mcp-server - Directory Structure
 
-Generated on: 2026-12-26 13:33:59
+Generated on: 2026-12-27 19:17:37
 
 ```text
 clinicaltrialsgov-mcp-server/
@@ -148,7 +148,6 @@ clinicaltrialsgov-mcp-server/
 │   ├── lint-mcp.ts
 │   ├── lint-packaging.ts
 │   ├── list-skills.ts
-│   ├── prune-musl-packages.ts
 │   ├── release-github.ts
 │   └── tree.ts
 ├── skills/
@@ -172,6 +171,7 @@ clinicaltrialsgov-mcp-server/
 │   │       │   ├── get-field-definitions.tool.ts
 │   │       │   ├── get-field-values.tool.ts
 │   │       │   ├── get-study-count.tool.ts
+│   │       │   ├── get-study-document.tool.ts
 │   │       │   ├── get-study-results.tool.ts
 │   │       │   ├── get-study.tool.ts
 │   │       │   ├── index.ts
@@ -180,11 +180,20 @@ clinicaltrialsgov-mcp-server/
 │   │           ├── _schemas.ts
 │   │           ├── adverse-event-terms.ts
 │   │           ├── condition-match.ts
+│   │           ├── document-match.ts
+│   │           ├── document-search.ts
 │   │           ├── expression-syntax.ts
 │   │           ├── format-helpers.ts
 │   │           ├── geo-helpers.ts
+│   │           ├── location-and.ts
+│   │           ├── location-entries.ts
+│   │           ├── location-list.ts
+│   │           ├── location-or.ts
 │   │           ├── location-query.ts
+│   │           ├── location-region.ts
+│   │           ├── location-tokens.ts
 │   │           ├── markup-fields.ts
+│   │           ├── page-ranges.ts
 │   │           ├── place-names.ts
 │   │           ├── query-helpers.ts
 │   │           ├── query-text.ts
@@ -192,18 +201,29 @@ clinicaltrialsgov-mcp-server/
 │   │           ├── study-filters.ts
 │   │           └── text-fold.ts
 │   ├── services/
-│   │   └── clinical-trials/
-│   │       ├── clinical-trials-service.ts
-│   │       ├── document-url.ts
-│   │       ├── field-search.ts
-│   │       ├── geo-filter-message.ts
-│   │       └── types.ts
+│   │   ├── clinical-trials/
+│   │   │   ├── call-budget.ts
+│   │   │   ├── clinical-trials-service.ts
+│   │   │   ├── document-url.ts
+│   │   │   ├── field-search.ts
+│   │   │   ├── geo-filter-message.ts
+│   │   │   ├── query-bytes.ts
+│   │   │   ├── study-groups.ts
+│   │   │   ├── types.ts
+│   │   │   └── upstream-failures.ts
+│   │   └── study-documents/
+│   │       ├── page-text.ts
+│   │       ├── pdf-text.ts
+│   │       ├── pdf-worker.ts
+│   │       ├── study-document-service.ts
+│   │       └── symbol-font.ts
 │   └── index.ts
 ├── tests/
 │   ├── config/
 │   │   ├── server-config.test.ts
 │   │   └── unit-age-bounds.boot.test.ts
 │   ├── fixtures/
+│   │   ├── NCT02032680_Prot_SAP_000.pdf
 │   │   ├── nct03722472.json
 │   │   ├── nct06323538.json
 │   │   ├── nct07062965.json
@@ -214,7 +234,9 @@ clinicaltrialsgov-mcp-server/
 │   │   ├── cpu-timing.ts
 │   │   ├── format-parity.ts
 │   │   ├── nct-ids.ts
-│   │   └── plain-text.ts
+│   │   ├── pdf.ts
+│   │   ├── plain-text.ts
+│   │   └── threads.ts
 │   ├── mcp-server/
 │   │   ├── prompts/
 │   │   │   └── definitions/
@@ -230,6 +252,7 @@ clinicaltrialsgov-mcp-server/
 │   │       │   ├── get-field-definitions.tool.test.ts
 │   │       │   ├── get-field-values.tool.test.ts
 │   │       │   ├── get-study-count.tool.test.ts
+│   │       │   ├── get-study-document.tool.test.ts
 │   │       │   ├── get-study-results.tool.test.ts
 │   │       │   ├── get-study.tool.test.ts
 │   │       │   ├── search-studies.fuzz.test.ts
@@ -237,10 +260,13 @@ clinicaltrialsgov-mcp-server/
 │   │       ├── utils/
 │   │       │   ├── adverse-event-terms.test.ts
 │   │       │   ├── condition-match.test.ts
+│   │       │   ├── document-match.test.ts
+│   │       │   ├── document-search.test.ts
 │   │       │   ├── expression-syntax.test.ts
 │   │       │   ├── format-helpers.test.ts
 │   │       │   ├── geo-helpers.test.ts
 │   │       │   ├── location-query.test.ts
+│   │       │   ├── page-ranges.test.ts
 │   │       │   ├── place-names.test.ts
 │   │       │   ├── query-helpers.test.ts
 │   │       │   ├── query-text.test.ts
@@ -252,10 +278,16 @@ clinicaltrialsgov-mcp-server/
 │   ├── scripts/
 │   │   └── packaging-selectors.test.ts
 │   └── services/
-│       └── clinical-trials/
-│           ├── clinical-trials-service.test.ts
-│           ├── document-url.test.ts
-│           └── field-search.test.ts
+│       ├── clinical-trials/
+│       │   ├── clinical-trials-service.test.ts
+│       │   ├── document-url.test.ts
+│       │   ├── field-search.test.ts
+│       │   └── study-groups.test.ts
+│       └── study-documents/
+│           ├── page-text.test.ts
+│           ├── pdf-text.test.ts
+│           ├── study-document-service.test.ts
+│           └── symbol-font.test.ts
 ├── .dockerignore
 ├── .env.example
 ├── .gitattributes

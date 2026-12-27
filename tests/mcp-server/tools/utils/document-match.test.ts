@@ -200,13 +200,13 @@ it('names what a file holds, in one order', () => {
   expect(kindsOf(SAP)).toEqual(['sap']);
 });
 
-describe('cost', () => {
+describe('caller-sized text', () => {
   it.each<[string, (n: number) => string]>([
     ['the names of kinds', (n) => 'clinical study '.repeat(n / 15)],
     ['almost NCT IDs', (n) => 'NCT0000000'.repeat(n / 10)],
     ...LINE_BREAK_SHAPES,
   ])(
-    'stays linear over a request of %s',
+    'stays linear on a request of %s',
     (_name, shape) => {
       expectLinearGrowth(
         (request) => [

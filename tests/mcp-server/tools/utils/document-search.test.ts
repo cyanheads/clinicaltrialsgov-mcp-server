@@ -1,7 +1,7 @@
 /**
  * @fileoverview Tests for finding words in a PDF's text: what a term matches and
  * what it must not, the counts and pages of each term, the passages matches are
- * shown in, and the cost of the worst texts and terms.
+ * shown in, and growth no faster than the text or the term.
  * @module tests/mcp-server/tools/utils/document-search
  */
 
@@ -318,7 +318,7 @@ describe('counts and passages', () => {
   });
 });
 
-describe('cost', () => {
+describe('caller-sized text', () => {
   const search = (term: string) => (text: string) => searchPages([{ page: 1, text }], [term], 2);
   const texts: Array<[string, string, (n: number) => string]> = [
     ['one letter run', 'aaaa', (n) => 'a'.repeat(n)],
@@ -332,7 +332,7 @@ describe('cost', () => {
   ];
 
   it.each(texts)(
-    'stays linear over %s',
+    'stays linear on %s',
     (_name, term, shape) => {
       expectLinearGrowth(search(term), shape);
     },
@@ -343,7 +343,7 @@ describe('cost', () => {
     ['letters ending in a digit', (n) => `${'a'.repeat(n)}1`],
     ['a blank run', (n) => `a${' '.repeat(n)}b`],
   ])(
-    'stays linear over a term of %s',
+    'stays linear on a term of %s',
     (_name, shape) => {
       expectLinearGrowth((term) => [isSearchable(term), search(term)('a page')], shape);
     },

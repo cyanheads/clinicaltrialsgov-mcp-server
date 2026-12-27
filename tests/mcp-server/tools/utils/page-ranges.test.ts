@@ -10,7 +10,7 @@ import {
   pagesWithin,
   parsePageRanges,
 } from '@/mcp-server/tools/utils/page-ranges.js';
-import { cpuMicros, expectLinearGrowth } from '../../../helpers/cpu-timing.js';
+import { expectLinearGrowth } from '../../../helpers/cpu-timing.js';
 
 describe('parsePageRanges', () => {
   it.each([
@@ -80,7 +80,7 @@ describe('parsePageRanges', () => {
     expect(parsePageRanges(list)).toBeUndefined();
   });
 
-  it('stays linear over a number and a blank run that no range ends', () => {
+  it('stays linear on a number and a blank run that no range ends', () => {
     expectLinearGrowth(parsePageRanges, (n) => `1${' '.repeat(n)}x`);
   }, 0);
 });
@@ -102,12 +102,11 @@ describe('pagesWithin', () => {
     expect(pages(list, total)).toEqual({ pages: covered, pastEnd });
   });
 
-  it('walks a document once however many runs cover it', () => {
-    const ranges = parsePageRanges('1-900,'.repeat(20_000))!;
-
-    expect(pagesWithin(ranges, 900).pages).toHaveLength(900);
-    // One walk per run would be 18 million pages, over a second.
-    expect(cpuMicros(1, () => pagesWithin(ranges, 900))).toBeLessThan(200_000);
+  it('stays linear on runs that each cover the whole document', () => {
+    expectLinearGrowth(
+      (list) => pages(list, list.length),
+      (n) => `1-${n},`.repeat(n / 8),
+    );
   }, 0);
 });
 

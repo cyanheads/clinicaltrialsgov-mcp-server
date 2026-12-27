@@ -501,6 +501,18 @@ describe('time', () => {
     expect(await pending).toMatchObject(outOfTime);
   });
 
+  it('does not report the rate limit that ended an earlier read', async () => {
+    service = patient();
+    answer(serve('', { status: 429 }));
+    const earlier = failure(service.read(listed(), createMockContext()));
+    await vi.advanceTimersByTimeAsync(BUDGET_MS);
+    expect((await earlier).message).toBe('Rate limited by ClinicalTrials.gov after 2 retries');
+    mockFetch.mockImplementation(hang);
+    const pending = failure(service.read(listed(), createMockContext()));
+    await vi.advanceTimersByTimeAsync(BUDGET_MS);
+    expect(await pending).toMatchObject(outOfTime);
+  });
+
   it('ends a call while the file is being read, and the thread with it', async () => {
     answer(servePdf('text'));
     threads.code = 'for (;;) {}';
@@ -555,6 +567,18 @@ describe('the text kept between calls', () => {
     expect((await service.read(listed(other), createMockContext())).pages).toEqual(['second']);
     expect((await service.read(listed(), createMockContext())).pages).toEqual(['first']);
     expect(mockFetch).toHaveBeenCalledTimes(2);
+  });
+
+  it('makes room for a new one by dropping the one longest unused', async () => {
+    // Two texts of this length fit in the 32 MiB kept, and three do not.
+    threads.code = `require('node:worker_threads').parentPort.postMessage({
+      missingCharacterMaps: [], outline: [], pages: ['x'.repeat(6_000_000)],
+    });`;
+    answer(servePdf('text'));
+    const urlOf = (name: string) => `${HOST}/${name}.pdf`;
+    for (const name of ['a', 'b', 'a', 'c', 'a', 'b'])
+      await service.read(listed({ downloadUrl: urlOf(name) }), createMockContext());
+    expect(mockFetch.mock.calls.map(([url]) => url)).toEqual(['a', 'b', 'c', 'b'].map(urlOf));
   });
 });
 

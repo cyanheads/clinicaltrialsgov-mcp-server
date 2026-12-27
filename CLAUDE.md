@@ -1,10 +1,10 @@
 # Agent Protocol
 
 **Server:** clinicaltrialsgov-mcp-server
-**Version:** 2.12.4
-**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.27`
-**Engines:** Bun ≥1.4.4, Node ≥24.0.0
-**MCP SDK:** `@modelcontextprotocol/server` ^2.5.0
+**Version:** 2.13.0
+**Framework:** [@cyanheads/mcp-ts-core](https://www.npmjs.com/package/@cyanheads/mcp-ts-core) `^0.13.29`
+**Engines:** Bun ≥1.5.0, Node ≥24.0.0
+**MCP SDK:** `@modelcontextprotocol/server` ^2.6.0
 **Zod:** ^4.6.7
 
 > **Read the framework docs first:** `node_modules/@cyanheads/mcp-ts-core/CLAUDE.md` contains the full API reference — builders, Context, error codes, exports, patterns. This file covers server-specific conventions only.
@@ -22,16 +22,17 @@ MCP server wrapping the [ClinicalTrials.gov REST API v2](https://clinicaltrials.
 
 ## MCP Surface
 
-### Tools (7)
+### Tools (8)
 
 | Name                                   | Description                                                                         |
 | :------------------------------------- | :---------------------------------------------------------------------------------- |
 | `clinicaltrials_search_studies`        | Search studies with queries, filters, pagination, field selection. Primary tool.    |
 | `clinicaltrials_get_study_record`      | Single study by NCT ID. Tool equivalent of the resource for resource-unaware clients. |
+| `clinicaltrials_get_study_document`    | Read the text of a study's uploaded protocol, SAP, or consent form: outline, passages, or pages. |
 | `clinicaltrials_get_study_results`     | Extract outcomes, adverse events, participant flow, baseline for completed studies; name the result publications of studies without posted results. |
 | `clinicaltrials_get_field_values`      | Discover valid enum values for API fields with study counts.                        |
 | `clinicaltrials_get_field_definitions` | Browse the study data model field tree — piece names, types, nesting.               |
-| `clinicaltrials_get_study_count`       | Lightweight study count for a query (no data fetched).                              |
+| `clinicaltrials_get_study_count`       | Study count for a query and, with `groupBy`, the values its studies hold.           |
 | `clinicaltrials_find_eligible`         | Match patient demographics to recruiting trials, by place name or by distance from the patient (`location.near`). |
 
 ### Resources (1)
@@ -44,7 +45,7 @@ MCP server wrapping the [ClinicalTrials.gov REST API v2](https://clinicaltrials.
 
 | Name                      | Description                                                  |
 | :------------------------ | :----------------------------------------------------------- |
-| `analyze_trial_landscape` | Guides multi-step trend analysis using count + search tools. |
+| `analyze_trial_landscape` | Guides landscape analysis using grouped counts, search, and results. |
 
 ### Skills (1)
 
@@ -244,7 +245,7 @@ Never call `getServerConfig()` at module scope. Tool definitions import before `
 
 ### Session posture and shutdown
 
-`src/index.ts` declares `createApp({ sessionMode: 'stateless' })`, so every launch path — Docker, `bunx`, source — serves stateless HTTP unless `MCP_SESSION_MODE` overrides it. No tool calls `ctx.requestInput`, so nothing needs `stateful`. No service holds a watcher, socket, or ref'd timer, so there is no `teardown` hook; add one alongside `setup()` if that changes.
+`src/index.ts` declares `createApp({ sessionMode: 'stateless' })`, so every launch path — Docker, `bunx`, source — serves stateless HTTP unless `MCP_SESSION_MODE` overrides it. No tool calls `ctx.requestInput`, so nothing needs `stateful`. No service holds a watcher, socket, or ref'd timer, and a PDF's worker thread lives only during a read, so there is no `teardown` hook; add one alongside `setup()` if that changes.
 
 ---
 
@@ -254,7 +255,8 @@ Handlers receive a unified `ctx` object. Key properties:
 
 | Property        | Description                                                                                                                         |
 | :-------------- | :---------------------------------------------------------------------------------------------------------------------------------- |
-| `ctx.log`       | Request-scoped logger — `.debug()`, `.info()`, `.notice()`, `.warning()`, `.error()`. Auto-correlates requestId, traceId, tenantId. |
+| `ctx.log`       | Request-scoped logger — `.debug()`, `.info()`, `.notice()`, `.warning()`, `.error()`. Auto-correlates requestId, traceId, tenantId. Dual-sink: Pino **and** `notifications/message` to the client, so treat it as client-visible. |
+| `ctx.enrich`    | Success-path agent context (empty-result notices, query echo, pagination totals) — `ctx.enrich(...)` or `.notice()` / `.total()` / `.echo()` / `.truncated()`. Reaches `structuredContent` and `content[]`; lands only when the definition declares an `enrichment` block (no-op otherwise). |
 | `ctx.signal`    | `AbortSignal` for cancellation.                                                                                                     |
 | `ctx.requestId` | Request ID — the one every log record of the call carries and its error envelope returns as `data.requestId`.                       |
 
@@ -319,11 +321,21 @@ src/
   services/
     clinical-trials/
       clinical-trials-service.ts        # API client (init/accessor pattern)
-      types.ts                          # Study, PagedStudies, FieldValueStats, FieldNode types
+      types.ts                          # Study, PagedStudies, FieldValueStats, FieldNode, StudyDocument types
+      study-groups.ts                   # which fields groupBy takes, and the tally of one (get_study_count)
+      call-budget.ts                    # the one 50 s budget of a call, shared by both services
+      upstream-failures.ts              # what a retry may clear, and the typed error each failure ends in
+    study-documents/
+      study-document-service.ts         # fetches an uploaded PDF and keeps its text (init/accessor pattern)
+      pdf-text.ts                       # readPdf: a PDF's text layer, outline, and unreadable pages
+      pdf-worker.ts                     # the worker thread that runs pdf.js for one read
+      page-text.ts                      # cleans page text; textless, garbled, and contents pages
+      symbol-font.ts                    # Unicode for picture-font characters
   mcp-server/
     tools/definitions/
       search-studies.tool.ts            # clinicaltrials_search_studies
       get-study.tool.ts                 # clinicaltrials_get_study_record
+      get-study-document.tool.ts        # clinicaltrials_get_study_document
       get-study-results.tool.ts         # clinicaltrials_get_study_results
       get-field-values.tool.ts          # clinicaltrials_get_field_values
       get-field-definitions.tool.ts     # clinicaltrials_get_field_definitions
@@ -334,13 +346,22 @@ src/
       query-helpers.ts                  # toArray, buildAdvancedFilter shared helpers
       adverse-event-terms.ts            # adverseEventTerm matching (get_study_results)
       condition-match.ts                # conditionMatchScore (find_eligible ranking)
-      expression-syntax.ts              # Essie reading: operator words as text, AREA[Sex]ALL, impossible RANGE[] dates
+      expression-syntax.ts              # Essie reading: operator words as text, AREA[Sex]ALL, commas between phrases and groups, impossible RANGE[] dates
+      document-match.ts                 # which uploaded document a caller means (get_study_document)
+      document-search.ts                # searchPages: find terms in a PDF's pages
+      page-ranges.ts                    # page lists as a caller writes them and an answer lists them
       markup-fields.ts                  # MARKUP_FIELDS: record paths the registry serves as Markdown
       query-text.ts                     # toIndexedText, date rejection, accent and NCT-ID-only notices, condition spellings
       text-fold.ts                      # unaccentLatin, wordsOf (shared by place, condition, and event matching)
       format-helpers.ts                 # oneLine, inlineText, inlineUrl, proseText, formatSearchCriteria, formatEchoValue, formatRemainingStudyFields, contactLine, contactPhone, countLabel, formatReferenceLines
       place-names.ts                    # country / US state synonyms -> registry spelling (find_eligible ranking), and country names the country field misses or widens
-      location-query.ts                 # withCountryField: a plain locationQuery also searches AREA[LocationCountry]
+      location-query.ts                 # withCountryField: the search a plain locationQuery is sent as
+      location-tokens.ts                # a location's words, commas, operators, and places
+      location-and.ts                   # what an `and`, `;`, or `in` between places joins
+      location-or.ts                    # whether an OR joins alternatives or is Oregon
+      location-entries.ts               # one list's entries, with what each name can stand for
+      location-region.ts                # the country and state a list ends in
+      location-list.ts                  # the search for one list: places held to a region, or each at any site
       geo-helpers.ts                    # haversineMi, sitesByDistance (within-radius site pass), nearGeoFilter, plainDecimal, MAX_RADIUS / capGeoFilterRadius (radius cap, 12,451 mi / 20,039 km), geoFilter normalization, parsing, and rejection
       study-filters.ts                  # applyFilters (location/outcome/reference caps, nearLocation), summarizeResults
       recovery-hints.ts                 # RECOVERY_HINTS shared across tool error contracts
@@ -438,7 +459,7 @@ When you complete a skill's checklist, check the boxes and add a completion time
 | `bun run devcheck`        | Lint + format + typecheck + security + changelog sync         |
 | `bun run typecheck`       | Typecheck only (`tsc --noEmit`)                               |
 | `bun run lint:mcp`        | Run the MCP definition linter standalone (rule catalog: `api-linter` skill) |
-| `bun run lint:packaging`  | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree (run by devcheck) |
+| `bun run lint:packaging`  | Packaging surface checks — `package.json` `author`, `server.json`/`manifest.json` env-var parity, `.mcpbignore` coverage, plugin manifests, the published `skills/` tree, one `@opentelemetry/api` version for the framework and the OTel SDK (run by devcheck) |
 | `bun run list-skills`     | Print the skill registry                                      |
 | `bun run tree`            | Generate directory structure doc                              |
 | `bun run format`          | Auto-fix formatting (safe fixes only)                         |
@@ -490,6 +511,8 @@ security: false                            # optional — true ONLY for a source
 
 **Section order:** the Keep a Changelog sequence — Added, Changed, Deprecated, Removed, Fixed, Security — then `Dependencies` last. Include only sections with entries — don't ship empty headers.
 
+**Tag annotations** render as GitHub Release bodies via `--notes-from-tag`. They must be structured markdown — never a flat comma-separated string. Subject omits the version number (GitHub prepends it). See `changelog/template.md` for the full format reference.
+
 ---
 
 ## Publishing
@@ -503,6 +526,8 @@ bun publish --access public
 
 docker buildx build --platform linux/amd64,linux/arm64 \
   --build-arg APP_VERSION=<version> \
+  --build-arg BUILD_DATE=<RFC 3339 time> \
+  --build-arg VCS_REF=<commit SHA> \
   -t ghcr.io/cyanheads/clinicaltrialsgov-mcp-server:<version> \
   -t ghcr.io/cyanheads/clinicaltrialsgov-mcp-server:latest \
   --push .
@@ -541,7 +566,7 @@ import { getServerConfig } from "@/config/server-config.js";
 ## Checklist
 
 - [ ] Zod schemas: all fields have `.describe()`, only JSON-Schema-serializable types (no `z.custom()`, `z.date()`, `z.bigint()`, `z.symbol()`, `z.void()`, `z.map()`, `z.set()`, `z.function()`, `z.nan()`; no `.transform()` in `output`, though one in `input` lists as its input type)
-- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). When regex/length constraints matter, use `z.union([z.literal(''), z.string().regex(...).describe(...)])` — literal variants are exempt from `describe-on-fields`.
+- [ ] Optional nested objects: handler guards for empty inner values from form-based clients (`if (input.obj?.field && ...)`, not just `if (input.obj)`). Declare regex, length, and enum constraints plainly: every tool here is `readOnlyHint: true`, so the framework reads a `''` an optional field refuses as unset. Where unset would widen the answer to every study (`clinicaltrials_search_studies` `nctIds`), the field takes the `''` itself in a `z.preprocess` and the handler answers `blank_value`.
 - [ ] JSDoc `@fileoverview` + `@module` on every file
 - [ ] `ctx.log` for request-scoped logging, no `console` calls
 - [ ] Handlers throw on failure — error factories or plain `Error`, no try/catch

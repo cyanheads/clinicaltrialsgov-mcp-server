@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [2.13.0](changelog/2.13.x/2.13.0.md) — 2026-12-27
+
+A new tool reads the text of a study's protocol, analysis plan, or consent PDF, groupBy ranks sponsors, countries, or years for a query, and locationQuery holds a city to its country.
+
 ## [2.12.4](changelog/2.12.x/2.12.4.md) — 2026-12-26
 
 locationQuery finds a country by its other names and codes, Portland, OR no longer fails to parse, and a plural adverseEventTerm has to end at a word's edge.

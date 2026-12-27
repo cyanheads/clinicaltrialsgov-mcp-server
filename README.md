@@ -1,13 +1,13 @@
 <div align="center">
   <h1>clinicaltrialsgov-mcp-server</h1>
-  <p><b>Search ClinicalTrials.gov trials, retrieve study details and results, and match patients to candidate trials via MCP. STDIO or Streamable HTTP.</b>
-  <div>7 Tools • 1 Resource • 1 Prompt • 1 Skill</div>
+  <p><b>Search ClinicalTrials.gov trials, retrieve study details, results, and protocol text, and match patients to candidate trials via MCP. STDIO or Streamable HTTP.</b>
+  <div>8 Tools • 1 Resource • 1 Prompt • 1 Skill</div>
   </p>
 </div>
 
 <div align="center">
 
-[![Version](https://img.shields.io/badge/Version-2.12.4-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/clinicaltrialsgov-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.5.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/clinicaltrialsgov-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/clinicaltrialsgov-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.4.4-blueviolet.svg?style=flat-square)](https://bun.sh/)
+[![Version](https://img.shields.io/badge/Version-2.13.0-blue.svg?style=flat-square)](./CHANGELOG.md) [![License](https://img.shields.io/badge/License-Apache%202.0-orange.svg?style=flat-square)](./LICENSE) [![Docker](https://img.shields.io/badge/Docker-ghcr.io-2496ED?style=flat-square&logo=docker&logoColor=white)](https://github.com/users/cyanheads/packages/container/package/clinicaltrialsgov-mcp-server) [![MCP SDK](https://img.shields.io/badge/MCP%20SDK-^2.6.0-green.svg?style=flat-square)](https://modelcontextprotocol.io/) [![npm](https://img.shields.io/npm/v/clinicaltrialsgov-mcp-server?style=flat-square&logo=npm&logoColor=white)](https://www.npmjs.com/package/clinicaltrialsgov-mcp-server) [![TypeScript](https://img.shields.io/badge/TypeScript-^7.1.2-3178C6.svg?style=flat-square)](https://www.typescriptlang.org/) [![Bun](https://img.shields.io/badge/Bun-v1.5.0-blueviolet.svg?style=flat-square)](https://bun.sh/)
 
 </div>
 
@@ -29,7 +29,7 @@
 
 ## Overview
 
-Search 600K+ studies on [ClinicalTrials.gov](https://clinicaltrials.gov/), the US National Library of Medicine's trial registry. Fetch full study records and posted results, discover fields and valid values, and match a patient's profile to recruiting trials. No API key required.
+Search 600K+ studies on [ClinicalTrials.gov](https://clinicaltrials.gov/), the US National Library of Medicine's trial registry. Fetch full study records and posted results, read uploaded protocols, statistical analysis plans, and consent forms, discover fields and valid values, and match a patient's profile to recruiting trials. No API key required.
 
 ### Tools
 
@@ -37,7 +37,8 @@ Search 600K+ studies on [ClinicalTrials.gov](https://clinicaltrials.gov/), the U
 |:---|:---|
 | `clinicaltrials_search_studies` | Search studies with full-text and field-specific queries, status/phase/geographic filters, pagination, sorting, and field selection |
 | `clinicaltrials_get_study_record` | Fetch a single study by NCT ID — full protocol record with optional location/outcome/reference caps |
-| `clinicaltrials_get_study_count` | Fast total study count for a query, without fetching data |
+| `clinicaltrials_get_study_document` | Read the text of a study's uploaded protocol, statistical analysis plan, or consent form: its outline, the passages holding given words, or whole pages |
+| `clinicaltrials_get_study_count` | Study count for a query, and with `groupBy` the top sponsors, countries, years, or other values among its studies |
 | `clinicaltrials_get_field_values` | Discover valid values for API fields, with per-value study counts |
 | `clinicaltrials_get_field_definitions` | Resolve valid field names — keyword search over names, titles, and descriptions, path drill-down, or top-level overview |
 | `clinicaltrials_get_study_results` | Fetch posted results — outcomes, adverse events, participant flow, baseline — for completed studies; a study without posted results is answered with the journal articles its record lists as reporting them |
@@ -59,7 +60,7 @@ Search 600K+ studies on [ClinicalTrials.gov](https://clinicaltrials.gov/), the U
 
 | Skill | Description |
 |:---|:---|
-| [`clinicaltrialsgov-guide`](./skills/clinicaltrialsgov-guide/SKILL.md) | Gates and query syntax the tool descriptions don't carry: study versus site recruiting status, overlapping phase counts, `RANGE` and `MISSING` with partial dates and open-ended age limits, the status vocabulary, and reading posted results |
+| [`clinicaltrialsgov-guide`](./skills/clinicaltrialsgov-guide/SKILL.md) | Gates and query syntax the tool descriptions don't carry: study versus site recruiting status, overlapping phase counts, `RANGE` and `MISSING` with partial dates and open-ended age limits, grouped counts, searching scanned or unreadable document pages, the status vocabulary, and reading posted results |
 
 Plugin installs load it from `skills/`; MCP clients that support the Skills extension read it as `skill://clinicaltrialsgov-guide/SKILL.md`. It also ships in the npm package and Docker image.
 
@@ -69,7 +70,8 @@ Plugin installs load it from `skills/`; MCP clients that support the Skills exte
 
 - Free-text `query` plus field-specific `conditionQuery` / `interventionQuery` / `locationQuery` / `sponsorQuery` / `titleQuery` / `outcomeQuery`, `statusFilter` / `phaseFilter` enums (case and spacing variants, registry labels, and comma- or pipe-joined lists accepted), `advancedFilter` (`AREA[FieldName]value` / `RANGE[min, max]`), and `geoFilter` (`distance(lat,lon,radius)` with a `mi`/`km` suffix, numbers in plain decimal digits; spaces, letter case, and spelled-out units are accepted; a radius past 12,451 mi / 20,039 km is sent at that cap, which reaches the same sites); `pageSize` (default 10, no upper bound; above the server's per-page cap, 1,000 by default, a page is served at the cap with `truncated` / `shown` / `cap`), `pageToken` cursor, `sort` on up to 2 date or numeric fields (or `@relevance`)
 - The `fields` named set the page cap, and a list takes the lowest one any of its names earns. `ResultsSection`, a module or group under it (`OutcomeMeasuresModule`, `AdverseEventsModule`), or a list the field metadata cannot check: 10 studies. A results leaf under two or more repeated groups: 10. `ProtocolSection`: 75. Any other module or group (`StatusModule`), a study-site leaf (`LocationCity`), a planned-outcome leaf (`PrimaryOutcomeMeasure`), a reference leaf (`ReferencePMID`), or a results leaf: 200. Everything else: the server's cap, which also applies wherever it is lower. The same `truncated` / `shown` / `cap` and a `notice` disclose a cut page
-- Each query and filter parameter also accepts its ClinicalTrials.gov REST name (`query.cond` or `query_cond`, `filter.overallStatus`, `filter.geo`, …), and `condition`, `intervention`, `sponsor`, `phase`, `limit`, and `max_results` work as aliases too
+- Each query and filter parameter also accepts its ClinicalTrials.gov REST name (`query.cond` or `query_cond`, `filter.overallStatus`, `filter.geo`, …), and `condition`, `intervention`, `sponsor`, `phase`, `status`, `location`, `title`, `outcome`, `limit`, and `max_results` work as aliases too
+- A plain `locationQuery` also searches the country field, so `USA`, `UK`, or `Czech Republic` find the country. In a comma-separated list ending in a country, state, or province (`Boston, USA`), each other place has to match at a site there; `AND`, `OR`, `NOT`, and parentheses join lists (`Boston, USA OR Toronto, Canada`)
 - Returns a compact index by default (`nctId`, `briefTitle`, `overallStatus`, `phases`, `enrollmentCount`, `hasResults`, …). Use `fields` with PascalCase pieces or full metadata paths for full values. Requested ZIP codes and contacts appear under their own site. If the query and filters leave no room in the request for the index's field list, the search reads whole records, at most 200 a page
 - `nctIds` (up to 1000 entries, repeats collapsed) is served up to what fits one ClinicalTrials.gov request beside the other parameters — about 545 IDs on their own — with the rest returned unqueried in `deferredNctIds`, the same on every page of a walk
 - A previous (alias) ID in `nctIds` finds its current study, which carries `requestedAliases` and `canonicalNctId`; a first page holding every match lists the IDs no study answers to in `unmatchedNctIds`, and a `notice` says when the page cannot settle them
@@ -85,10 +87,22 @@ Plugin installs load it from `skills/`; MCP clients that support the Skills exte
 
 ---
 
+### `clinicaltrials_get_study_document` <sub>tool</sub>
+
+- `nctId` and optionally `document` (`protocol`, `sap`, `icf`, or a filename such as `Prot_000.pdf`; omitted, the study's only document, or its only protocol). With neither `find` nor `pages`, the answer is the page count and the PDF's outline, or the pages of its printed table of contents when it has no bookmarks
+- `find` (one phrase or a list; an entry is never split) returns the passages holding any entry, with a match count per entry, paged by `limit` (default 20, no upper bound) / `offset` / `nextOffset` with `contextLines` (default 2) around each match. Case, accents, spaces, line breaks, hyphens, and quote style are ignored, numbers match whole, and there is no synonym lookup
+- `pages` (`"82"`, `"82-84"`, `"82-84, 90"`; positions in the PDF from 1) returns those pages whole, or with `find` limits the search to them
+- Every answer names the file read, its upload date and `downloadUrl`, and the study's `otherDocuments`. Pages with little or no text (scans, figures) and pages with letters that cannot be read are listed in `pagesWithoutText` / `garbledPages`, so an empty `find` over them does not mean the term is absent; text inside a picture on any other page is not read either. No OCR; table cells come row by row without their columns
+- The text is the sponsor's own, from the PDF ClinicalTrials.gov serves; the registry's [terms](https://clinicaltrials.gov/about-site/terms-conditions) ask for attribution and the date, and some documents carry third-party copyright. Files up to 64 MiB are read
+- Typed errors: `blank_value`, `pages_invalid`, `study_not_found`, `no_documents`, `document_not_found`, `document_ambiguous`, `document_unavailable`, `document_unreadable`, `document_too_large`, `rate_limited`, `request_queue_full`, `retry_deadline_exceeded`, `upstream_timeout`, `upstream_unavailable`, `upstream_rejected`
+
+---
+
 ### `clinicaltrials_get_study_count` <sub>tool</sub>
 
-- Same query and filter surface as `clinicaltrials_search_studies`, returning only `totalCount` — no study data fetched
-- Typed errors: `blank_value`, `field_invalid`, `enum_invalid`, `query_parse_error`, `geo_invalid`, `request_too_long`, `rate_limited`, `request_queue_full`, `retry_deadline_exceeded`, `upstream_timeout`, `upstream_unavailable`, `upstream_rejected`
+- Same query and filter surface as `clinicaltrials_search_studies`; without `groupBy` it returns only `totalCount`, with no study data fetched
+- `groupBy` (up to 5 fields, such as `LeadSponsorName`, `LocationCountry`, `StartDate` by year, `Phase`, or `ConditionMeshTerm`) reads every matching study, up to 20,000 holding up to 300,000 distinct values, and ranks each field's values by study count; `groupLimit` (default 25, no upper bound) sets how many are listed, with `distinctValues`, `otherCount`, and `missingCount` for the rest. Free text, numbers, NCT IDs, and coordinates cannot be grouped. Counts of a repeated field (`multiValued`) can sum above `totalCount`, and a site field counts every site of a matching study
+- Typed errors: `blank_value`, `field_invalid`, `enum_invalid`, `query_parse_error`, `geo_invalid`, `request_too_long`, `cohort_too_large`, `cohort_changed`, `rate_limited`, `request_queue_full`, `retry_deadline_exceeded`, `upstream_timeout`, `upstream_unavailable`, `upstream_rejected`
 
 ---
 
@@ -140,7 +154,7 @@ Plugin installs load it from `skills/`; MCP clients that support the Skills exte
 ### `analyze_trial_landscape` <sub>prompt</sub>
 
 - Arguments: `topic` required; `focusAreas` (comma-separated) optional
-- Returns one user message pointing the agent at the count, search, field-discovery, and results tools for a data-driven landscape analysis
+- Returns one user message pointing the agent at the count (grouped with `groupBy`), search, field-discovery, and results tools for a data-driven landscape analysis
 
 ## Features
 
@@ -151,7 +165,7 @@ ClinicalTrials.gov-specific:
 - Type-safe client for the [ClinicalTrials.gov REST API v2](https://clinicaltrials.gov/data-api/api) — public, no authentication or API keys required
 - Serialized request queue enforcing ClinicalTrials.gov's ~1 req/sec rate limit, with retry and exponential backoff on 408, 429, 500, 502, 503, and 504 responses, dropped or timed-out connections, an attempt's own timeout, and 200 bodies that are not the JSON the route serves (an HTML page, unparseable text, the wrong shape), all inside one 50-second budget per tool call or resource read — a hung upstream ends the call with a typed `retry_deadline_exceeded` error before an MCP client's 60-second request timeout. A request whose turn cannot come at least half a second before its call's budget ends is refused at once, unsent: as `request_queue_full` with the seconds to wait in `retryAfter` when others are waiting ahead, otherwise as `retry_deadline_exceeded`; a retry refused that way ends with the reason of the attempt before it. Any other status (the 400, 404, and 414 it translates itself aside), and a refused or unresolvable connection, is sent once and ends as `upstream_unavailable` (5xx other than 501, connection failures) or `upstream_rejected` (501, 3xx, other 4xx, an HTML page in place of the API's own 404), each with a reason code and no upstream body
 - Auto-corrects field names passed to `fields`/`sort` (case, whitespace, legacy aliases like `RecruitmentStatus` → `OverallStatus`, a full path such as `protocolSection.statusModule.overallStatus` → `OverallStatus` in `fields`, a bare `relevance` → `@relevance` in `sort`) and the case of `AREA[…]` field names in `advancedFilter` and the query parameters (`AREA[overallstatus]` → `AREA[OverallStatus]`), index-only pieces and search areas included (`AREA[numlocations]`, `AREA[conditionsearch]`; `sort` takes the index-only counts such as `NumLocations` too; `clinicaltrials_get_field_values` also folds record alt names and index-only pieces, `overall-status` → `OverallStatus` and `numlocations` → `NumLocations`), and logs each correction
-- Reads query text as ClinicalTrials.gov indexes it (curly apostrophes, closed curly double quotes, invisible characters), refuses a `RANGE[]` with a blank side or a date no calendar has, and says when an accented word was searched in one spelling only or when bare NCT IDs made the registry ignore the other filters
+- Reads query text as ClinicalTrials.gov indexes it (curly apostrophes, closed curly double quotes, invisible characters), sends a comma between two quoted phrases or groups as `AND` (the registry matches nothing across it), refuses a `RANGE[]` with a blank side or a date no calendar has, and says when an accented word was searched in one spelling only or when bare NCT IDs made the registry ignore the other filters
 - Geographic proximity search (`geoFilter` on search and count, `location.near` on eligibility) and nearest-site re-ranking, with no geocoding dependency
 - Excludes the "unknown" enrollment sentinel (`99999999`) from searches and counts by default; `includeUnknownEnrollment` brings it back
 
@@ -240,7 +254,7 @@ MCP_TRANSPORT_TYPE=http MCP_HTTP_PORT=3010 bun run start:http
 
 ### Prerequisites
 
-- [Bun v1.4.4](https://bun.sh/) or higher (or Node.js v24+).
+- [Bun v1.5.0](https://bun.sh/) or higher (or Node.js v24+).
 
 ### Installation
 
@@ -329,12 +343,13 @@ The Dockerfile defaults to HTTP transport, stateless session mode, and logs to `
 
 | Directory | Purpose |
 |:---|:---|
-| `src/index.ts` | `createApp()` entry point — registers tools/resources/prompts/skills and inits the ClinicalTrials.gov service. |
+| `src/index.ts` | `createApp()` entry point — registers tools/resources/prompts/skills and inits the ClinicalTrials.gov and study document services. |
 | `src/config` | Server-specific environment variable parsing and validation with Zod. |
 | `src/mcp-server/tools` | Tool definitions (`*.tool.ts`). |
 | `src/mcp-server/resources` | Resource definitions (`*.resource.ts`). |
 | `src/mcp-server/prompts` | Prompt definitions (`*.prompt.ts`). |
-| `src/services/clinical-trials` | ClinicalTrials.gov REST API v2 client — retry, rate limiting, field search, types. |
+| `src/services/clinical-trials` | ClinicalTrials.gov REST API v2 client — retry, rate limiting, field search, grouped counts, types. |
+| `src/services/study-documents` | Fetches uploaded study PDFs from the ClinicalTrials.gov file server and reads their text. |
 | `skills/` | The published `clinicaltrialsgov-guide` skill for agents calling the tools. |
 | `tests/` | Unit and integration tests. |
 

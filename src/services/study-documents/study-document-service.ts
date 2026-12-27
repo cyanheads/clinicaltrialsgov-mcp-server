@@ -37,10 +37,7 @@ const MAX_DOCUMENT_MIB = 64;
 const MAX_DOCUMENT_BYTES = MAX_DOCUMENT_MIB * 1024 * 1024;
 /** Files fetched and read at once, whoever asked: each holds its bytes and a thread until it is read. */
 const MAX_CONCURRENT_READS = 2;
-/**
- * Text kept between calls. The longest document measured is 0.7 M characters, 1.4 MB
- * at most, so this holds twenty such documents, or several hundred of the usual length.
- */
+/** Text kept between calls: twenty documents as long as the longest measured, or several hundred of the usual length. */
 const CACHE_BYTES = 32 * 1024 * 1024;
 /** How long text is kept: the file server's own `max-age`. */
 const CACHE_TTL_MS = 60 * 60 * 1000;

@@ -48,9 +48,9 @@ const ACCENTS = /[\u0300-\u0337\u0339-\u036f\u0591-\u05c7\u064b-\u065f\u0670]/g;
 const JOINED_SCRIPT =
   /[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Thai}\p{Script=Lao}\p{Script=Khmer}\p{Script=Myanmar}\p{Script=Hangul}\p{Script=Hebrew}\p{Script=Arabic}]/u;
 /**
- * Letters in a row past which a run is several words the PDF prints without
- * spaces (`thesamplesizeforthestudyis`), so a match may start inside it. The
- * longest single words of protocols stop short of it.
+ * Letters in a row from which a run is read as several words the PDF prints without
+ * spaces (`thesamplesizeforthestudyis`), so a match may start inside it. A few single
+ * words are as long (`esophagogastroduodenoscopy`), and are matched inside as well.
  */
 const RUN_TOGETHER_CHARS = 22;
 /**
@@ -251,7 +251,7 @@ export function isSearchable(term: string): boolean {
   return /[\p{L}\p{N}]/u.test(foldText(term, false).text);
 }
 
-/** Whether the letters around `index` run on past any single word. Looks no further than that in either direction. */
+/** Whether RUN_TOGETHER_CHARS letters or more run on around `index`. Looks no further than that in either direction. */
 function isRunTogether(source: string, index: number): boolean {
   let start = index;
   let end = index;

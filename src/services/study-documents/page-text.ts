@@ -40,8 +40,8 @@ const CONTENTS_LINE = /(?:\.\s?){4,}\s*(?:\d\s?){1,4}$/;
 /**
  * A page's text as both output channels can carry it: line breaks as `\n`,
  * picture-font characters decoded, and U+FFFD for a character no letter was found
- * for, which JSON and Markdown would each write their own way. Blank lines and
- * spaces around the text are dropped.
+ * for, which JSON and Markdown would each write their own way. Blank lines before
+ * the text and all space after it are dropped; the first line keeps its indent.
  */
 export function cleanText(raw: string): string {
   return decodeSymbolFont(raw.replace(/\r\n?/g, '\n'))

@@ -29,11 +29,18 @@ const MAX_TEXT_CHARS = 1000;
 const MAX_PASSES = 3;
 
 /**
- * The encoded bytes the query texts may fill together. The registry answers a
- * request line of 8,177 bytes, and what else a search can carry (the field list,
- * the status, phase, and distance filters, paging) needs the rest.
+ * The encoded bytes the query texts and a caller's `fields` may fill together. The
+ * registry answers a request line of 8,177 bytes, and what else a search can carry
+ * (the index's own fields, the status, phase, and distance filters, paging) needs
+ * the rest.
  */
 const MAX_QUERY_BYTES = 6600;
+
+/**
+ * The encoded bytes a location may fill however much the others take. A short one is
+ * then always looked up: as text alone, `USA` finds under 1% of the country's studies.
+ */
+const MIN_LOCATION_BYTES = 400;
 
 /** A comma-separated list of places. */
 interface PlaceList {
@@ -194,12 +201,16 @@ function readLocation(text: string, maxBytes: number): string {
 
 /**
  * A tool's query texts with `withCountryField` applied to the location, in the room
- * the others leave. Run it after `normalizeAreaNames`, which would fetch the field
- * index to check the `AREA[]` names this adds.
+ * the others and the caller's `fields` leave. Run it after `normalizeAreaNames`,
+ * which would fetch the field index to check the `AREA[]` names this adds.
  */
-export function searchCountryField(texts: QueryTexts): QueryTexts {
+export function searchCountryField(texts: QueryTexts, fields: readonly string[] = []): QueryTexts {
   const { locationQuery, ...others } = texts;
   if (locationQuery === undefined) return texts;
-  const taken = Object.values(others).reduce((sum, text) => sum + queryEncodedBytes(text ?? ''), 0);
-  return { ...texts, locationQuery: withCountryField(locationQuery, MAX_QUERY_BYTES - taken) };
+  const taken = [...Object.values(others), fields.join('|')].reduce(
+    (sum, text) => sum + queryEncodedBytes(text ?? ''),
+    0,
+  );
+  const room = Math.max(MAX_QUERY_BYTES - taken, MIN_LOCATION_BYTES);
+  return { ...texts, locationQuery: withCountryField(locationQuery, room) };
 }

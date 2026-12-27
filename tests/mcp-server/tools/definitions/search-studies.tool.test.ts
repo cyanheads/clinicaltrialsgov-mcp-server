@@ -294,6 +294,25 @@ describe('searchStudies', () => {
       );
     });
 
+    it('holds a long location to the room its fields leave in the request', async () => {
+      mockService.searchStudies.mockResolvedValue({ studies: [{}], totalCount: 1 });
+      const sentWith = async (fields: string[]) => {
+        await searchStudies.handler(
+          searchStudies.input.parse({
+            locationQuery:
+              'Boston, Chicago, Houston, Dallas, Miami, Seattle, Denver, Phoenix, Tampa, Omaha, Tucson, Tulsa, Austin, Fresno, Mesa, Reno, United States',
+            fields,
+          }),
+          createMockContext({ errors: searchStudies.errors }),
+        );
+        return mockService.searchStudies.mock.lastCall?.[0].queryLocn as string;
+      };
+      // Every city names its country again, unless a list of 270 field names needs the room.
+      expect((await sentWith(['NCTId'])).match(/LocationCountry/g)).toHaveLength(16);
+      const fields = Array.from({ length: 270 }, (_, i) => `OutcomeMeasure${i}`);
+      expect((await sentWith(fields)).match(/LocationCountry/g)).toHaveLength(1);
+    });
+
     it('converts phaseFilter to advanced filter', async () => {
       mockService.searchStudies.mockResolvedValue({ studies: [{}], totalCount: 1 });
       const ctx = createMockContext({ errors: searchStudies.errors });

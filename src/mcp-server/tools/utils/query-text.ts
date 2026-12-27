@@ -174,14 +174,17 @@ export function mapQueryTexts(texts: QueryTexts, change: (text: string) => strin
  * and before Côte d’Ivoire gains its second spelling, which it would read as
  * another place. Commas go last: the location reads them as separators, and the
  * group of the two spellings can stand beside one.
+ *
+ * @param fields - The caller's field list, which the location shares the request with.
  */
 export async function sentQueryTexts(
   texts: QueryTexts,
   loadIndex: () => Promise<AreaLookup | undefined>,
   log: Context['log'],
+  fields?: readonly string[],
 ): Promise<QueryTexts> {
   const corrected = await normalizeAreaNames(mapQueryTexts(texts, quoteSexAll), loadIndex, log);
-  return mapQueryTexts(searchCountryField(corrected), (text) =>
+  return mapQueryTexts(searchCountryField(corrected, fields), (text) =>
     joinOperands(expandCoteDIvoire(text)),
   );
 }

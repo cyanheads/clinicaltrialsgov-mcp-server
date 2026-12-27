@@ -937,6 +937,24 @@ describe('withCountryField', () => {
       expect(searchCountryField(texts('x'.repeat(6500)))).toEqual(texts('x'.repeat(6500)));
       expect(searchCountryField({ query: 'USA' } as QueryTexts)).toEqual({ query: 'USA' });
     });
+
+    it('leaves the room a list of fields takes', () => {
+      const texts = { locationQuery: `${CITIES.join(', ')}, United States` } as QueryTexts;
+      const sent = (count: number) =>
+        searchCountryField(texts, Array<string>(count).fill('BriefTitle')).locationQuery;
+      expect(sent(20)).toBe(withCountryField(texts.locationQuery ?? ''));
+      expect(sent(400)).toMatch(/^\(Boston AND .* AND United States\) OR SEARCH/);
+      expect(sent(500)).toBe(texts.locationQuery);
+    });
+
+    it('looks up a short location however much the rest takes', () => {
+      const texts = { query: 'x'.repeat(7000), locationQuery: 'USA' } as QueryTexts;
+      expect(searchCountryField(texts).locationQuery).toBe('USA OR AREA[LocationCountry]"USA"');
+      expect(
+        searchCountryField({ locationQuery: 'Boston, USA' } as QueryTexts, ['x'.repeat(7000)])
+          .locationQuery,
+      ).toBe('SEARCH[Location](Boston AND (USA OR AREA[LocationCountry]"USA"))');
+    });
   });
 
   // searchCriteria echoes the text as sent, so a caller who sends the echo back

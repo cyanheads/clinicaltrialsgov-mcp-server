@@ -1035,7 +1035,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
 
     const service = getClinicalTrialsService();
     // What is sent is also what the ID fit measures and searchCriteria echoes.
-    const essie = await sentQueryTexts(texts, () => service.getAreaIndex(ctx), ctx.log);
+    const essie = await sentQueryTexts(texts, () => service.getAreaIndex(ctx), ctx.log, fields);
     // The per-call page cap applies to this caller-facing page only, and is
     // the one bound on pageSize: the schema sets no maximum above it. A fields
     // list takes the cap its projection earns when that is the lower one

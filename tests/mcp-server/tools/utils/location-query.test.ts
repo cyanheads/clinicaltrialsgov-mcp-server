@@ -904,7 +904,9 @@ describe('withCountryField', () => {
         [once, once, once].join(' OR '),
       );
       expect(withCountryField(list, 1000)).toBe(once);
-      expect(withCountryField(list, 400)).toBe(list);
+      // One list always has the room for that; two take more than 1,000 bytes.
+      expect(withCountryField(list, 0)).toBe(once);
+      expect(withCountryField(`${list} OR ${list}`, 0)).toBe(`${list} OR ${list}`);
     });
 
     it('searches each place as text where a list ends in a state and would outgrow it', () => {
@@ -931,10 +933,11 @@ describe('withCountryField', () => {
       expect(searchCountryField(texts('asthma')).locationQuery).toBe(
         withCountryField(locationQuery),
       );
-      expect(searchCountryField(texts('x'.repeat(5000))).locationQuery).toMatch(
-        /^\(Boston AND .* AND United States\) OR SEARCH/,
-      );
-      expect(searchCountryField(texts('x'.repeat(6500)))).toEqual(texts('x'.repeat(6500)));
+      for (const length of [5000, 7000])
+        expect(searchCountryField(texts('x'.repeat(length)))).toEqual({
+          query: 'x'.repeat(length),
+          locationQuery: expect.stringMatching(/^\(Boston AND .* AND United States\) OR SEARCH/),
+        });
       expect(searchCountryField({ query: 'USA' } as QueryTexts)).toEqual({ query: 'USA' });
     });
 
@@ -944,7 +947,6 @@ describe('withCountryField', () => {
         searchCountryField(texts, Array<string>(count).fill('BriefTitle')).locationQuery;
       expect(sent(20)).toBe(withCountryField(texts.locationQuery ?? ''));
       expect(sent(400)).toMatch(/^\(Boston AND .* AND United States\) OR SEARCH/);
-      expect(sent(500)).toBe(texts.locationQuery);
     });
 
     it('looks up a short location however much the rest takes', () => {

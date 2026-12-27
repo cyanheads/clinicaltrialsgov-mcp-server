@@ -37,10 +37,11 @@ const MAX_PASSES = 3;
 const MAX_QUERY_BYTES = 6600;
 
 /**
- * The encoded bytes a location may fill however much the others take. A short one is
- * then always looked up: as text alone, `USA` finds under 1% of the country's studies.
+ * The encoded bytes a location's shorter form may fill however much the others take:
+ * room for a full list of places. Sent as written instead, `USA` finds under 1% of the
+ * country's studies, and upstream refuses a list of 17 places as too complicated.
  */
-const MIN_LOCATION_BYTES = 400;
+const MIN_LOCATION_BYTES = 1000;
 
 /** A comma-separated list of places. */
 interface PlaceList {
@@ -174,7 +175,8 @@ function searchParts(text: string, parts: Part[], isCompact: boolean): string | 
  *
  * Text that holds field syntax or whose operators do not fit together is returned
  * as written, and so is this function's own answer. A rewrite of more than
- * `maxBytes` once encoded gives way to a shorter one, then to the text as written.
+ * `maxBytes` once encoded gives way to a shorter one, and that one, past `maxBytes`
+ * and MIN_LOCATION_BYTES both, to the text as written.
  */
 export function withCountryField(text: string, maxBytes = MAX_QUERY_BYTES): string {
   let sent = readLocation(text, maxBytes);
@@ -194,7 +196,8 @@ function readLocation(text: string, maxBytes: number): string {
   for (const isCompact of [false, true]) {
     const sent = searchParts(text, parts, isCompact);
     if (sent === undefined) return text;
-    if (queryEncodedBytes(sent) <= maxBytes) return sent;
+    const room = isCompact ? Math.max(maxBytes, MIN_LOCATION_BYTES) : maxBytes;
+    if (queryEncodedBytes(sent) <= room) return sent;
   }
   return text;
 }
@@ -211,6 +214,5 @@ export function searchCountryField(texts: QueryTexts, fields: readonly string[] 
     (sum, text) => sum + queryEncodedBytes(text ?? ''),
     0,
   );
-  const room = Math.max(MAX_QUERY_BYTES - taken, MIN_LOCATION_BYTES);
-  return { ...texts, locationQuery: withCountryField(locationQuery, room) };
+  return { ...texts, locationQuery: withCountryField(locationQuery, MAX_QUERY_BYTES - taken) };
 }

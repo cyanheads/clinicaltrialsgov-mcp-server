@@ -651,6 +651,13 @@ describe('nearestPieces', () => {
     expect(() => nearestPieces('', e, 3)).not.toThrow();
   });
 
+  it('suggests nothing for an input over 200 characters', () => {
+    const atLimit = `LeadSponsorName ${'x'.repeat(184)}`;
+    expect(atLimit).toHaveLength(200);
+    expect(nearestPieces(atLimit, LIVE_DEFINITIONS, 1)).toEqual(['LeadSponsorName']);
+    expect(nearestPieces(`${atLimit}x`, LIVE_DEFINITIONS, 1)).toEqual([]);
+  });
+
   it('exercises token-based scoring path for keyword-overlap match', () => {
     const e = flattenMetadata(sampleTree);
     // "enroll" has clear token overlap with "EnrollmentCount"

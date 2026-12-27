@@ -96,6 +96,11 @@ export function isArrayType(type: string | undefined): boolean {
   return type?.endsWith('[]') ?? false;
 }
 
+/** A metadata `type` without the `[]` that marks it repeated; `''` for a node that declares none. */
+export function valueType(type: string | undefined): string {
+  return type?.replace(/\[\]$/, '') ?? '';
+}
+
 /**
  * Whether an entry is a group of fields (`LeadSponsor`, `StatusModule`,
  * `ConditionMesh`) rather than a leaf: its `sourceType` is `STRUCT`. AREA[]
@@ -126,7 +131,7 @@ const SORTABLE_TYPES = new Set([
 
 /** Whether ClinicalTrials.gov sorts on a field of this metadata `type`. */
 export function isSortable(type: string | undefined): boolean {
-  return type !== undefined && SORTABLE_TYPES.has(type.replace(/\[\]$/, ''));
+  return SORTABLE_TYPES.has(valueType(type));
 }
 
 /** Tokenize a string into lowercase parts: splits CamelCase, digits, words. */
@@ -350,6 +355,9 @@ const MAX_SUGGESTION_DISTANCE_RATIO = 0.5;
  */
 const MAX_EXTENDED_SUGGESTION_EDITS = 2;
 
+/** Longest input to look for a near name of. The longest field name has 39 characters. */
+const MAX_SUGGESTION_INPUT_CHARS = 200;
+
 /**
  * Suggest the closest valid `piece` names to an invalid input. Scores the words
  * of its name first, falls back to Levenshtein distance for typos that
@@ -359,6 +367,7 @@ const MAX_EXTENDED_SUGGESTION_EDITS = 2;
  * related to no piece name yields nothing rather than the nearest of the
  * unrelated. Callers already render the no-suggestion case: the message still
  * names the invalid input and points at `clinicaltrials_get_field_definitions`.
+ * An input over MAX_SUGGESTION_INPUT_CHARS yields nothing either.
  *
  * `extras` — index-only pieces and search areas — never enter that ranking.
  * Scored beside the record pieces they would reorder it: `numphases` contains
@@ -373,6 +382,7 @@ export function nearestPieces(
   n = 3,
   extras: readonly ExtendedName[] = [],
 ): string[] {
+  if (invalid.length > MAX_SUGGESTION_INPUT_CHARS) return [];
   return [...nearExtendedNames(invalid, extras), ...nearestRecordPieces(invalid, entries, n)].slice(
     0,
     n,

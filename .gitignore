@@ -68,10 +68,8 @@ logs/
 # APPLICATION SPECIFIC
 # =============================================================================
 .storage/
-repomix-output*
 /data/
 docs/api/
-docs/devdocs.md
 .mcp.json
 .claude/
 .agents/

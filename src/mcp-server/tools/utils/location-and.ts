@@ -109,9 +109,11 @@ export function resolveAnds(text: string, tokens: LocationToken[]): LocationToke
       placeStart = isOrBetween(tokens, i) ? i + 1 : i;
       list = listFrom(text, tokens, i);
     }
-    if (token.kind !== 'term') placeStart = i + 1;
-    if (token.kind !== 'term' || i <= placeStart) continue;
-    if (!isSeparator(token.term) && !isLocator(token.term)) continue;
+    if (token.kind !== 'term') {
+      placeStart = i + 1;
+      continue;
+    }
+    if (i <= placeStart || !(isSeparator(token.term) || isLocator(token.term))) continue;
 
     let end = i + 1;
     while (end < list.end && end - i <= MAX_NAME_TERMS + 1) {

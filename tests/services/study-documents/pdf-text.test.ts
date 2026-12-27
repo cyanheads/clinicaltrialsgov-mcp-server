@@ -239,6 +239,27 @@ describe('the reader’s thread', () => {
     expect(threads.running()).toBe(0);
   });
 
+  it('counts as an unreadable file when its error comes before its word that it started', async () => {
+    threads.code = 'throw new TypeError("Confidential text")';
+    threads.onStart = (worker) => {
+      const emit = worker.emit.bind(worker);
+      let held: unknown;
+      worker.emit = (event: string, value?: unknown) => {
+        if (event === 'message') {
+          held = value;
+          return true;
+        }
+        const heard = emit(event, value);
+        if (event === 'error') emit('message', held ?? 'started');
+        return heard;
+      };
+    };
+    await expect(read(buildPdf({ pages: [page('a')] }))).rejects.toMatchObject({
+      name: 'UnreadablePdfError',
+      cause: 'TypeError',
+    });
+  });
+
   it('is no fault of the file when the thread never started', async () => {
     threads.broken = true;
     await expect(read(buildPdf({ pages: [page('a')] }))).rejects.toMatchObject({

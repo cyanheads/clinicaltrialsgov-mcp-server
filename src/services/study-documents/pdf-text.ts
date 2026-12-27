@@ -84,15 +84,20 @@ async function readInWorker(
   const onAbort = () => reject(signal.reason);
   signal.addEventListener('abort', onAbort, { once: true });
   let started = false;
-  const ended = (failure: string, cause: unknown) =>
-    started ? resolve({ failure }) : reject(new PdfReaderDownError('did not start', { cause }));
+  let thrown: NodeJS.ErrnoException | undefined;
   worker
     .on('message', (message: PdfWorkerMessage) => {
       if (message === 'started') started = true;
       else resolve(message);
     })
-    .once('error', (err: NodeJS.ErrnoException) => ended(err.code ?? err.name, err))
-    .once('exit', (code) => ended(`exit code ${code}`, code));
+    .once('error', (err: NodeJS.ErrnoException) => {
+      thrown = err;
+    })
+    // Judged here, not on the error: Node can deliver an error before a message posted ahead of it.
+    .once('exit', (code) => {
+      if (started) resolve({ failure: thrown?.code ?? thrown?.name ?? `exit code ${code}` });
+      else reject(new PdfReaderDownError('did not start', { cause: thrown ?? code }));
+    });
   try {
     return await promise;
   } finally {

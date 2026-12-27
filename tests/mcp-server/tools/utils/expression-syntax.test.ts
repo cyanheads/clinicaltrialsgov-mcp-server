@@ -8,6 +8,7 @@ import {
   expandCoteDIvoire,
   firstBlankRangeSide,
   firstImpossibleDate,
+  joinOperands,
   quoteOperatorWords,
   quoteSexAll,
 } from '@/mcp-server/tools/utils/expression-syntax.js';
@@ -254,6 +255,120 @@ describe('expandCoteDIvoire (#258)', () => {
   });
 });
 
+/**
+ * The pairs that name real terms were counted live on 2026-12-27: the text on the
+ * left finds nothing or a wrong count.
+ */
+describe('joinOperands (#265)', () => {
+  it.each([
+    // Between two operands: phrases, groups, and operators with their brackets.
+    ['"diabetes", "obesity"', '"diabetes" AND "obesity"'],
+    ['"diabetes","obesity"', '"diabetes" AND "obesity"'],
+    ['"diabetes" \t,\n "obesity"', '"diabetes" AND "obesity"'],
+    ['(aspirin), (warfarin)', '(aspirin) AND (warfarin)'],
+    ['"diabetes", (obesity)', '"diabetes" AND (obesity)'],
+    ['(diabetes), "obesity"', '(diabetes) AND "obesity"'],
+    ['HER2(positive), "breast cancer"', 'HER2(positive) AND "breast cancer"'],
+    ['"diabetes", "obesity", "asthma"', '"diabetes" AND "obesity" AND "asthma"'],
+    ['diabetes, "obesity", "asthma"', 'diabetes, "obesity" AND "asthma"'],
+    ['"diabetes", "obesity" OR "asthma"', '"diabetes" AND "obesity" OR "asthma"'],
+    ['"a, b", "c"', '"a, b" AND "c"'],
+    ['"a \\", b", "c"', '"a \\", b" AND "c"'],
+    [
+      'AREA[EnrollmentCount]RANGE[100, 1000], AREA[StudyType]INTERVENTIONAL',
+      'AREA[EnrollmentCount]RANGE[100, 1000] AND AREA[StudyType]INTERVENTIONAL',
+    ],
+    [
+      'AREA[LocationGeoPoint]DISTANCE[47.6,-122.3,50mi], AREA[StudyType]INTERVENTIONAL',
+      'AREA[LocationGeoPoint]DISTANCE[47.6,-122.3,50mi] AND AREA[StudyType]INTERVENTIONAL',
+    ],
+    ['"diabetes", EXPANSION [None]"obesity"', '"diabetes" AND EXPANSION [None]"obesity"'],
+    ['AREA[Phase]MISSING, "obesity"', 'AREA[Phase]MISSING AND "obesity"'],
+    ['"diabetes", ALL patients', '"diabetes" AND ALL patients'],
+    // Inside groups, at any depth.
+    ['AREA[Condition]("diabetes", "obesity")', 'AREA[Condition]("diabetes" AND "obesity")'],
+    [
+      'SEARCH[Location](AREA[LocationCity]"Paris", AREA[LocationCountry]"France"), "x"',
+      'SEARCH[Location](AREA[LocationCity]"Paris" AND AREA[LocationCountry]"France") AND "x"',
+    ],
+    ['(("a", "b"), ("c", ("d", "e")))', '(("a" AND "b") AND ("c" AND ("d" AND "e")))'],
+    // Commas in a row are one.
+    ['"diabetes",, "obesity"', '"diabetes" AND "obesity"'],
+    ['"diabetes" , , , "obesity"', '"diabetes" AND "obesity"'],
+    // NOT opens an operand.
+    ['"diabetes", NOT "obesity"', '"diabetes" AND NOT "obesity"'],
+    ['NOT "diabetes", "obesity"', 'NOT "diabetes" AND "obesity"'],
+    // Beside a joining word, where an operand follows or comes before.
+    ['"diabetes", OR "obesity"', '"diabetes" OR "obesity"'],
+    ['"diabetes" OR, "obesity"', '"diabetes" OR "obesity"'],
+    ['"diabetes", AND, "obesity"', '"diabetes" AND "obesity"'],
+    ['(diabetes),OR,(obesity)', '(diabetes) OR (obesity)'],
+    ['"diabetes" NOT, "obesity"', '"diabetes" NOT "obesity"'],
+    ['"diabetes" AND, NOT "obesity"', '"diabetes" AND NOT "obesity"'],
+    // Just inside a parenthesis, and at an end of the text.
+    ['("diabetes",) AND "obesity"', '("diabetes") AND "obesity"'],
+    ['( , "diabetes" ,, ) AND "obesity"', '("diabetes") AND "obesity"'],
+    ['(, NOT "diabetes")', '(NOT "diabetes")'],
+    ['"diabetes",', '"diabetes"'],
+    [' ,"diabetes" , ', '"diabetes"'],
+    [', NOT "diabetes"', 'NOT "diabetes"'],
+  ])('%j is sent as %j', (expression, expected) => {
+    expect(joinOperands(expression)).toBe(expected);
+    expect(joinOperands(expected)).toBe(expected);
+  });
+
+  it.each([
+    // A bare word on either side: upstream passes over the comma.
+    'diabetes, obesity',
+    '"diabetes", obesity',
+    'diabetes, "obesity"',
+    '"diabetes", obesity, "asthma"',
+    '"diabetes", , obesity',
+    'diabetes,',
+    ', diabetes',
+    '(diabetes, obesity)',
+    'diabetes, OR "obesity"',
+    'AREA[Phase]PHASE2, AREA[StudyType]INTERVENTIONAL',
+    'NCT00000102, NCT00000103,',
+    '"diabetes", and "obesity"',
+    // Inside quotes, brackets, and an escape.
+    '"diabetes, type 2"',
+    'AREA[EnrollmentCount]RANGE[100, 1000]',
+    'AREA[LocationGeoPoint]DISTANCE[47.6,-122.3,50mi]',
+    '"diabetes" \\, "obesity"',
+    // After an operator still waiting for its value.
+    'AREA[Condition], "diabetes"',
+    'EXPANSION[None], "obesity"',
+    'SEARCH[Location], (Boston)',
+    // With an operand on neither side, where upstream refuses the text without it.
+    ',',
+    ' , ,, ',
+    '(,)',
+    '"diabetes" OR,',
+    ', OR "diabetes"',
+    '("diabetes" OR,)',
+    '"diabetes" OR, OR "obesity"',
+    'NOT, NOT "obesity"',
+    // Upstream refuses each of these, and says why about the text as written.
+    '"diabetes", "obesity',
+    '"diabetes", AREA[Condition',
+    '"diabetes", foo[x]',
+    '"diabetes", ]',
+    // Other separators.
+    '"diabetes"; "obesity"',
+    '"diabetes" | "obesity"',
+    '"diabetes" / "obesity"',
+    '"diabetes" & "obesity"',
+    '"diabetes"， "obesity"',
+    '"diabetes", & "obesity"',
+    // No comma at all.
+    '',
+    '"diabetes"  "obesity"',
+  ])('%j is sent as written', (expression) => {
+    expect(joinOperands(expression)).toBe(expression);
+  });
+});
+
 describe('firstImpossibleDate (#246)', () => {
   it.each([
     ['AREA[StartDate]RANGE[15/01/2024, MAX]', '15/01/2024'],
@@ -378,5 +493,21 @@ describe('reading query syntax stays linear', { timeout: 0 }, () => {
 
   it.each(SYNTAX_SHAPES)('expandCoteDIvoire: %s', (_name, shape) => {
     expectLinearGrowth(expandCoteDIvoire, shape);
+  });
+
+  // The first comma keeps every shape past the early return.
+  it.each([
+    ...SYNTAX_SHAPES.map(([name, shape]) => [name, (n: number) => `"a",${shape(n - 4)}`] as const),
+    ['commas between phrases', (n: number) => '"a",'.repeat(n / 4)] as const,
+    ['commas between groups', (n: number) => '(a),'.repeat(n / 4)] as const,
+    ['one run of commas', (n: number) => `"a"${','.repeat(n - 6)}"b"`] as const,
+    ['one run of commas before a word', (n: number) => `"a"${','.repeat(n - 4)}b`] as const,
+    ['spaces before a comma', (n: number) => `"a"${' '.repeat(n - 7)},"b"`] as const,
+    ['spaces before each comma', (n: number) => `"a"${' '.repeat(12)},`.repeat(n / 16)] as const,
+    ['spaces between commas', (n: number) => `"a"${' ,'.repeat(n / 2 - 3)}"b"`] as const,
+    ['commas beside words, then a phrase', (n: number) => `${'a, '.repeat(n / 3)}"b","c"`] as const,
+    ['nested groups', (n: number) => `${'("a",'.repeat(n / 6)}"b"${')'.repeat(n / 6)}`] as const,
+  ])('joinOperands: %s', (_name, shape) => {
+    expectLinearGrowth(joinOperands, shape);
   });
 });

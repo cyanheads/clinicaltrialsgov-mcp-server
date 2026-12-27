@@ -95,7 +95,7 @@ export const studyResource = resource('clinicaltrials://{nctId}', {
     study: z
       .record(z.string(), z.unknown())
       .describe(
-        'The study record with the caps below already applied. Top-level keys: protocolSection (identification, status, sponsor, conditions, design, arms/interventions, outcomes, eligibility, contacts/locations), derivedSection (MeSH-normalized terms), documentSection, hasResults. resultsSection is omitted — see resultsSummary.',
+        'The study record with the caps below already applied. Top-level keys: protocolSection (identification, status, sponsor, conditions, design, arms/interventions, outcomes, eligibility, contacts/locations), derivedSection (MeSH-normalized terms), documentSection (uploaded documents, whose text clinicaltrials_get_study_document reads), hasResults. resultsSection is omitted — see resultsSummary.',
       ),
     resultsSummary: z
       .object({

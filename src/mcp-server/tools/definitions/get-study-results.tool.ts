@@ -1469,7 +1469,7 @@ export const getStudyResults = tool('clinicaltrials_get_study_results', {
     {
       reason: 'blank_value',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'A parameter was supplied with a blank, whitespace-only, or empty-list value, or adverseEventTerm with an entry holding no letter or digit. An exact empty string for adverseEventTerm is not blank: it reads as omitted.',
+      when: 'A parameter was supplied with a blank, whitespace-only, or empty-list value, or adverseEventTerm with an entry holding no letter or digit. An exact empty string for adverseEventTerm or sections is not blank: it reads as omitted.',
       recovery: RECOVERY_HINTS.blank_value,
     },
     {

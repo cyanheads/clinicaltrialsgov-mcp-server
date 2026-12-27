@@ -554,13 +554,14 @@ describe('getStudyCount', () => {
       expect(shape.conditionQuery?.description).toMatch(/broader than/i);
     });
 
-    // Every clause was checked against the live parser on 2026-12-16 (#235).
+    // Every clause was checked against the live parser on 2026-12-16 (#235), and
+    // for phrases and groups as terms on 2026-12-27 (#265).
     it.each([
       ['search_studies', searchStudies],
       ['get_study_count', getStudyCount],
     ] as const)('%s states the query syntax once, in its own description (#235)', (_name, tool) => {
       const rule =
-        'Query syntax, in query, the *Query parameters, and advancedFilter: words separated by spaces or `,` must all match, themselves or as a synonym of the concept they name together (heart attack also finds myocardial infarction); uppercase AND, OR, and NOT combine terms, AND binding before OR, and `( )` group them; `[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value, AREA[FieldName]RANGE[min, max], or SEARCH[Location](…), and a bracket anywhere else fails unless quoted. Double quotes keep a term from being read as syntax, so quote one that would be: "ALL" (bare, it matches every study) or "HER2(+)" (bare, it matches none).';
+        'Query syntax, in query, the *Query parameters, and advancedFilter: terms separated by spaces or `,` must all match, themselves or as a synonym of the concept they name together (heart attack also finds myocardial infarction); uppercase AND, OR, and NOT combine terms, AND binding before OR, and `( )` group them; `[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value, AREA[FieldName]RANGE[min, max], or SEARCH[Location](…), and a bracket anywhere else fails unless quoted. Double quotes keep a term from being read as syntax, so quote one that would be: "ALL" (bare, it matches every study) or "HER2(+)" (bare, it matches none).';
       const shape = tool.input!.shape as Record<string, { description?: string }>;
 
       expect(tool.description.split(rule)).toHaveLength(2);
@@ -1014,16 +1015,22 @@ describe('getStudyCount', () => {
     // field. The forms are tabled in the location-query suite.
     it.each([
       ['USA', 'USA OR AREA[LocationCountry]"USA"'],
-      ['Czech Republic', 'Czech Republic OR AREA[LocationCountry]"Czech Republic"'],
-      ['UAE', 'UAE OR AREA[LocationCountry]"United Arab Emirates"'],
       [
-        'Boston, USA',
-        '(Boston AND USA) OR SEARCH[Location](Boston AND AREA[LocationCountry]"USA")',
+        'Czech Republic',
+        'Czech Republic OR "Czech Republic" OR AREA[LocationCountry]"Czech Republic"',
       ],
-      ['Portland, OR', 'Portland AND "OR"'],
-      // Both spellings of the country are searched, so neither is missing.
+      ['UAE', 'UAE OR AREA[LocationCountry]"United Arab Emirates"'],
+      ['Boston, USA', 'SEARCH[Location](Boston AND (USA OR AREA[LocationCountry]"USA"))'],
+      ['Berlin, DE', 'SEARCH[Location](Berlin AND (DE OR AREA[LocationCountry]"DE"))'],
+      ['Boston AND USA', 'Boston AND (USA OR AREA[LocationCountry]"USA")'],
+      ['Portland, OR', 'SEARCH[Location](Portland AND "OR")'],
+      // Both spellings are searched, so neither is missing.
       ['México', 'México OR AREA[LocationCountry]"Mexico"'],
-    ])('sends and echoes locationQuery %s as %s (#264)', async (locationQuery, text) => {
+      [
+        'Montréal, Canada',
+        'SEARCH[Location]((Montréal OR Montreal) AND (Canada OR AREA[LocationCountry]"Canada"))',
+      ],
+    ])('sends and echoes locationQuery %s as %s (#267)', async (locationQuery, text) => {
       const { reply, seen, sent } = await run({ locationQuery });
       expect(sent?.queryLocn).toBe(text);
       expect(reply.searchCriteria?.locationQuery).toBe(text);
@@ -1036,7 +1043,7 @@ describe('getStudyCount', () => {
       expect(replay.sent?.queryLocn).toBe(text);
     });
 
-    it.each(['CA', 'Berlin, DE', 'Scotland', 'Boston AND USA', '98109'])(
+    it.each(['CA', 'Scotland', 'Boston OR Seattle', '98109'])(
       'sends locationQuery %s as written (#264)',
       async (locationQuery) => {
         const { reply, sent } = await run({ locationQuery });
@@ -1127,6 +1134,398 @@ describe('getStudyCount', () => {
     expect((result.structuredContent as { notice?: string }).notice).toBe(
       'titleQuery holds only NCT IDs, which ClinicalTrials.gov looks up by ID, ignoring every other filter in the call. To apply the filters as well, put the IDs in query in parentheses, as in (NCT00000102).',
     );
+  });
+
+  describe('groupBy (#272)', () => {
+    const grouping = {
+      ...mockService,
+      groupStudies: vi.fn(),
+      resolveGroupFields: vi.fn(),
+    };
+
+    type Breakdown = NonNullable<
+      ReturnType<NonNullable<typeof getStudyCount.output>['parse']>['breakdowns']
+    >[number];
+
+    /** `n` values in one breakdown of `distinctValues`, each held by one study. */
+    const breakdown = (field: string, distinctValues: number, n = distinctValues): Breakdown => ({
+      field,
+      distinctValues,
+      missingCount: 0,
+      otherCount: distinctValues - n,
+      groups: Array.from({ length: n }, (_, i) => ({ value: `value ${i}`, count: 1 })),
+    });
+
+    beforeEach(() => {
+      mockGetService.mockReturnValue(grouping as never);
+      mockService.countStudies.mockResolvedValue(42);
+      grouping.resolveGroupFields.mockImplementation((names: string[]) =>
+        Promise.resolve(names.map((name) => ({ piece: name, path: `at.${name}` }))),
+      );
+      grouping.groupStudies.mockResolvedValue({ totalCount: 0, breakdowns: [] });
+    });
+
+    const textOf = (result: { content: unknown }) =>
+      (result.content as { text: string }[])[0]!.text;
+    const answerWith = (totalCount: number, ...breakdowns: Breakdown[]) =>
+      grouping.groupStudies.mockResolvedValue({ totalCount, breakdowns });
+    /** A call as a client sends it, its arguments not checked against the input type. */
+    const send = (input: Record<string, unknown>) => runToolContract(getStudyCount, input);
+    const noticeOf = async (input: Record<string, unknown>) =>
+      ((await send(input)).structuredContent as { notice?: string }).notice;
+
+    it.each([
+      ['no groupBy', {}],
+      ['an empty one', { groupBy: '' }],
+      ['a groupLimit alone', { groupLimit: 3 }],
+    ])('answers a plain count as it always has: %s', async (_label, extra) => {
+      const result = await runToolContract(getStudyCount, { conditionQuery: 'obesity', ...extra });
+
+      expect(result.structuredContent).toEqual({
+        totalCount: 42,
+        searchCriteria: { conditionQuery: 'obesity', sentinelFilterActive: true },
+      });
+      expect(result.content).toEqual([
+        { type: 'text', text: '42 studies match the specified criteria.' },
+        {
+          type: 'text',
+          text: '\n\n**Search Criteria:**\n- **conditionQuery:** `obesity`\n- **sentinelFilterActive:** true',
+        },
+      ]);
+      expect(mockService.countStudies).toHaveBeenCalledTimes(1);
+      expect(grouping.resolveGroupFields).not.toHaveBeenCalled();
+      expect(grouping.groupStudies).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ['one name', 'Phase', ['Phase']],
+      ['a list', ['Phase', 'Sex'], ['Phase', 'Sex']],
+      ['names joined by a comma', 'Phase, Sex', ['Phase', 'Sex']],
+      ['names joined by a pipe', 'Phase|Sex', ['Phase', 'Sex']],
+      ['a list sent as JSON text', '["Phase","Sex"]', ['Phase', 'Sex']],
+      ['a joined entry inside a list', ['Phase,Sex', 'StdAge'], ['Phase', 'Sex', 'StdAge']],
+      ['one name repeated past five', Array(6).fill('Phase'), ['Phase']],
+      ['five names', ['A', 'B', 'C', 'D', 'E'], ['A', 'B', 'C', 'D', 'E']],
+    ])('reads %s', async (_label, groupBy, names) => {
+      await runToolContract(getStudyCount, { conditionQuery: 'obesity', groupBy });
+
+      expect(grouping.resolveGroupFields).toHaveBeenCalledWith(names, expect.anything());
+      expect(grouping.groupStudies).toHaveBeenCalledTimes(1);
+      expect(mockService.countStudies).not.toHaveBeenCalled();
+    });
+
+    it('takes group_by as groupBy, and limit as no parameter of its own', async () => {
+      const folded = await send({ query: 'x', group_by: 'Phase' });
+      expect(folded.isError).toBeFalsy();
+      expect(grouping.resolveGroupFields).toHaveBeenCalledWith(['Phase'], expect.anything());
+
+      const limited = await send({ query: 'x', groupBy: 'Phase', limit: 3 });
+      expect(limited.isError).toBe(true);
+      expect(grouping.groupStudies).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      ['whitespace', '  '],
+      ['a lone delimiter', ','],
+      ['an empty list', []],
+      ['a blank entry', ['Phase', ' ']],
+    ])('refuses %s as blank_value before any request', async (_label, groupBy) => {
+      const result = await runToolContract(getStudyCount, { conditionQuery: 'obesity', groupBy });
+
+      expect(result.structuredContent).toMatchObject({
+        error: { data: { reason: 'blank_value', param: 'groupBy' } },
+      });
+      expect(mockGetService).not.toHaveBeenCalled();
+    });
+
+    it('refuses six fields before any request, on both surfaces', async () => {
+      const result = await runToolContract(getStudyCount, {
+        conditionQuery: 'obesity',
+        groupBy: ['A', 'B', 'C', 'D', 'E', 'F'],
+      });
+
+      expect(result.structuredContent).toMatchObject({
+        error: {
+          code: JsonRpcErrorCode.ValidationError,
+          message: 'groupBy takes at most 5 fields a call, and 6 were given.',
+          data: {
+            reason: 'field_invalid',
+            recovery: { hint: 'Name up to 5 fields a call, and the rest in further calls.' },
+          },
+        },
+      });
+      const text = readMarkdown(textOf(result));
+      expect(text).toContain('groupBy takes at most 5 fields a call, and 6 were given.');
+      expect(text).toContain(
+        'Recovery: Name up to 5 fields a call, and the rest in further calls.',
+      );
+      expect(mockGetService).not.toHaveBeenCalled();
+    });
+
+    it('reads no study when a name is refused', async () => {
+      grouping.resolveGroupFields.mockRejectedValue(new Error('refused'));
+
+      const result = await runToolContract(getStudyCount, { query: 'x', groupBy: 'NCTId' });
+
+      expect(result.isError).toBe(true);
+      expect(grouping.groupStudies).not.toHaveBeenCalled();
+      expect(mockService.countStudies).not.toHaveBeenCalled();
+    });
+
+    it('groups over the query and filters a plain count would send', async () => {
+      const input = {
+        conditionQuery: 'obesity',
+        locationQuery: 'Seattle',
+        statusFilter: 'recruiting',
+        phaseFilter: ['Phase 2', 'PHASE3'],
+        advancedFilter: 'AREA[StudyType]INTERVENTIONAL',
+        geoFilter: 'distance(47.6,-122.3,50mi)',
+        includeUnknownEnrollment: true,
+      };
+      await runToolContract(getStudyCount, input);
+      await runToolContract(getStudyCount, { ...input, groupBy: ['Phase', 'Sex'], groupLimit: 7 });
+
+      const [counted] = mockService.countStudies.mock.calls[0]!;
+      expect(grouping.groupStudies).toHaveBeenCalledWith(
+        counted,
+        [
+          { piece: 'Phase', path: 'at.Phase' },
+          { piece: 'Sex', path: 'at.Sex' },
+        ],
+        7,
+        expect.anything(),
+      );
+    });
+
+    it('lists 25 values a field unless told otherwise, with no maximum', async () => {
+      await runToolContract(getStudyCount, { query: 'x', groupBy: 'Phase' });
+      await runToolContract(getStudyCount, { query: 'x', groupBy: 'Phase', groupLimit: 1_000_000 });
+
+      expect(grouping.groupStudies.mock.calls.map(([, , limit]) => limit)).toEqual([25, 1_000_000]);
+    });
+
+    it.each([0, -1, 2.5])('refuses a groupLimit of %s', async (groupLimit) => {
+      const result = await runToolContract(getStudyCount, {
+        query: 'x',
+        groupBy: 'Phase',
+        groupLimit,
+      });
+
+      expect(result.isError).toBe(true);
+      expect(grouping.groupStudies).not.toHaveBeenCalled();
+    });
+
+    it('carries every field, count, and value on both surfaces', async () => {
+      const breakdowns: Breakdown[] = [
+        {
+          field: 'LocationCountry',
+          multiValued: true,
+          distinctValues: 3,
+          missingCount: 1,
+          otherCount: 1,
+          groups: [
+            { value: 'United States', count: 4 },
+            { value: 'France', count: 2 },
+          ],
+        },
+        {
+          field: 'StartDate',
+          interval: 'year',
+          distinctValues: 1,
+          missingCount: 0,
+          otherCount: 0,
+          groups: [{ value: '2024', count: 6 }],
+        },
+      ];
+      answerWith(6, ...breakdowns);
+
+      const result = await runToolContract(getStudyCount, {
+        conditionQuery: 'obesity',
+        groupBy: 'LocationCountry,StartDate',
+        groupLimit: 2,
+      });
+
+      expect(result.structuredContent).toEqual({
+        totalCount: 6,
+        breakdowns,
+        searchCriteria: { conditionQuery: 'obesity', sentinelFilterActive: true },
+        notice:
+          'Only the 2 values held by the most studies are listed, of 3 for LocationCountry. Pass a larger groupLimit to list more.',
+      });
+      expect(textOf(result)).toBe(
+        [
+          '6 studies match the specified criteria.',
+          '',
+          '**LocationCountry**: 3 distinct values, 2 listed; 1 study with none of the listed values; 1 study with no value; multi-valued, so a study can count in several groups.',
+          '',
+          '| value | studies |',
+          '|:--|--:|',
+          '| United States | 4 |',
+          '| France | 2 |',
+          '',
+          '**StartDate**: 1 year, 1 listed; 0 studies with none of the listed values; 0 studies with no value.',
+          '',
+          '| year | studies |',
+          '|:--|--:|',
+          '| 2024 | 6 |',
+        ].join('\n'),
+      );
+    });
+
+    it('returns each breakdown with zeros, and no table, when nothing matches', async () => {
+      answerWith(0, breakdown('LocationCity', 0), {
+        ...breakdown('StartDate', 0),
+        interval: 'year',
+      });
+
+      const result = await runToolContract(getStudyCount, {
+        conditionQuery: 'nosuch',
+        locationQuery: 'Seattle',
+        groupBy: 'LocationCity,StartDate',
+      });
+
+      expect(result.structuredContent).toMatchObject({
+        totalCount: 0,
+        breakdowns: [
+          { field: 'LocationCity', groups: [] },
+          { field: 'StartDate', groups: [] },
+        ],
+        notice: 'Try broader search terms or fewer filters.',
+      });
+      expect(textOf(result)).toBe(
+        [
+          '0 studies match the specified criteria.',
+          '**LocationCity**: 0 distinct values, 0 listed; 0 studies with none of the listed values; 0 studies with no value.',
+          '**StartDate**: 0 years, 0 listed; 0 studies with none of the listed values; 0 studies with no value.',
+        ].join('\n\n'),
+      );
+    });
+
+    it('reads every value back from content[] as registered', async () => {
+      const values = [
+        'a|b *c*',
+        '__proto__',
+        'constructor',
+        '[link](http://x) <b>',
+        '\\| `x` #1',
+        '| 9 | 9 |',
+      ];
+      answerWith(12, {
+        ...breakdown('Keyword', values.length),
+        groups: values.map((value, i) => ({ value, count: i + 1 })),
+      });
+
+      const result = await runToolContract(getStudyCount, { query: 'x', groupBy: 'Keyword' });
+
+      const rows = textOf(result)
+        .split('\n')
+        .slice(6)
+        .map((row) => {
+          // A cell ends at a `|` no backslash escapes, as a table reader splits it.
+          const cells = row.split(/(?<!(?:^|[^\\])(?:\\\\)*\\)\|/).map((cell) => cell.trim());
+          return [readMarkdown(cells[1]!), Number(cells[2]), cells.length];
+        });
+      expect(rows).toEqual(values.map((value, i) => [value, i + 1, 4]));
+    });
+
+    it('keeps a value holding a line break on its own row', async () => {
+      answerWith(1, {
+        ...breakdown('Keyword', 1),
+        groups: [{ value: 'two\n| x | 9 |', count: 1 }],
+      });
+
+      const result = await runToolContract(getStudyCount, { query: 'x', groupBy: 'Keyword' });
+
+      expect(result.structuredContent).toMatchObject({
+        breakdowns: [{ groups: [{ value: 'two\n| x | 9 |', count: 1 }] }],
+      });
+      expect(textOf(result).split('\n').slice(6)).toHaveLength(1);
+    });
+
+    describe('what the notice says', () => {
+      it('names each field that was cut, and nothing of one listed whole', async () => {
+        answerWith(
+          3600,
+          breakdown('LeadSponsorName', 3540, 25),
+          breakdown('Phase', 25),
+          breakdown('StartDate', 58, 25),
+        );
+
+        expect(await noticeOf({ query: 'x', groupBy: 'LeadSponsorName,Phase,StartDate' })).toBe(
+          'Only the 25 values held by the most studies are listed, of 3540 for LeadSponsorName, 58 for StartDate. Pass a larger groupLimit to list more.',
+        );
+      });
+
+      it('speaks of one value when one is listed', async () => {
+        answerWith(6, breakdown('Phase', 6, 1));
+
+        expect(await noticeOf({ query: 'x', groupBy: 'Phase', groupLimit: 1 })).toBe(
+          'Only the value held by the most studies is listed, of 6 for Phase. Pass a larger groupLimit to list more.',
+        );
+      });
+
+      it('says nothing when every value is listed', async () => {
+        answerWith(6, breakdown('Phase', 6));
+
+        expect(await noticeOf({ query: 'x', groupBy: 'Phase' })).toBeUndefined();
+      });
+
+      const everySite =
+        'LocationCity counts every site of the matching studies, not only those in the place searched for.';
+
+      it.each([
+        ['locationQuery', { locationQuery: 'Seattle' }],
+        ['geoFilter', { geoFilter: 'distance(47.6,-122.3,50mi)' }],
+        [
+          'SEARCH[Location] in advancedFilter',
+          { advancedFilter: 'SEARCH[Location](AREA[LocationCity]Seattle)' },
+        ],
+        ['AREA[LocationCountry] in query', { query: 'obesity AND AREA[LocationCountry]France' }],
+        [
+          'a DISTANCE[] in advancedFilter',
+          { advancedFilter: 'AREA[LocationGeoPoint]DISTANCE[47.6,-122.3,50mi]' },
+        ],
+      ])('says that a site field reaches past a place searched by %s', async (_label, input) => {
+        answerWith(3, breakdown('LocationCity', 3));
+
+        expect(await noticeOf({ ...input, groupBy: 'LocationCity' })).toBe(everySite);
+      });
+
+      it.each([
+        ['no place is searched for', { conditionQuery: 'obesity' }, 'LocationCity'],
+        [
+          'only the status of a site is',
+          { advancedFilter: 'AREA[LocationStatus]RECRUITING' },
+          'LocationCity',
+        ],
+        ['the field holds no site', { locationQuery: 'Seattle' }, 'LeadSponsorName'],
+      ])('says nothing of sites when %s', async (_label, input, field) => {
+        answerWith(3, breakdown(field, 3));
+
+        expect(await noticeOf({ ...input, groupBy: field })).toBeUndefined();
+      });
+
+      it('names every site field once, after what it says of the cut', async () => {
+        answerWith(9, breakdown('LocationCity', 9, 2), breakdown('LocationCountry', 2));
+
+        expect(
+          await noticeOf({
+            locationQuery: 'Seattle',
+            groupBy: 'LocationCity,LocationCountry',
+            groupLimit: 2,
+          }),
+        ).toBe(
+          'Only the 2 values held by the most studies are listed, of 9 for LocationCity. Pass a larger groupLimit to list more. LocationCity, LocationCountry count every site of the matching studies, not only those in the place searched for.',
+        );
+      });
+    });
+
+    it('declares field_invalid as thrown by the handler as well as the service', () => {
+      const entry = getStudyCount.errors?.find((e) => e.reason === 'field_invalid');
+
+      expect(entry).not.toHaveProperty('thrownBy');
+      expect(entry?.when).toContain('names more than 5 fields');
+    });
   });
 
   describe('format', () => {

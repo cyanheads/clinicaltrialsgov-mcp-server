@@ -1,21 +1,24 @@
 /**
- * @fileoverview Lightweight study count tool — no data fetched, just the total.
+ * @fileoverview Study count tool — the total for a query, and with groupBy the values its studies hold.
  * @module mcp-server/tools/definitions/get-study-count.tool
  */
 
 import { tool, z } from '@cyanheads/mcp-ts-core';
 import { JsonRpcErrorCode } from '@cyanheads/mcp-ts-core/errors';
 import { getClinicalTrialsService } from '@/services/clinical-trials/clinical-trials-service.js';
-import { normalizeAreaNames } from '@/services/clinical-trials/field-search.js';
-import { expandCoteDIvoire, quoteSexAll } from '../utils/expression-syntax.js';
-import { countLabel, formatSearchCriteria } from '../utils/format-helpers.js';
+import {
+  type FieldBreakdown,
+  GROUPING_MAX_FIELDS,
+  GROUPING_MAX_STUDIES,
+  GROUPING_MAX_VALUES,
+} from '@/services/clinical-trials/study-groups.js';
+import { countLabel, formatSearchCriteria, inlineText } from '../utils/format-helpers.js';
 import {
   capGeoFilterRadius,
   describeGeoFilterRejection,
   normalizeGeoFilter,
   radiusCapNotice,
 } from '../utils/geo-helpers.js';
-import { searchCountryField } from '../utils/location-query.js';
 import {
   blankValueMessage,
   buildAdvancedFilter,
@@ -28,20 +31,63 @@ import {
   normalizeStatusFilter,
   omitEmptyStrings,
   PHASE_VALUES,
+  splitListEntries,
+  toArray,
 } from '../utils/query-helpers.js';
 import {
   accentNotice,
   blankRangeSideRejection,
   idLookupNotice,
   impossibleDateRejection,
-  mapQueryTexts,
+  type QueryTexts,
   readQueryTexts,
+  sentQueryTexts,
 } from '../utils/query-text.js';
 import { RECOVERY_HINTS } from '../utils/recovery-hints.js';
 
+const MAX_STUDIES = GROUPING_MAX_STUDIES.toLocaleString('en-US');
+const MAX_VALUES = GROUPING_MAX_VALUES.toLocaleString('en-US');
+
+/** The expressions that search study sites by place, which any query parameter takes. */
+const PLACE_SEARCHES = [
+  'SEARCH[Location]',
+  ...['City', 'Country', 'Facility', 'GeoPoint', 'Search', 'State', 'Zip'].map(
+    (part) => `AREA[Location${part}]`,
+  ),
+];
+
+/** Whether a query looks for its studies by place: a geoFilter, a locationQuery, or an expression in any text. */
+function searchesByPlace(texts: QueryTexts, geoFilter: string | undefined): boolean {
+  return (
+    Boolean(geoFilter || texts.locationQuery) ||
+    Object.values(texts).some((text) => PLACE_SEARCHES.some((search) => text?.includes(search)))
+  );
+}
+
+/** What a reader of the breakdowns would otherwise miss: values left out, and sites outside the place searched for. */
+function breakdownNotices(breakdowns: FieldBreakdown[], limit: number, byPlace: boolean) {
+  const notices: string[] = [];
+  const cut = breakdowns.filter(({ distinctValues }) => distinctValues > limit);
+  if (cut.length > 0) {
+    const listed = limit === 1 ? 'value' : `${limit} values`;
+    const totals = cut.map(({ distinctValues, field }) => `${distinctValues} for ${field}`);
+    notices.push(
+      `Only the ${listed} held by the most studies ${limit === 1 ? 'is' : 'are'} listed, of ${totals.join(', ')}. Pass a larger groupLimit to list more.`,
+    );
+  }
+  const sites = breakdowns.filter(
+    ({ distinctValues, field }) => distinctValues > 0 && field.startsWith('Location'),
+  );
+  if (byPlace && sites.length > 0) {
+    notices.push(
+      `${sites.map(({ field }) => field).join(', ')} ${sites.length === 1 ? 'counts' : 'count'} every site of the matching studies, not only those in the place searched for.`,
+    );
+  }
+  return notices;
+}
+
 export const getStudyCount = tool('clinicaltrials_get_study_count', {
-  description:
-    'Get total clinical trial study count from ClinicalTrials.gov matching a query, without fetching study data. Fast and lightweight. Use for quick statistics or to build breakdowns by calling multiple times with different filters (e.g., count by phase, count by status, count recruiting vs completed for a condition). Query syntax, in query, the *Query parameters, and advancedFilter: words separated by spaces or `,` must all match, themselves or as a synonym of the concept they name together (heart attack also finds myocardial infarction); uppercase AND, OR, and NOT combine terms, AND binding before OR, and `( )` group them; `[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value, AREA[FieldName]RANGE[min, max], or SEARCH[Location](…), and a bracket anywhere else fails unless quoted. Double quotes keep a term from being read as syntax, so quote one that would be: "ALL" (bare, it matches every study) or "HER2(+)" (bare, it matches none).',
+  description: `Count the ClinicalTrials.gov studies matching a query and, with groupBy, rank the sponsors, countries, start years, or other field values among them. Without groupBy a count is one fast request that fetches no study data, so a comparison of a few known values (recruiting vs completed, one phase vs another) can be one call per filter. With groupBy every matching study is read, up to ${MAX_STUDIES}, about a second per 1,000. Query syntax, in query, the *Query parameters, and advancedFilter: terms separated by spaces or \`,\` must all match, themselves or as a synonym of the concept they name together (heart attack also finds myocardial infarction); uppercase AND, OR, and NOT combine terms, AND binding before OR, and \`( )\` group them; \`[ ]\` hold only the argument of an uppercase operator, as in AREA[FieldName]value, AREA[FieldName]RANGE[min, max], or SEARCH[Location](…), and a bracket anywhere else fails unless quoted. Double quotes keep a term from being read as syntax, so quote one that would be: "ALL" (bare, it matches every study) or "HER2(+)" (bare, it matches none).`,
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -58,9 +104,8 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
     {
       reason: 'field_invalid',
       code: JsonRpcErrorCode.ValidationError,
-      when: 'An AREA[] expression in advancedFilter or a query parameter names a field ClinicalTrials.gov does not recognize or cannot search by value — often a module or group such as LeadSponsor instead of a leaf piece such as LeadSponsorName — or puts a valid field where upstream refuses it: a study-level field, a search area, or a DISTANCE[] or RANGE[] term inside SEARCH[Location](…), RANGE[] on a field that is not a date, number, or age, or DISTANCE[] on any field but LocationGeoPoint.',
+      when: `An AREA[] expression in advancedFilter or a query parameter names a field ClinicalTrials.gov does not recognize or cannot search by value — often a module or group such as LeadSponsor instead of a leaf piece such as LeadSponsorName — or puts a valid field where upstream refuses it: a study-level field, a search area, or a DISTANCE[] or RANGE[] term inside SEARCH[Location](…), RANGE[] on a field that is not a date, number, or age, or DISTANCE[] on any field but LocationGeoPoint. Also when groupBy names no field of the study record, a group of fields, or a field of free text, numbers, NCT IDs, or coordinates, or names more than ${GROUPING_MAX_FIELDS} fields.`,
       recovery: RECOVERY_HINTS.field_invalid,
-      thrownBy: 'service',
     },
     {
       reason: 'enum_invalid',
@@ -88,6 +133,21 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
       thrownBy: 'service',
     },
     {
+      reason: 'cohort_too_large',
+      code: JsonRpcErrorCode.ValidationError,
+      when: `groupBy was given, and more than ${MAX_STUDIES} studies match or the fields named hold more than ${MAX_VALUES} distinct values among them. The error carries the totalCount.`,
+      recovery: RECOVERY_HINTS.cohort_too_large,
+      thrownBy: 'service',
+    },
+    {
+      reason: 'cohort_changed',
+      code: JsonRpcErrorCode.ServiceUnavailable,
+      when: 'ClinicalTrials.gov updated its data while groupBy was reading the matching studies, so the pages no longer add up to one set.',
+      recovery: RECOVERY_HINTS.cohort_changed,
+      retryable: true,
+      thrownBy: 'service',
+    },
+    {
       reason: 'rate_limited',
       code: JsonRpcErrorCode.RateLimited,
       when: 'ClinicalTrials.gov answered the last attempt with HTTP 429, and no other could follow: the retries were spent, the call’s time budget ran out, or this server’s own request queue had no place in time.',
@@ -98,7 +158,7 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
     {
       reason: 'request_queue_full',
       code: JsonRpcErrorCode.RateLimited,
-      when: 'This server’s own request queue had no place within the call’s time budget for the count, or for a field-metadata read that checks its AREA[] names, so that request was not sent.',
+      when: 'This server’s own request queue had no place within the call’s time budget for the count, for the rest of the studies groupBy reads, or for a field-metadata read that checks its AREA[] or groupBy names, so that request was not sent.',
       recovery: RECOVERY_HINTS.request_queue_full,
       retryable: true,
       thrownBy: 'service',
@@ -166,6 +226,10 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
     'filter.advanced': 'advancedFilter',
     filter_advanced: 'advancedFilter',
     phase: 'phaseFilter',
+    status: 'statusFilter',
+    location: 'locationQuery',
+    title: 'titleQuery',
+    outcome: 'outcomeQuery',
     'filter.geo': 'geoFilter',
     filter_geo: 'geoFilter',
   },
@@ -193,7 +257,7 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
       .string()
       .optional()
       .describe(
-        'Location search — city, state, country, or facility name. Matches LocationCity, LocationState, LocationCountry, LocationFacility, and LocationZip; a study matches when any of its sites does. Commas mean AND, so join alternatives with OR. A country is also found by another name or a code (USA, UK, Czech Republic, FR), which only AREA[LocationCountry] resolves. In a list that ends in one (Boston, USA), the other places have to match at a site in that country, unless one of them holds a digit. After a country’s full name they can match at different sites: Paris, United States also finds studies with a site in Paris, France and another in the US. SEARCH[Location](Paris AND AREA[LocationCountry]"United States") holds them to one. A state or province code (CA, DE) or a part of the UK (Scotland) is searched for as text alone. After a city, OR is Oregon when it ends the text or comes before an Oregon ZIP code or the United States (Portland, OR). Query syntax is sent as written, and searchCriteria shows the query sent.',
+        'Location search — city, state, country, or facility name. Matches LocationCity, LocationState, LocationCountry, LocationFacility, and LocationZip; a study matches when any of its sites does. A comma asks for a site at every place listed, and OR joins alternatives. A country is also found by another name or a code (USA, UK, Czech Republic, FR). In a list that ends in a country, state, or province (Boston, USA; Paris, Texas), each other place has to match at a site there, unless a part holds a digit. A list ending in a Canadian province or an Australian state also counts a site in that country whose record names no state. A last name that is also a city’s (New York, Washington, Singapore) is the city after a major city elsewhere (Boston, New York), and the state or country otherwise (Rochester, New York). A list naming two countries, or two states, asks for a site in each. AND asks for a site at each place and OR for a site at either, and each can be a list: Boston, USA OR Toronto, Canada. By itself, a state or province code (CA, DE) or a part of the UK (Scotland) is searched for as text alone. After a city, OR is Oregon when it ends the place or comes before an Oregon ZIP code or the United States (Portland, OR). Text holding [ ] is read as query syntax only, where a country’s other names match in AREA[LocationCountry] alone. searchCriteria shows the query sent.',
       ),
     sponsorQuery: z
       .string()
@@ -249,10 +313,70 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
       .describe(
         'Include studies whose EnrollmentCount is the upstream "unknown" sentinel (99999999). Excluded by default — the sentinel pollutes RANGE[N, MAX] queries. Set true for data-quality audits.',
       ),
+    groupBy: z
+      .union([
+        z.string().describe('A single field name.'),
+        z.array(z.string()).describe('Several field names, each ranked on its own.'),
+      ])
+      .optional()
+      .describe(
+        `Field(s) to break the matching studies down by, up to ${GROUPING_MAX_FIELDS}, such as LeadSponsorName, LocationCountry, StartDate, Phase, or ConditionMeshTerm. Each is ranked on its own by how many studies hold each value; fields are never combined. One reading of the studies serves every field named, so name them in one call. At most ${MAX_STUDIES} studies may match, holding at most ${MAX_VALUES} distinct values. Takes a leaf piece of the study record holding a name, category, age, yes/no value, or date (grouped by year), not free text, a number, an NCT ID, or coordinates. A study counts once per distinct value. Values are as registered: spellings that differ only in letter case are merged, the several names of one company or drug are not. A study-site field counts every site of a matching study, not only those in the place searched for.`,
+      ),
+    groupLimit: z
+      .number()
+      .int()
+      .min(1)
+      .default(25)
+      .describe(
+        'Most values listed per groupBy field; no upper limit. The studies are read again on each call, so ask for as many as you need at once.',
+      ),
   }),
 
   output: z.object({
     totalCount: z.number().describe('Total studies matching the query/filters.'),
+    breakdowns: z
+      .array(
+        z
+          .object({
+            field: z.string().describe('Piece name of the field grouped by.'),
+            interval: z
+              .literal('year')
+              .optional()
+              .describe('Present for a date field, whose values are calendar years.'),
+            multiValued: z
+              .literal(true)
+              .optional()
+              .describe(
+                'Present when one study can hold several values, so counts can sum above totalCount.',
+              ),
+            distinctValues: z.number().describe('Distinct values among the matching studies.'),
+            missingCount: z.number().describe('Matching studies that hold no value.'),
+            otherCount: z
+              .number()
+              .describe(
+                'Matching studies whose every value is outside groups. 0 when groups lists them all.',
+              ),
+            groups: z
+              .array(
+                z
+                  .object({
+                    value: z.string().describe('The value as registered, or the year.'),
+                    count: z
+                      .number()
+                      .describe(
+                        'Matching studies that hold it. A filter on the value, such as AREA[Condition]"Obesity", also matches synonyms and longer names, so it can count more.',
+                      ),
+                  })
+                  .describe('A value and its study count.'),
+              )
+              .describe(
+                'The values held by the most studies, up to groupLimit: most first and ties in alphabetical order, capitals before lowercase, or for a date in year order.',
+              ),
+          })
+          .describe('The matching studies by one field.'),
+      )
+      .optional()
+      .describe('One entry per groupBy field. Absent without groupBy.'),
   }),
 
   // Agent-facing context — query echo and empty-result guidance, disjoint from output.
@@ -267,7 +391,7 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
       .string()
       .optional()
       .describe(
-        'Recovery guidance when totalCount is 0 — suggests how to broaden the query or filters. At any count, it says when a query parameter holding only NCT IDs made ClinicalTrials.gov ignore the filters, names each accented word sent without its unaccented spelling, which can match different studies, and says when the geoFilter radius was past 12,451 mi (20,039 km) and sent at that cap.',
+        'Recovery guidance when totalCount is 0 — suggests how to broaden the query or filters. At any count, it says when a query parameter holding only NCT IDs made ClinicalTrials.gov ignore the filters, names each accented word sent without its unaccented spelling, which can match different studies, and says when the geoFilter radius was past 12,451 mi (20,039 km) and sent at that cap. With groupBy, it says when a field has more values than were listed, and when a site field counts sites outside the place searched for.',
       ),
   },
 
@@ -289,13 +413,26 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
     const texts = readQueryTexts(input);
     const statusFilter = normalizeStatusFilter(input.statusFilter);
     const phaseFilter = normalizePhaseFilter(input.phaseFilter);
+    const groupBy = splitListEntries(toArray(input.groupBy));
     const blankParam =
       firstBlankParam({
         ...texts,
         geoFilter: input.geoFilter,
-      }) ?? firstBlankListParam({ statusFilter, phaseFilter });
+      }) ?? firstBlankListParam({ statusFilter, phaseFilter, groupBy });
     if (blankParam) {
       throw ctx.fail('blank_value', blankValueMessage(blankParam), { param: blankParam });
+    }
+
+    if (groupBy && groupBy.length > GROUPING_MAX_FIELDS) {
+      throw ctx.fail(
+        'field_invalid',
+        `groupBy takes at most ${GROUPING_MAX_FIELDS} fields a call, and ${groupBy.length} were given.`,
+        {
+          recovery: {
+            hint: `Name up to ${GROUPING_MAX_FIELDS} fields a call, and the rest in further calls.`,
+          },
+        },
+      );
     }
 
     // Each phase entry is interpolated into AREA[Phase]<entry>, so one that is
@@ -344,32 +481,26 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
     }
 
     const service = getClinicalTrialsService();
-    // Upstream matches AREA[] field names case-sensitively; a name that misses
-    // only by case is corrected in the caller's own text, which is then both
-    // sent and echoed in searchCriteria. A plain location then gains its search of
-    // the country field, last, so that adding it never fetches the field metadata.
-    const corrected = await normalizeAreaNames(
-      mapQueryTexts(texts, (text) => expandCoteDIvoire(quoteSexAll(text))),
-      () => service.getAreaIndex(ctx),
-      ctx.log,
-    );
-    const essie = searchCountryField(corrected);
-    const totalCount = await service.countStudies(
-      {
-        queryTerm: essie.query,
-        queryCond: essie.conditionQuery,
-        queryIntr: essie.interventionQuery,
-        queryLocn: essie.locationQuery,
-        querySpons: essie.sponsorQuery,
-        queryTitles: essie.titleQuery,
-        queryOutc: essie.outcomeQuery,
-        filterOverallStatus: statusFilter,
-        filterGeo: geoFilter,
-        filterAdvanced: buildAdvancedFilter(phaseFilter, essie.advancedFilter),
-        includeUnknownEnrollment: input.includeUnknownEnrollment,
-      },
-      ctx,
-    );
+    // What is sent is also what searchCriteria echoes.
+    const essie = await sentQueryTexts(texts, () => service.getAreaIndex(ctx), ctx.log);
+    const groupFields = groupBy && (await service.resolveGroupFields(groupBy, ctx));
+    const params = {
+      queryTerm: essie.query,
+      queryCond: essie.conditionQuery,
+      queryIntr: essie.interventionQuery,
+      queryLocn: essie.locationQuery,
+      querySpons: essie.sponsorQuery,
+      queryTitles: essie.titleQuery,
+      queryOutc: essie.outcomeQuery,
+      filterOverallStatus: statusFilter,
+      filterGeo: geoFilter,
+      filterAdvanced: buildAdvancedFilter(phaseFilter, essie.advancedFilter),
+      includeUnknownEnrollment: input.includeUnknownEnrollment,
+    };
+    const result: { breakdowns?: FieldBreakdown[]; totalCount: number } = groupFields
+      ? await service.groupStudies(params, groupFields, input.groupLimit, ctx)
+      : { totalCount: await service.countStudies(params, ctx) };
+    const { breakdowns = [], totalCount } = result;
     ctx.log.info('Count completed', { totalCount });
 
     const { advancedFilter, ...queries } = essie;
@@ -397,16 +528,29 @@ export const getStudyCount = tool('clinicaltrials_get_study_count', {
       idLookup,
       accentNotice(essie),
       cappedGeo && radiusCapNotice('The geoFilter radius', cappedGeo.unit),
+      ...breakdownNotices(breakdowns, input.groupLimit, searchesByPlace(essie, geoFilter)),
     ].filter((sentence) => sentence !== undefined);
     if (notice.length > 0) ctx.enrich.notice(notice.join(' '));
 
-    return { totalCount };
+    return result;
   },
 
-  format: (result) => [
-    {
-      type: 'text',
-      text: `${countLabel(result.totalCount, 'study matches', 'studies match')} the specified criteria.`,
-    },
-  ],
+  format: ({ breakdowns = [], totalCount }) => {
+    const total = `${countLabel(totalCount, 'study matches', 'studies match')} the specified criteria.`;
+    const sections = breakdowns.map((b) => {
+      const facts = [
+        `${countLabel(b.distinctValues, b.interval ?? 'distinct value')}, ${b.groups.length} listed`,
+        `${countLabel(b.otherCount, 'study', 'studies')} with none of the listed values`,
+        `${countLabel(b.missingCount, 'study', 'studies')} with no value`,
+        ...(b.multiValued ? ['multi-valued, so a study can count in several groups'] : []),
+      ];
+      const rows = b.groups.map(({ count, value }) => `| ${inlineText(value)} | ${count} |`);
+      const table =
+        rows.length > 0
+          ? `\n\n| ${b.interval ?? 'value'} | studies |\n|:--|--:|\n${rows.join('\n')}`
+          : '';
+      return `**${b.field}**: ${facts.join('; ')}.${table}`;
+    });
+    return [{ type: 'text', text: [total, ...sections].join('\n\n') }];
+  },
 });

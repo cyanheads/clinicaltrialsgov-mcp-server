@@ -12,10 +12,8 @@ import {
   type SearchStudiesResult,
   type StudyIdentity,
 } from '@/services/clinical-trials/clinical-trials-service.js';
-import { normalizeAreaNames } from '@/services/clinical-trials/field-search.js';
 import type { RawStudyShape, StudyLocation } from '@/services/clinical-trials/types.js';
 import { nctIdSchema } from '../utils/_schemas.js';
-import { expandCoteDIvoire, quoteSexAll } from '../utils/expression-syntax.js';
 import {
   contactLine,
   formatRemainingStudyFields,
@@ -35,7 +33,6 @@ import {
   radiusCapNotice,
   roundMi,
 } from '../utils/geo-helpers.js';
-import { searchCountryField } from '../utils/location-query.js';
 import {
   blankValueMessage,
   buildAdvancedFilter,
@@ -56,8 +53,8 @@ import {
   blankRangeSideRejection,
   idLookupNotice,
   impossibleDateRejection,
-  mapQueryTexts,
   readQueryTexts,
+  sentQueryTexts,
 } from '../utils/query-text.js';
 import { RECOVERY_HINTS } from '../utils/recovery-hints.js';
 
@@ -535,7 +532,7 @@ function renderRequestedFieldsStudy(study: Record<string, unknown>): string[] {
 
 export const searchStudies = tool('clinicaltrials_search_studies', {
   description:
-    'Search for clinical trial studies from ClinicalTrials.gov. Supports full-text and field-specific queries, status/phase/geographic filters, pagination, sorting, and field selection. Returns a compact per-study index by default; pass the fields parameter to get specific leaves at full fidelity — full study records are ~70KB each. Query syntax, in query, the *Query parameters, and advancedFilter: words separated by spaces or `,` must all match, themselves or as a synonym of the concept they name together (heart attack also finds myocardial infarction); uppercase AND, OR, and NOT combine terms, AND binding before OR, and `( )` group them; `[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value, AREA[FieldName]RANGE[min, max], or SEARCH[Location](…), and a bracket anywhere else fails unless quoted. Double quotes keep a term from being read as syntax, so quote one that would be: "ALL" (bare, it matches every study) or "HER2(+)" (bare, it matches none).',
+    'Search for clinical trial studies from ClinicalTrials.gov. Supports full-text and field-specific queries, status/phase/geographic filters, pagination, sorting, and field selection. Returns a compact per-study index by default; pass the fields parameter to get specific leaves at full fidelity — full study records are ~70KB each. Query syntax, in query, the *Query parameters, and advancedFilter: terms separated by spaces or `,` must all match, themselves or as a synonym of the concept they name together (heart attack also finds myocardial infarction); uppercase AND, OR, and NOT combine terms, AND binding before OR, and `( )` group them; `[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value, AREA[FieldName]RANGE[min, max], or SEARCH[Location](…), and a bracket anywhere else fails unless quoted. Double quotes keep a term from being read as syntax, so quote one that would be: "ALL" (bare, it matches every study) or "HER2(+)" (bare, it matches none).',
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,
@@ -680,6 +677,10 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     'filter.advanced': 'advancedFilter',
     filter_advanced: 'advancedFilter',
     phase: 'phaseFilter',
+    status: 'statusFilter',
+    location: 'locationQuery',
+    title: 'titleQuery',
+    outcome: 'outcomeQuery',
     'filter.geo': 'geoFilter',
     filter_geo: 'geoFilter',
     limit: 'pageSize',
@@ -710,7 +711,7 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
         .string()
         .optional()
         .describe(
-          'Location search — city, state, country, or facility name. Matches LocationCity, LocationState, LocationCountry, LocationFacility, and LocationZip; a study matches when any of its sites does. Commas mean AND, so join alternatives with OR. A country is also found by another name or a code (USA, UK, Czech Republic, FR), which only AREA[LocationCountry] resolves. In a list that ends in one (Boston, USA), the other places have to match at a site in that country, unless one of them holds a digit. After a country’s full name they can match at different sites: Paris, United States also finds studies with a site in Paris, France and another in the US. SEARCH[Location](Paris AND AREA[LocationCountry]"United States") holds them to one. A state or province code (CA, DE) or a part of the UK (Scotland) is searched for as text alone. After a city, OR is Oregon when it ends the text or comes before an Oregon ZIP code or the United States (Portland, OR). Query syntax is sent as written, and searchCriteria shows the query sent.',
+          'Location search — city, state, country, or facility name. Matches LocationCity, LocationState, LocationCountry, LocationFacility, and LocationZip; a study matches when any of its sites does. A comma asks for a site at every place listed, and OR joins alternatives. A country is also found by another name or a code (USA, UK, Czech Republic, FR). In a list that ends in a country, state, or province (Boston, USA; Paris, Texas), each other place has to match at a site there, unless a part holds a digit. A list ending in a Canadian province or an Australian state also counts a site in that country whose record names no state. A last name that is also a city’s (New York, Washington, Singapore) is the city after a major city elsewhere (Boston, New York), and the state or country otherwise (Rochester, New York). A list naming two countries, or two states, asks for a site in each. AND asks for a site at each place and OR for a site at either, and each can be a list: Boston, USA OR Toronto, Canada. By itself, a state or province code (CA, DE) or a part of the UK (Scotland) is searched for as text alone. After a city, OR is Oregon when it ends the place or comes before an Oregon ZIP code or the United States (Portland, OR). Text holding [ ] is read as query syntax only, where a country’s other names match in AREA[LocationCountry] alone. searchCriteria shows the query sent.',
         ),
       sponsorQuery: z
         .string()
@@ -760,16 +761,26 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
         .describe(
           `Geographic proximity filter. Format: distance(lat,lon,radius), where radius carries a \`mi\` or \`km\` suffix — e.g. "distance(47.6062,-122.3321,50mi)" for studies within 50 miles of Seattle. Spaces, letter case, and spelled-out units (100 miles, 160 kilometers) are accepted and sent in that form. The unit is required: a radius with no unit is rejected, as are any other unit, a non-positive radius, a latitude outside [-90, 90], and a longitude outside [-180, 180]. No two points on Earth lie more than 12,451 mi (20,039 km) apart, so a larger radius is sent as 12451mi (20039km), which reaches the same sites; searchCriteria.geoFilter shows the value sent and the notice says so. When set, each study's locations are re-sorted by proximity to the center so the nearest matched site leads, annotated with its distance in miles; the full location list is preserved. With fields that name site fields but not LocationGeoPoint, the sites are sorted too: when the field metadata can be read, the server requests LocationGeoPoint beside them for the sort and leaves it out of the result; when the request has no room for it, sites keep registration order and the notice says so.`,
         ),
+      /**
+       * An exact `''` becomes an empty list here, for the handler to refuse as
+       * `blank_value`. Refused by the schema instead, it would be read as
+       * unset, as the framework reads a blank any optional field of a read-only
+       * tool refuses, and a call for named studies would search every study.
+       * The advertised schema stays the union's.
+       */
       nctIds: z
-        .union([
-          nctIdSchema.describe('A single NCT ID.'),
-          z
-            .array(nctIdSchema)
-            .meta({ maxItems: NCT_ID_ENTRY_CEILING })
-            .describe(
-              `Multiple NCT IDs (OR), at most ${NCT_ID_ENTRY_CEILING} entries counting repeats.`,
-            ),
-        ])
+        .preprocess(
+          (v) => (v === '' ? [] : v),
+          z.union([
+            nctIdSchema.describe('A single NCT ID.'),
+            z
+              .array(nctIdSchema)
+              .meta({ maxItems: NCT_ID_ENTRY_CEILING })
+              .describe(
+                `Multiple NCT IDs (OR), at most ${NCT_ID_ENTRY_CEILING} entries counting repeats.`,
+              ),
+          ]),
+        )
         .optional()
         .describe(
           `Filter to specific NCT IDs for batch lookups. Omit to search every study — an empty list is rejected, not treated as "no filter". Repeated IDs collapse to one, first occurrence kept. A previous (alias) ID finds its current study, whose record then carries requestedAliases and canonicalNctId, and an ID no study answers to is listed in unmatchedNctIds by a first page that holds every match. One request carries as many leading IDs as fit ClinicalTrials.gov's URL length limit beside the other parameters — about 545 when nothing else is set, fewer beside long queries or field lists — and the rest come back unqueried in deferredNctIds, in order, for a follow-up call; every page of a walk queries the same IDs. A list over ${NCT_ID_ENTRY_CEILING} entries, repeats included, is rejected. Supplying this lifts the default unknown-enrollment exclusion, so an ID you name is never filtered out of its own lookup.`,
@@ -926,15 +937,16 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     // below; `fields` maps its own in the schema's preprocess. Any other blank
     // is a value the caller meant to send: a whitespace query constrains
     // nothing and would search the entire registry, an empty `nctIds` list
-    // would drop `filter.ids` and answer an ID-scoped question with that same
-    // whole registry, and an empty `fields` list would silently fall back to
-    // the default projection. A whitespace constraint is forwarded, splicing a
-    // blank term into a joined boolean expression (advancedFilter) or sending
-    // upstream a value it can only reject (geoFilter, sort, pageToken). Every
-    // list arm here judges `[]` in the handler rather than at the schema: a
-    // schema-only rejection runs before the handler and surfaces as a bare
-    // -32602 with no reason and no recovery hint, leaving the declared
-    // blank_value contract unreachable for exactly the input form it names.
+    // (which an `''` there arrives as) would drop `filter.ids` and answer an
+    // ID-scoped question with that same whole registry, and an empty `fields`
+    // list would silently fall back to the default projection. A whitespace
+    // constraint is forwarded, splicing a blank term into a joined boolean
+    // expression (advancedFilter) or sending upstream a value it can only
+    // reject (geoFilter, sort, pageToken). Every list arm here judges `[]` in
+    // the handler rather than at the schema: a schema-only rejection runs
+    // before the handler and surfaces as a bare -32602 with no reason and no
+    // recovery hint, leaving the declared blank_value contract unreachable for
+    // exactly the input form it names.
     // List entries are split on `,`/`|` before the check, so `[","]` is judged
     // blank rather than as a field named ",".
     const input = omitEmptyStrings(rawInput);
@@ -1022,17 +1034,8 @@ export const searchStudies = tool('clinicaltrials_search_studies', {
     }
 
     const service = getClinicalTrialsService();
-    // Upstream matches AREA[] field names case-sensitively; a name that misses
-    // only by case is corrected here, in the caller's own text, so it is what
-    // gets sent, what the ID fit measures, and what searchCriteria echoes. A plain
-    // location then gains its search of the country field, last, so that adding it
-    // never fetches the field metadata.
-    const corrected = await normalizeAreaNames(
-      mapQueryTexts(texts, (text) => expandCoteDIvoire(quoteSexAll(text))),
-      () => service.getAreaIndex(ctx),
-      ctx.log,
-    );
-    const essie = searchCountryField(corrected);
+    // What is sent is also what the ID fit measures and searchCriteria echoes.
+    const essie = await sentQueryTexts(texts, () => service.getAreaIndex(ctx), ctx.log);
     // The per-call page cap applies to this caller-facing page only, and is
     // the one bound on pageSize: the schema sets no maximum above it. A fields
     // list takes the cap its projection earns when that is the lower one

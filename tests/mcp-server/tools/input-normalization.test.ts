@@ -628,17 +628,21 @@ describe('an exact empty string on an optional parameter reads as omitted (#233)
     ['search_studies', { fields: [''] }, 'blank_value', 'fields', searchStudies],
     ['search_studies', { statusFilter: [''] }, 'blank_value', 'statusFilter', searchStudies],
     ['search_studies', { statusFilter: ' ' }, 'blank_value', 'statusFilter', searchStudies],
-    ['search_studies', { nctIds: '' }, 'invalid_arguments', undefined, searchStudies],
+    // Read as omitted, these would search every study in place of the ones named.
+    ['search_studies', { nctIds: '' }, 'blank_value', 'nctIds', searchStudies],
+    ['search_studies', { nctIds: '', pageSize: '' }, 'blank_value', 'nctIds', searchStudies],
+    [
+      'search_studies',
+      { nctIds: '', conditionQuery: 'obesity' },
+      'blank_value',
+      'nctIds',
+      searchStudies,
+    ],
+    ['search_studies', { nctIds: ' ' }, 'invalid_arguments', undefined, searchStudies],
     ['get_study_count', { phaseFilter: ' ' }, 'blank_value', 'phaseFilter', getStudyCount],
     ['get_study_count', { phaseFilter: '[""]' }, 'blank_value', 'phaseFilter', getStudyCount],
     ['get_field_values', { fields: '' }, 'blank_value', 'fields', getFieldValues],
-    [
-      'get_study_results',
-      { nctIds: 'NCT00000001', sections: '' },
-      'invalid_arguments',
-      undefined,
-      getStudyResults,
-    ],
+    ['get_study_results', { nctIds: '' }, 'invalid_arguments', undefined, getStudyResults],
     [
       'find_eligible',
       { age: 40, sex: 'ALL', conditions: [''], location: { country: 'Canada' } },
@@ -732,6 +736,74 @@ describe('an exact empty string on an optional parameter reads as omitted (#233)
     expect(form.structured).not.toHaveProperty('nextPageToken');
     // A real cursor is still a continuation, whose next page stays open.
     expect(continued.structured).toMatchObject({ nextPageToken: 'next' });
+  });
+
+  it('get_study_results answers sections "" with every section, as it answers without it', async () => {
+    serve({
+      ...study('NCT00000001'),
+      hasResults: true,
+      resultsSection: {
+        outcomeMeasuresModule: { outcomeMeasures: [{ type: 'PRIMARY', title: 'Weight change' }] },
+        moreInfoModule: { limitationsAndCaveats: { description: 'Small sample.' } },
+      },
+    });
+    const omitted = await call(getStudyResults, { nctIds: 'NCT00000001' });
+    const blank = await call(getStudyResults, { nctIds: 'NCT00000001', sections: '' });
+
+    expect(blank.isError).toBe(false);
+    expect(blank).toEqual(omitted);
+    expect(blank.text).toContain('Weight change');
+    expect(blank.text).toContain('Small sample.');
+  });
+});
+
+describe('an option in another case or padded reads as the listed one', () => {
+  const patient = { age: 40, conditions: ['asthma'], location: { country: 'Canada' } };
+
+  it.each(['female', 'Female', ' FEMALE '])('find_eligible sex %j', async (sex) => {
+    mockFetch.mockResolvedValue(jsonResponse({ studies: [], totalCount: 0 }));
+    const result = await throttled(() =>
+      runToolContract(findEligible, { ...patient, sex } as never),
+    );
+
+    expect(result.isError).toBeFalsy();
+    expect(fetchedUrls()[0]?.searchParams.get('filter.advanced')).toContain('AREA[Sex]FEMALE');
+  });
+
+  it('find_eligible still refuses a sex that names no option', async () => {
+    const result = await runToolContract(findEligible, { ...patient, sex: 'F' } as never);
+
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'invalid_arguments' } },
+    });
+    expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it.each(['Outcomes', ' OUTCOMES '])('get_study_results sections %j', async (sections) => {
+    mockFetch.mockResolvedValue(
+      jsonResponse({
+        studies: [
+          {
+            ...study('NCT00000001'),
+            hasResults: true,
+            resultsSection: {
+              outcomeMeasuresModule: {
+                outcomeMeasures: [{ type: 'PRIMARY', title: 'Weight change' }],
+              },
+              moreInfoModule: { limitationsAndCaveats: { description: 'Small sample.' } },
+            },
+          },
+        ],
+      }),
+    );
+    const result = await runToolContract(getStudyResults, {
+      nctIds: 'NCT00000001',
+      sections,
+    } as never);
+
+    expect(result.isError).toBeFalsy();
+    expect(text(result)).toContain('Weight change');
+    expect(text(result)).not.toContain('Small sample.');
   });
 });
 
@@ -832,6 +904,13 @@ describe('REST and generic parameter names reach their targets as inputAliases (
     ...rest('filter.advanced', 'heart failure', 'filter.advanced', 'heart failure'),
     ['phase', 'Phase 3', 'filter.advanced', 'AREA[Phase]PHASE3'],
     ...rest('filter.geo', geo, 'filter.geo', geo),
+    // The short names (#266).
+    ['location', 'Seattle', 'query.locn', 'Seattle OR AREA[LocationCountry]"Seattle"'],
+    ['title', 'headache', 'query.titles', 'headache'],
+    ['outcome', 'pain', 'query.outc', 'pain'],
+    ['status', 'recruiting', 'filter.overallStatus', 'RECRUITING'],
+    ['status', ['Recruiting', 'completed'], 'filter.overallStatus', 'RECRUITING|COMPLETED'],
+    ['Status', 'RECRUITING', 'filter.overallStatus', 'RECRUITING'],
   ];
   const SEARCH_ONLY: Row[] = [
     ['limit', 5, 'pageSize', '5'],
@@ -952,6 +1031,30 @@ describe('REST and generic parameter names reach their targets as inputAliases (
       'query.cond is an alias of conditionQuery; send one of them, not both.',
       getStudyCount,
     ],
+    ...(
+      [
+        ['search_studies', searchStudies],
+        ['get_study_count', getStudyCount],
+      ] as const
+    ).flatMap(([name, definition]) =>
+      (
+        [
+          ['status', 'statusFilter', 'RECRUITING', ['COMPLETED']],
+          ['location', 'locationQuery', 'Seattle', 'Boston'],
+          ['title', 'titleQuery', 'headache', 'migraine'],
+          ['outcome', 'outcomeQuery', 'pain', 'nausea'],
+        ] as const
+      ).map(
+        ([alias, target, value, other]) =>
+          [
+            name,
+            `${alias} beside ${target}`,
+            { [alias]: value, [target]: other },
+            `${alias} is an alias of ${target}; send one of them, not both.`,
+            definition,
+          ] as const,
+      ),
+    ),
     [
       'find_eligible',
       'limit beside maxResults',
@@ -969,23 +1072,35 @@ describe('REST and generic parameter names reach their targets as inputAliases (
     expect(mockFetch).not.toHaveBeenCalled();
   });
 
-  it.each([
-    ['get_study_count', 'limit, which has no page size there', 'limit', 2, getStudyCount],
-    ['search_studies', 'a case variant of an alias', 'Query.Term', 'covid', searchStudies],
-  ] as const)('%s keeps rejecting %s as an unknown key', async (_name, _label, key, value, def) => {
-    const result = await runToolContract(
-      def as typeof searchStudies,
-      {
-        conditionQuery: 'migraine',
-        [key]: value,
-      } as never,
-    );
+  it('get_study_count keeps rejecting limit, which has no page size there, as an unknown key', async () => {
+    const result = await runToolContract(getStudyCount, {
+      conditionQuery: 'migraine',
+      limit: 2,
+    } as never);
 
     expect(result.isError).toBe(true);
     expect((result.structuredContent as ErrorWire).error.code).toBe(-32602);
-    expect(seenText(result)).toContain(`Unrecognized key: "${key}"`);
+    expect(seenText(result)).toContain('Unrecognized key: "limit"');
     expect(seenText(result)).not.toContain('is an alias of');
     expect(mockFetch).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['Query.Term', 'covid', 'query.term'],
+    ['QUERY_TERM', 'covid', 'query.term'],
+    ['queryTerm', 'covid', 'query.term'],
+    ['maxResults', 5, 'pageSize'],
+    ['LIMIT', 5, 'pageSize'],
+  ])('search_studies reads %s as the alias it is a case variant of', async (key, value, param) => {
+    mockFetch.mockResolvedValue(jsonResponse({ studies: [], totalCount: 0 }));
+    const result = await runToolContract(searchStudies, {
+      conditionQuery: 'migraine',
+      [key]: value,
+    } as never);
+
+    expect(result.isError).toBeFalsy();
+    expect(fetchedUrls()).toHaveLength(1);
+    expect(fetchedUrls()[0]?.searchParams.get(param)).toBe(String(value));
   });
 
   it.each([
@@ -2401,29 +2516,38 @@ describe('curly double quotes (#256) and Côte d’Ivoire expansion (#258)', () 
     expect(sent('query.cond')).toBe('melanoma');
   });
 
+  // Both spellings of the text, and the country field, which resolves the name
+  // written without accents. As text that name finds no further study, so the
+  // accent notice, which would send the caller to try it, stays away.
   it.each([
-    ['bare curly', 'Côte d’Ivoire', "(Côte d'Ivoire OR Côte d’Ivoire)"],
-    ['bare straight', "Côte d'Ivoire", "(Côte d'Ivoire OR Côte d’Ivoire)"],
-    ['quoted curly', '"Côte d’Ivoire"', '("Côte d\'Ivoire" OR "Côte d’Ivoire")'],
-    ['quoted straight', '"Côte d\'Ivoire"', '("Côte d\'Ivoire" OR "Côte d’Ivoire")'],
-    [
-      'curly-quoted curly (#256 + #258)',
-      '“Côte d’Ivoire”',
-      '("Côte d\'Ivoire" OR "Côte d’Ivoire")',
-    ],
+    ['bare curly', 'Côte d’Ivoire'],
+    ['bare straight', "Côte d'Ivoire"],
+    ['quoted curly', '"Côte d’Ivoire"'],
+    ['quoted straight', '"Côte d\'Ivoire"'],
+    ['curly-quoted curly (#256 + #258)', '“Côte d’Ivoire”'],
   ])(
-    'search_studies and get_study_count expand locationQuery (%s) to %s',
-    async (_label, given, expected) => {
+    'search_studies and get_study_count search locationQuery (%s) in both spellings and as a country',
+    async (_label, given) => {
       for (const [, definition] of TOOLS) {
-        mockFetch.mockReset();
-        mockFetch.mockResolvedValue(jsonResponse({ studies: [], totalCount: 114 }));
-        const result = await throttled(() => runToolContract(definition, { locationQuery: given }));
+        const answer = async (locationQuery: string) => {
+          mockFetch.mockReset();
+          mockFetch.mockResolvedValue(jsonResponse({ studies: [], totalCount: 114 }));
+          return await throttled(() => runToolContract(definition, { locationQuery }));
+        };
+        const result = await answer(given);
+        const locn = sent('query.locn') ?? '';
 
-        expect(sent('query.locn')).toBe(expected);
+        expect(locn).toContain("Côte d'Ivoire");
+        expect(locn).toContain('Côte d’Ivoire');
+        expect(locn).toContain('OR AREA[LocationCountry]"Cote d\'Ivoire"');
         expect(result.structuredContent).toMatchObject({
-          searchCriteria: { locationQuery: expected },
+          searchCriteria: { locationQuery: locn },
         });
-        expect(seenText(result)).toContain(`locationQuery: ${expected}`);
+        expect(seenText(result)).toContain(`locationQuery: ${locn}`);
+        expect(seenText(result)).not.toContain('only one spelling was sent');
+
+        await answer(locn);
+        expect(sent('query.locn')).toBe(locn);
       }
     },
   );
@@ -2494,13 +2618,9 @@ describe('curly double quotes (#256) and Côte d’Ivoire expansion (#258)', () 
       ]) {
         mockFetch.mockReset();
         mockFetch.mockResolvedValue(jsonResponse({ studies: [], totalCount: 114 }));
-        const result = await throttled(() =>
-          runToolContract(definition, { locationQuery: replayed }),
-        );
-        expect(sent('query.locn')).toBe(replayed);
-        expect(result.structuredContent).toMatchObject({
-          searchCriteria: { locationQuery: replayed },
-        });
+        const result = await throttled(() => runToolContract(definition, { query: replayed }));
+        expect(sent('query.term')).toBe(replayed);
+        expect(result.structuredContent).toMatchObject({ searchCriteria: { query: replayed } });
       }
     }
 
@@ -2516,6 +2636,148 @@ describe('curly double quotes (#256) and Côte d’Ivoire expansion (#258)', () 
       }),
     );
     expect(sent('query.term')).toBe('("Côte d\'Ivoire" OR "Côte d’Ivoire")');
+  });
+});
+
+/**
+ * ClinicalTrials.gov reads a comma with no bare word beside it as a term that
+ * matches nothing (#265). Which commas those are is tabled in
+ * expression-syntax.test.ts; these cases prove each parameter goes through the
+ * pass, last, and is echoed as sent.
+ */
+describe('commas between phrases and groups (#265)', () => {
+  const TOOLS = [
+    ['search_studies', searchStudies],
+    ['get_study_count', getStudyCount],
+  ] as const;
+  const SENT_AS: Record<string, string> = {
+    query: 'query.term',
+    conditionQuery: 'query.cond',
+    interventionQuery: 'query.intr',
+    locationQuery: 'query.locn',
+    sponsorQuery: 'query.spons',
+    titleQuery: 'query.titles',
+    outcomeQuery: 'query.outc',
+    advancedFilter: 'filter.advanced',
+  };
+  const search = () => fetchedUrls().find((u) => u.pathname === '/v2/studies')?.searchParams;
+  const patient = { age: 50, sex: 'ALL' as const, location: { country: 'United States' } };
+
+  it.each(
+    TOOLS.flatMap(([name, definition]) =>
+      (
+        [
+          ['query', '"diabetes", "obesity"', '"diabetes" AND "obesity"'],
+          ['conditionQuery', '"diabetes", OR "obesity"', '"diabetes" OR "obesity"'],
+          ['interventionQuery', '(aspirin), (warfarin)', '(aspirin) AND (warfarin)'],
+          ['sponsorQuery', '"Pfizer", "BioNTech"', '"Pfizer" AND "BioNTech"'],
+          ['titleQuery', '"migraine",', '"migraine"'],
+          ['outcomeQuery', '"pain", NOT "nausea"', '"pain" AND NOT "nausea"'],
+          [
+            'locationQuery',
+            'SEARCH[Location](Seattle), SEARCH[Location](Boston)',
+            'SEARCH[Location](Seattle) AND SEARCH[Location](Boston)',
+          ],
+          [
+            'advancedFilter',
+            'AREA[EnrollmentCount]RANGE[100, 1000], AREA[StudyType]INTERVENTIONAL',
+            'AREA[EnrollmentCount]RANGE[100, 1000] AND AREA[StudyType]INTERVENTIONAL',
+          ],
+          // A bare word beside the comma, as upstream reads it already.
+          ['conditionQuery', '"diabetes", obesity', '"diabetes", obesity'],
+          ['query', 'NCT00000102, NCT00000103', 'NCT00000102, NCT00000103'],
+        ] as const
+      ).map((row) => [name, ...row, definition] as const),
+    ),
+  )('%s sends and echoes %s %s as %s', async (_name, param, given, expected, definition) => {
+    mockFetch.mockResolvedValue(jsonResponse({ studies: [], totalCount: 19 }));
+    for (const value of [given, expected]) {
+      mockFetch.mockClear();
+      const result = await throttled(() =>
+        runToolContract(definition as typeof searchStudies, {
+          [param]: value,
+          includeUnknownEnrollment: true,
+        }),
+      );
+
+      expect(search()?.get(SENT_AS[param] as string)).toBe(expected);
+      expect(result.structuredContent).toMatchObject({ searchCriteria: { [param]: expected } });
+      expect(seenText(result)).toContain(`${param}: ${expected}`);
+    }
+  });
+
+  it.each(TOOLS)(
+    '%s joins what the earlier passes leave beside a comma: quoted ALL, Côte d’Ivoire',
+    async (_name, definition) => {
+      mockFetch.mockResolvedValue(jsonResponse({ studies: [], totalCount: 3 }));
+      await throttled(() =>
+        runToolContract(definition as typeof searchStudies, {
+          query: '"Abidjan", "Côte d’Ivoire"',
+          advancedFilter: 'AREA[Sex]ALL, AREA[Phase]"PHASE2"',
+          includeUnknownEnrollment: true,
+        }),
+      );
+
+      expect(search()?.get('query.term')).toBe(
+        '"Abidjan" AND ("Côte d\'Ivoire" OR "Côte d’Ivoire")',
+      );
+      expect(search()?.get('filter.advanced')).toBe('AREA[Sex]"ALL" AND AREA[Phase]"PHASE2"');
+    },
+  );
+
+  it.each(TOOLS)(
+    '%s sends no comma between the parts of locationQuery "Abidjan", "Côte d’Ivoire"',
+    async (_name, definition) => {
+      mockFetch.mockResolvedValue(jsonResponse({ studies: [], totalCount: 85 }));
+      const result = await throttled(() =>
+        runToolContract(definition as typeof searchStudies, {
+          locationQuery: '"Abidjan", "Côte d’Ivoire"',
+        }),
+      );
+      const sent = search()?.get('query.locn') ?? '';
+
+      expect(sent).toContain('"Abidjan" AND ');
+      // Both spellings of the text, and the country field, which knows only the first (#258).
+      expect(sent).toContain('("Côte d\'Ivoire" OR "Côte d’Ivoire")');
+      expect(sent).toContain('AREA[LocationCountry]"Cote d\'Ivoire"');
+      expect(sent).not.toContain(',');
+      expect(result.structuredContent).toMatchObject({ searchCriteria: { locationQuery: sent } });
+    },
+  );
+
+  it('find_eligible joins them in query and in a conditions entry sent bare, and echoes both', async () => {
+    mockFetch.mockResolvedValue(jsonResponse({ studies: [study('NCT00000004')], totalCount: 1 }));
+    const result = await throttled(() =>
+      runToolContract(findEligible, {
+        ...patient,
+        conditions: ['(asthma),(COPD)', 'lung cancer'],
+        query: '"KRAS G12C", "sotorasib"',
+      }),
+    );
+
+    expect(search()?.get('query.cond')).toBe('(asthma) AND (COPD) OR "lung cancer"');
+    expect(search()?.get('query.term')).toBe('"KRAS G12C" AND "sotorasib"');
+    expect(result.structuredContent).toMatchObject({
+      searchCriteria: {
+        conditionQuery: '(asthma) AND (COPD) OR "lung cancer"',
+        query: '"KRAS G12C" AND "sotorasib"',
+      },
+    });
+    expect(seenText(result)).toContain('"KRAS G12C" AND "sotorasib"');
+  });
+
+  it('find_eligible keeps the commas of a phrase it quotes and of a list of NCT IDs', async () => {
+    mockFetch.mockResolvedValue(jsonResponse({ studies: [study('NCT00000004')], totalCount: 1 }));
+    await throttled(() =>
+      runToolContract(findEligible, {
+        ...patient,
+        conditions: ['(asthma), (COPD)'],
+        query: 'NCT00000102, NCT00000103',
+      }),
+    );
+
+    expect(search()?.get('query.cond')).toBe('"(asthma), (COPD)"');
+    expect(search()?.get('query.term')).toBe('(NCT00000102, NCT00000103)');
   });
 });
 

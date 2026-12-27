@@ -7,7 +7,16 @@
  * @module mcp-server/tools/utils/query-text
  */
 
-import { firstBlankRangeSide, firstImpossibleDate } from './expression-syntax.js';
+import type { Context } from '@cyanheads/mcp-ts-core';
+import { type AreaLookup, normalizeAreaNames } from '@/services/clinical-trials/field-search.js';
+import {
+  expandCoteDIvoire,
+  firstBlankRangeSide,
+  firstImpossibleDate,
+  joinOperands,
+  quoteSexAll,
+} from './expression-syntax.js';
+import { searchCountryField } from './location-query.js';
 import { isExpression, quoteQueryTerm } from './query-helpers.js';
 import { unaccentLatin } from './text-fold.js';
 
@@ -154,6 +163,27 @@ export function mapQueryTexts(texts: QueryTexts, change: (text: string) => strin
   return Object.fromEntries(
     Object.entries(texts).map(([param, text]) => [param, text && change(text)]),
   ) as QueryTexts;
+}
+
+/**
+ * The query texts as clinicaltrials_search_studies and
+ * clinicaltrials_get_study_count send and echo them. Upstream matches AREA[]
+ * field names case-sensitively, so a name that misses only by case is corrected
+ * in the caller's own text. A location then gains its search of the country
+ * field, after that check, so that adding it never fetches the field metadata,
+ * and before Côte d’Ivoire gains its second spelling, which it would read as
+ * another place. Commas go last: the location reads them as separators, and the
+ * group of the two spellings can stand beside one.
+ */
+export async function sentQueryTexts(
+  texts: QueryTexts,
+  loadIndex: () => Promise<AreaLookup | undefined>,
+  log: Context['log'],
+): Promise<QueryTexts> {
+  const corrected = await normalizeAreaNames(mapQueryTexts(texts, quoteSexAll), loadIndex, log);
+  return mapQueryTexts(searchCountryField(corrected), (text) =>
+    joinOperands(expandCoteDIvoire(text)),
+  );
 }
 
 /** A pre-request rejection of a malformed `RANGE[]` expression. */

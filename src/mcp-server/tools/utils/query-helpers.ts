@@ -3,7 +3,12 @@
  * @module mcp-server/tools/utils/query-helpers
  */
 
-import { BRACKET_OPERATORS, OPERATOR_WORDS, quoteOperatorWords } from './expression-syntax.js';
+import {
+  BRACKET_OPERATORS,
+  joinOperands,
+  OPERATOR_WORDS,
+  quoteOperatorWords,
+} from './expression-syntax.js';
 
 /**
  * Normalize `string | string[]` to `string[]`.
@@ -227,8 +232,9 @@ export function firstBlankListParam(
  * Actionable message for a parameter supplied with a blank value. Leads with
  * the fix that works on a required parameter too — omitting one of those fails
  * the schema and returns a bare -32602 with no reason and no recovery hint. The
- * empty string it names is the required parameter's case: an optional one left
- * `''` is read as unset (`omitEmptyStrings`) and never draws this message.
+ * empty string it names is the case of a required parameter, and of `nctIds` on
+ * clinicaltrials_search_studies: any other optional one left `''` is read as
+ * unset, by `omitEmptyStrings` or by the framework where the field refuses it.
  */
 export function blankValueMessage(param: string): string {
   return `Parameter '${param}' was supplied with a blank value — an empty or whitespace-only string, an empty list, or a list carrying a blank entry. Supply a value containing non-whitespace, or for a list at least one non-blank entry; omit the parameter entirely only if it is optional and you meant to leave it unset.`;
@@ -281,6 +287,8 @@ export function buildAdvancedFilter(
  *
  * An operator word that is one operand of a term left bare is quoted by itself,
  * in place: `ALL(relapsed)` is sent as `"ALL"(relapsed)` (`quoteOperatorWords`).
+ * A comma between two operands of such a term, which would match nothing, is
+ * sent as `AND`: `(asthma),(COPD)` as `(asthma) AND (COPD)` (`joinOperands`).
  *
  * An embedded `"` is stripped rather than escaped. Upstream Essie has no
  * working escape for a literal quote inside a quoted phrase and does not fail
@@ -291,7 +299,9 @@ export function buildAdvancedFilter(
  */
 export function quoteQueryTerm(term: string): string {
   const sanitized = term.replaceAll('"', '');
-  return readTerm(sanitized) === 'phrase' ? quotedPhrase(sanitized) : quoteOperatorWords(sanitized);
+  return readTerm(sanitized) === 'phrase'
+    ? quotedPhrase(sanitized)
+    : joinOperands(quoteOperatorWords(sanitized));
 }
 
 /**

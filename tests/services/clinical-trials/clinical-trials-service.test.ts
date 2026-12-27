@@ -32,6 +32,7 @@ import {
   type SearchStudiesParams,
 } from '@/services/clinical-trials/clinical-trials-service.js';
 import { normalizeAreaNames } from '@/services/clinical-trials/field-search.js';
+import type { GroupField } from '@/services/clinical-trials/study-groups.js';
 import type { FieldNode } from '@/services/clinical-trials/types.js';
 import {
   AREA_METADATA,
@@ -479,6 +480,781 @@ describe('ClinicalTrialsService', () => {
     });
   });
 
+  describe('grouped counts (#272)', () => {
+    const SPONSOR: GroupField = {
+      piece: 'LeadSponsorName',
+      path: 'protocolSection.sponsorCollaboratorsModule.leadSponsor.name',
+    };
+    const PHASE: GroupField = {
+      piece: 'Phase',
+      path: 'protocolSection.designModule.phases',
+      multiValued: true,
+    };
+
+    interface PageRequest {
+      /** Milliseconds from `servePages` to the request's start. */
+      at: number;
+      /** Its place among the requests sent, from 1. */
+      nth: number;
+      params: URLSearchParams;
+      term: string;
+    }
+    interface PageRule {
+      latencyMs?: number;
+      /** Sent in place of the page. */
+      response?: unknown;
+      /** Studies the page lacks. */
+      short?: number;
+    }
+    interface Outcome {
+      /** Milliseconds from the call to its end. */
+      at: number;
+      err?: McpError;
+      value?: Awaited<ReturnType<ClinicalTrialsService['groupStudies']>>;
+    }
+
+    /** Studies `from` to `from + n` of a cohort: three sponsors in turn, and a phase on every other one. */
+    const studies = (from: number, n: number) =>
+      Array.from({ length: Math.max(0, n) }, (_, i) => ({
+        protocolSection: {
+          sponsorCollaboratorsModule: { leadSponsor: { name: `Sponsor ${(from + i) % 3}` } },
+          designModule: (from + i) % 2 === 0 ? { phases: ['PHASE2', 'PHASE3'] } : {},
+        },
+      }));
+
+    /**
+     * Page a cohort as ClinicalTrials.gov does, its size read from a query such
+     * as `n3000`: 0.7 s a page, the total on the first page alone, and a token on
+     * every full page, the last one included. `rule` changes one request's answer.
+     */
+    function servePages(rule: (request: PageRequest) => PageRule | undefined = () => undefined) {
+      const sent: PageRequest[] = [];
+      const origin = Date.now();
+      mockFetch.mockImplementation((target: string | URL, init?: RequestInit) => {
+        const params = new URL(String(target)).searchParams;
+        const term = params.get('query.term') ?? '';
+        const request = { at: Date.now() - origin, nth: sent.length + 1, params, term };
+        sent.push(request);
+        const { latencyMs = 700, response, short = 0 } = rule(request) ?? {};
+        const total = Number(term.slice(1));
+        const size = Number(params.get('pageSize'));
+        const from = Number(params.get('pageToken') ?? 0);
+        const length = Math.min(size, total - from);
+        const page = jsonResponse({
+          ...(params.has('countTotal') ? { totalCount: total } : {}),
+          studies: studies(from, length - short),
+          ...(length === size ? { nextPageToken: String(from + size) } : {}),
+        });
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => resolve(response ?? page), latencyMs);
+          init?.signal?.addEventListener(
+            'abort',
+            () => {
+              clearTimeout(timer);
+              reject(init.signal?.reason);
+            },
+            { once: true },
+          );
+        });
+      });
+      return sent;
+    }
+
+    const make = (requestTimeoutMs = 30_000) =>
+      new ClinicalTrialsService({ ...testConfig, requestTimeoutMs }, fastOptions);
+
+    /** Group `size` studies by sponsor, asking `delayMs` from now, and note how and when that call ends. */
+    async function group(
+      s: ClinicalTrialsService,
+      size: number,
+      { ctx = createMockContext(), delayMs = 0, fields = [SPONSOR], limit = 25 } = {},
+    ): Promise<Outcome> {
+      if (delayMs > 0) await new Promise((resolve) => setTimeout(resolve, delayMs));
+      const origin = Date.now();
+      return s.groupStudies({ queryTerm: `n${size}` }, fields, limit, ctx).then(
+        (value) => ({ at: Date.now() - origin, value }),
+        (err: McpError) => ({ at: Date.now() - origin, err }),
+      );
+    }
+
+    /** Each call's end: the studies counted, or the reason it failed. */
+    const ends = (outcomes: Outcome[]) =>
+      outcomes.map(({ err, value }) => value?.totalCount ?? err?.data?.reason);
+
+    /**
+     * Three grouped counts at the ceiling, asked together of a service with
+     * nothing under way: two finish and the third is refused for the 38 pages
+     * ahead of it. Pages an earlier call left counted would change that.
+     */
+    async function expectFreeTurn(s: ClinicalTrialsService) {
+      await vi.advanceTimersByTimeAsync(1000);
+      const three = await advanceUntilSettled(Promise.all([1, 2, 3].map(() => group(s, 20_000))));
+      expect(ends(three)).toEqual([20_000, 20_000, 'request_queue_full']);
+      expect(three[2]?.err?.data?.retryAfter).toBe(38);
+    }
+
+    describe('the studies read', () => {
+      it('reads every page once, each with the same criteria, and tallies all of them', async () => {
+        const sent = servePages();
+
+        const result = await advanceUntilSettled(
+          make().groupStudies(
+            {
+              queryTerm: 'n15333',
+              filterOverallStatus: ['COMPLETED'],
+              filterAdvanced: 'AREA[Phase]PHASE2',
+            },
+            [SPONSOR, PHASE],
+            2,
+            createMockContext(),
+          ),
+        );
+
+        expect(sent).toHaveLength(16);
+        const criteria = {
+          format: 'json',
+          'query.term': 'n15333',
+          'filter.overallStatus': 'COMPLETED',
+          'filter.advanced': '(AREA[Phase]PHASE2) AND (NOT AREA[EnrollmentCount]99999999)',
+          fields: 'LeadSponsorName|Phase',
+          // The upstream page, not CT_MAX_PAGE_SIZE (100 here), which bounds what a caller gets.
+          pageSize: '1000',
+        };
+        const [first, ...later] = sent.map(({ params }) => Object.fromEntries(params));
+        expect(first).toEqual({ ...criteria, countTotal: 'true' });
+        expect(later).toEqual(
+          Array.from({ length: 15 }, (_, i) => ({ ...criteria, pageToken: `${(i + 1) * 1000}` })),
+        );
+        expect(result).toEqual({
+          totalCount: 15_333,
+          breakdowns: [
+            {
+              field: 'LeadSponsorName',
+              distinctValues: 3,
+              missingCount: 0,
+              otherCount: 5111,
+              groups: [
+                { value: 'Sponsor 0', count: 5111 },
+                { value: 'Sponsor 1', count: 5111 },
+              ],
+            },
+            {
+              field: 'Phase',
+              multiValued: true,
+              distinctValues: 2,
+              missingCount: 7666,
+              otherCount: 0,
+              groups: [
+                { value: 'PHASE2', count: 7667 },
+                { value: 'PHASE3', count: 7667 },
+              ],
+            },
+          ],
+        });
+      });
+
+      it.each([
+        [0, 1],
+        [1, 1],
+        [1000, 1],
+        [1001, 2],
+        [3000, 3],
+        [20_000, 20],
+      ])(
+        'reads %i studies in %i requests, a token on a full last page or not',
+        async (size, requests) => {
+          const sent = servePages();
+
+          const { value } = await advanceUntilSettled(group(make(), size));
+
+          expect(sent).toHaveLength(requests);
+          expect(value?.totalCount).toBe(size);
+          const counted = value?.breakdowns[0]?.groups.reduce((sum, { count }) => sum + count, 0);
+          expect(counted).toBe(size);
+        },
+      );
+
+      it('leaves the sentinel filter out when unknown enrollment is included', async () => {
+        const sent = servePages();
+
+        await advanceUntilSettled(
+          make().groupStudies(
+            { queryTerm: 'n5', includeUnknownEnrollment: true },
+            [SPONSOR],
+            25,
+            createMockContext(),
+          ),
+        );
+
+        expect(sent[0]?.params.has('filter.advanced')).toBe(false);
+      });
+
+      it('refuses one study past the ceiling on the first page, with the total', async () => {
+        const sent = servePages();
+
+        const { err } = await advanceUntilSettled(group(make(), 20_001));
+
+        expect(sent).toHaveLength(1);
+        expect(err).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          message: '20001 studies match, and groupBy reads at most 20000.',
+          data: { reason: 'cohort_too_large', totalCount: 20_001, maxStudies: 20_000 },
+        });
+      });
+
+      describe('at most 300,000 distinct values, all fields together', () => {
+        /** A page of 1,000 studies that hold 150 values each, half per field, none held twice; `extra` goes to the first. */
+        const wide = (page: number, extra: string[] = []) =>
+          jsonResponse({
+            totalCount: 3000,
+            nextPageToken: String((page + 1) * 1000),
+            studies: Array.from({ length: 1000 }, (_, i) => {
+              const values = (kind: string) =>
+                Array.from({ length: 75 }, (_, n) => `${kind} ${page}-${i}-${n}`);
+              return {
+                protocolSection: {
+                  designModule: { phases: [...values('phase'), ...(i === 0 ? extra : [])] },
+                  conditionsModule: { conditions: values('condition') },
+                },
+              };
+            }),
+          });
+        const CONDITION: GroupField = {
+          piece: 'Condition',
+          path: 'protocolSection.conditionsModule.conditions',
+          multiValued: true,
+        };
+        const fields = [PHASE, CONDITION];
+
+        it('counts exactly that many', async () => {
+          // The last page repeats the second's values.
+          servePages(({ nth }) => ({ response: wide(Math.min(nth, 2) - 1) }));
+
+          const { value } = await advanceUntilSettled(group(make(), 3000, { fields, limit: 1 }));
+
+          expect(value?.breakdowns.map(({ distinctValues }) => distinctValues)).toEqual([
+            150_000, 150_000,
+          ]);
+        });
+
+        it('stops at the page that passes it, and gives its turn back', async () => {
+          const sent = servePages(({ nth, term }) =>
+            term === 'n3000' && nth < 3
+              ? { response: wide(nth - 1, nth === 2 ? ['one more'] : []) }
+              : undefined,
+          );
+          const s = make();
+
+          const { err } = await advanceUntilSettled(group(s, 3000, { fields }));
+
+          expect(sent).toHaveLength(2);
+          expect(err).toMatchObject({
+            code: JsonRpcErrorCode.ValidationError,
+            message:
+              'Phase and Condition hold more than 300000 distinct values among the 3000 studies matching.',
+            data: { reason: 'cohort_too_large', totalCount: 3000, maxValues: 300_000 },
+          });
+          await expectFreeTurn(s);
+        });
+      });
+    });
+
+    describe('pages that do not add up', () => {
+      const tokenRefusals = [
+        [
+          'an outdated token',
+          textResponse(
+            'The data have probably changed while you were paginating. Please restart from the first page.',
+          ),
+        ],
+        ['a malformed token', textResponse('Incorrect pageToken format')],
+      ] as const;
+
+      it.each(tokenRefusals)('fails as cohort_changed on %s', async (_label, response) => {
+        const s = make();
+        servePages(({ nth }) => (nth === 3 ? { response } : undefined));
+
+        const { err, value } = await advanceUntilSettled(group(s, 5000));
+
+        expect(value).toBeUndefined();
+        expect(err).toMatchObject({
+          code: JsonRpcErrorCode.ServiceUnavailable,
+          message:
+            "ClinicalTrials.gov's data changed while its studies were being read: 2000 of 5000 were read, so no groups are given.",
+          data: { reason: 'cohort_changed' },
+        });
+        servePages();
+        await expectFreeTurn(s);
+      });
+
+      it.each([
+        ['a page in the middle', 5000, 2, 4996, 5],
+        ['the last page', 2500, 3, 2496, 3],
+        ['a lone page', 300, 1, 296, 1],
+      ])(
+        'fails as cohort_changed when %s is four studies short',
+        async (_label, size, nth, read, requests) => {
+          const s = make();
+          const sent = servePages((request) => (request.nth === nth ? { short: 4 } : undefined));
+
+          const { err, value } = await advanceUntilSettled(group(s, size));
+
+          expect(value).toBeUndefined();
+          expect(sent).toHaveLength(requests);
+          expect(err?.data).toEqual({ reason: 'cohort_changed' });
+          expect(err?.message).toContain(`${read} of ${size} were read`);
+          servePages();
+          await expectFreeTurn(s);
+        },
+      );
+
+      it('says so at once when no page follows a short first one, whoever has the turn', async () => {
+        const s = make();
+        servePages(({ term }) => (term === 'n300' ? { short: 4 } : undefined));
+        const ahead = [group(s, 20_000), group(s, 20_000)];
+
+        const { at, err } = await advanceUntilSettled(group(s, 300, { delayMs: 3000 }));
+
+        expect(err?.data?.reason).toBe('cohort_changed');
+        expect(at).toBeLessThan(3000);
+        await advanceUntilSettled(Promise.all(ahead));
+      });
+    });
+
+    describe('a walk that meets trouble', () => {
+      const withoutJitter = async <T>(run: () => Promise<T>): Promise<T> => {
+        const jitter = vi.spyOn(Math, 'random').mockReturnValue(0);
+        try {
+          return await run();
+        } finally {
+          jitter.mockRestore();
+        }
+      };
+
+      it('retries one page and goes on', async () => {
+        const sent = servePages(({ nth }) =>
+          nth === 10 ? { response: jsonResponse(null, 429) } : undefined,
+        );
+
+        const { value } = await withoutJitter(() => advanceUntilSettled(group(make(), 20_000)));
+
+        expect(value?.totalCount).toBe(20_000);
+        expect(sent).toHaveLength(21);
+        expect(sent[10]?.params.get('pageToken')).toBe(sent[9]?.params.get('pageToken'));
+      });
+
+      it('ends at the budget without groups when a page hangs, and frees its turn', async () => {
+        const s = make();
+        servePages(({ nth }) => (nth >= 5 ? { latencyMs: 60_000 } : undefined));
+
+        const { at, err, value } = await withoutJitter(() => advanceUntilSettled(group(s, 20_000)));
+
+        expect(value).toBeUndefined();
+        expect(err?.data).toMatchObject({ reason: 'retry_deadline_exceeded', deadlineMs: 50_000 });
+        expect(at).toBe(50_000);
+        servePages();
+        await expectFreeTurn(s);
+      });
+
+      it('reports an outage as what it is, and frees its turn', async () => {
+        const s = make();
+        servePages(({ nth }) => (nth >= 2 ? { response: jsonResponse(null, 503) } : undefined));
+
+        const { err } = await withoutJitter(() => advanceUntilSettled(group(s, 3000)));
+
+        expect(err?.data?.reason).toBe('upstream_unavailable');
+        servePages();
+        await expectFreeTurn(s);
+      });
+
+      // 19 more pages and an answer take 19.5 s, and the first page answers 0.7 s after it is asked for.
+      it.each([
+        ['reads the rest when the budget left just holds it', 29_800, 20, undefined],
+        [
+          'refuses the rest at once when it does not, naming the budget and no queue',
+          29_801,
+          1,
+          { reason: 'retry_deadline_exceeded', deadlineMs: 50_000, path: '/studies' },
+        ],
+      ])('%s', async (_label, usedMs, requests, data) => {
+        const s = make();
+        servePages(() => ({ latencyMs: 0 }));
+        const ctx = createMockContext();
+        await advanceUntilSettled(s.countStudies({ queryTerm: 'n1' }, ctx));
+        await vi.advanceTimersByTimeAsync(usedMs);
+        const sent = servePages();
+
+        const { err } = await advanceUntilSettled(group(s, 20_000, { ctx }));
+
+        expect(sent).toHaveLength(requests);
+        expect(err?.data).toEqual(data);
+      });
+    });
+
+    describe('one walk at a time', () => {
+      it.each([
+        [3, [21_700, 40_700]],
+        [10, [28_700, 47_700]],
+      ])(
+        'finishes two of %i at the ceiling, and refuses each other after one request',
+        async (calls, finishedAt) => {
+          const sent = servePages();
+          const s = make();
+
+          const all = await advanceUntilSettled(
+            Promise.all(Array.from({ length: calls }, () => group(s, 20_000))),
+          );
+
+          expect(all.slice(0, 2).map(({ at, value }) => [at, value?.totalCount])).toEqual(
+            finishedAt.map((at) => [at, 20_000]),
+          );
+          for (const [i, { at, err }] of all.entries()) {
+            if (i < 2) continue;
+            // Its first page answers 0.7 s after its slot, one a second.
+            expect(at).toBe(i * 1000 + 700);
+            expect(err).toMatchObject({
+              code: JsonRpcErrorCode.RateLimited,
+              data: { path: '/studies', reason: 'request_queue_full', retryAfter: 38 },
+            });
+          }
+          expect(sent).toHaveLength(calls + 38);
+        },
+      );
+
+      it('answers a set of one page, and a plain count, without waiting for the turn', async () => {
+        servePages();
+        const s = make();
+        const walk = group(s, 20_000);
+        const small = group(s, 900, { delayMs: 3000 });
+        const plain = (async () => {
+          await new Promise((resolve) => setTimeout(resolve, 8000));
+          const origin = Date.now();
+          await s.countStudies({ queryTerm: 'n5' }, createMockContext());
+          return Date.now() - origin;
+        })();
+
+        const [first, second, countMs] = await advanceUntilSettled(
+          Promise.all([walk, small, plain]),
+        );
+
+        expect(ends([first, second])).toEqual([20_000, 900]);
+        expect(second.at).toBeLessThanOrEqual(2700);
+        expect(countMs).toBeLessThanOrEqual(2700);
+      });
+
+      it('takes the walks in the order they asked', async () => {
+        const sent = servePages();
+        const s = make();
+
+        await advanceUntilSettled(
+          Promise.all([
+            group(s, 4000),
+            group(s, 9000, { delayMs: 100 }),
+            group(s, 2000, { delayMs: 200 }),
+          ]),
+        );
+
+        const later = sent.filter(({ params }) => params.has('pageToken')).map(({ term }) => term);
+        expect(later).toEqual([
+          ...Array.from({ length: 3 }, () => 'n4000'),
+          ...Array.from({ length: 8 }, () => 'n9000'),
+          'n2000',
+        ]);
+      });
+
+      it('refuses a waiting walk once the one ahead has run too slowly to leave it time', async () => {
+        const s = make();
+        const sent = servePages(() => ({ latencyMs: 2400 }));
+
+        const [slow, waiting] = await advanceUntilSettled(
+          Promise.all([group(s, 20_000), group(s, 10_000, { delayMs: 1000 })]),
+        );
+
+        expect(slow.value?.totalCount).toBe(20_000);
+        // Its nine pages and an answer need the last 9.5 s of its budget, and 17
+        // of the 20 pages ahead are read by then, at 41.5 s.
+        expect(waiting.at).toBe(40_500);
+        expect(waiting.err?.data).toEqual({
+          path: '/studies',
+          reason: 'request_queue_full',
+          retryAfter: 3,
+        });
+        expect(sent.filter(({ term }) => term === 'n10000')).toHaveLength(1);
+      });
+
+      it.each([
+        ['waiting', 1],
+        ['running', 0],
+      ])('frees the turn when a %s walk is cancelled', async (_state, cancelled) => {
+        servePages();
+        const s = make();
+        const caller = new AbortController();
+        const sizes = [20_000, 10_000, 10_000];
+        setTimeout(() => caller.abort(), 6000);
+
+        const all = await advanceUntilSettled(
+          Promise.all(
+            sizes.map((size, i) =>
+              group(s, size, {
+                delayMs: i * 100,
+                ctx: createMockContext(i === cancelled ? { signal: caller.signal } : {}),
+              }),
+            ),
+          ),
+        );
+
+        expect(all[cancelled]?.err?.message).toBe('Request cancelled by caller');
+        expect(all[cancelled]?.at).toBe(6000 - cancelled * 100);
+        expect(all.filter((_, i) => i !== cancelled).map(({ value }) => value?.totalCount)).toEqual(
+          sizes.filter((_, i) => i !== cancelled),
+        );
+        await expectFreeTurn(s);
+      });
+    });
+
+    describe('the names groupBy takes', () => {
+      const node = (
+        name: string,
+        piece: string,
+        type: string,
+        rest: Partial<FieldNode> = {},
+      ): FieldNode => ({ name, piece, type, sourceType: 'TEXT', ...rest });
+      const struct = (name: string, piece: string, children: FieldNode[], type = piece) =>
+        node(name, piece, type, { sourceType: 'STRUCT', children });
+
+      /** Node fields verbatim from the live tree (2026-12-27), beside the ones RECORD_METADATA holds. */
+      const metadata: FieldNode[] = [
+        ...RECORD_METADATA,
+        {
+          name: 'protocolSection',
+          children: [
+            {
+              name: 'statusModule',
+              children: [
+                struct(
+                  'startDateStruct',
+                  'StartDateStruct',
+                  [
+                    node('date', 'StartDate', 'PartialDate', { sourceType: 'DATE' }),
+                    node('type', 'StartDateType', 'DateType'),
+                  ],
+                  'PartialDateStruct',
+                ),
+                struct(
+                  'studyFirstPostDateStruct',
+                  'StudyFirstPostDateStruct',
+                  [node('date', 'StudyFirstPostDate', 'NormalizedDate', { sourceType: 'DATE' })],
+                  'DateStruct',
+                ),
+              ],
+            },
+            struct('descriptionModule', 'DescriptionModule', [
+              node('briefSummary', 'BriefSummary', 'markup', { sourceType: 'MARKUP' }),
+              node('detailedDescription', 'DetailedDescription', 'markup', {
+                sourceType: 'MARKUP',
+              }),
+            ]),
+            struct('designModule', 'DesignModule', [
+              node('phases', 'Phase', 'Phase[]', { altPieceNames: ['PHASE'] }),
+              struct('enrollmentInfo', 'EnrollmentInfo', [
+                node('count', 'EnrollmentCount', 'integer', { sourceType: 'NUMERIC' }),
+                node('type', 'EnrollmentType', 'EnrollmentType'),
+              ]),
+            ]),
+            {
+              name: 'contactsLocationsModule',
+              children: [
+                {
+                  name: 'locations',
+                  type: 'Location[]',
+                  children: [
+                    node('country', 'LocationCountry', 'text', { altPieceNames: ['COUNTRY'] }),
+                    node('geoPoint', 'LocationGeoPoint', 'GeoPoint'),
+                  ],
+                },
+              ],
+            },
+          ],
+        },
+      ];
+
+      const resolve = (names: string[], s = make(), ctx = createMockContext()) =>
+        advanceUntilSettled(s.resolveGroupFields(names, ctx));
+      const refusal = (names: string[]): Promise<McpError> =>
+        resolve(names).then(
+          () => {
+            throw new Error('expected a rejection');
+          },
+          (err: McpError) => err,
+        );
+
+      beforeEach(() => {
+        mockFetch.mockImplementation(() => Promise.resolve(jsonResponse(metadata)));
+      });
+
+      it.each([
+        ['LeadSponsorName'],
+        ['leadsponsorname'],
+        ['sponsor'],
+        ['LEAD-SPONSOR'],
+        ['protocolSection.sponsorCollaboratorsModule.leadSponsor.name'],
+        ['PROTOCOLSECTION.sponsorCollaboratorsModule.leadsponsor.name'],
+      ])('reads %s as LeadSponsorName', async (name) => {
+        expect(await resolve([name])).toEqual([SPONSOR]);
+      });
+
+      it.each([
+        ['country', 'LocationCountry', { multiValued: true }],
+        ['city', 'LocationCity', { multiValued: true }],
+        ['phase', 'Phase', { multiValued: true }],
+        ['Recruitment Status', 'OverallStatus', {}],
+        // The alt name as written; the group Collaborator has it only in another case.
+        ['COLLABORATOR', 'CollaboratorName', { multiValued: true }],
+        ['INTERVENTION', 'InterventionName', { multiValued: true }],
+        ['StartDate', 'StartDate', { interval: 'year' }],
+        ['StartYear', 'StartDate', { interval: 'year' }],
+        ['startyear', 'StartDate', { interval: 'year' }],
+        ['StudyFirstPostYear', 'StudyFirstPostDate', { interval: 'year' }],
+        ['LastUpdatePostYear', 'LastUpdatePostDate', { interval: 'year' }],
+      ])('reads %s as %s', async (name, piece, grouping) => {
+        const [field, ...others] = await resolve([name]);
+
+        expect(others).toEqual([]);
+        expect(field).toEqual({ piece, path: expect.any(String), ...grouping });
+      });
+
+      it('gives a field named twice one place, in the order first named', async () => {
+        const fields = await resolve(['StartYear', 'sponsor', 'StartDate', 'LeadSponsorName']);
+
+        expect(fields.map(({ piece }) => piece)).toEqual(['StartDate', 'LeadSponsorName']);
+      });
+
+      it.each([
+        [
+          'EnrollmentCount',
+          "groupBy cannot use 'EnrollmentCount': it is a number; count ranges of it instead, one call each, as advancedFilter AREA[EnrollmentCount]RANGE[100, 499] does.",
+        ],
+        [
+          'BriefSummary',
+          "groupBy cannot use 'BriefSummary': it is free text, which rarely repeats between studies; count the studies with a word in it instead, one call each, as advancedFilter AREA[BriefSummary]funding does.",
+        ],
+        [
+          'nctid',
+          'groupBy cannot use \'NCTId\': it holds NCT IDs, which identify single studies; list them instead, as clinicaltrials_search_studies with fields=["NCTId"] does.',
+        ],
+        [
+          'LocationGeoPoint',
+          "groupBy cannot use 'LocationGeoPoint': it holds coordinates; group by LocationCity, LocationState, or LocationCountry instead.",
+        ],
+        [
+          'LeadSponsor',
+          "'LeadSponsor' is a group of fields; group by one of its leaf pieces: 'LeadSponsorName', 'LeadSponsorClass'.",
+        ],
+        [
+          'collaborator',
+          "'Collaborator' is a group of fields; group by one of its leaf pieces: 'CollaboratorName', 'CollaboratorClass'.",
+        ],
+        // Only a leaf that can be grouped by is offered: EnrollmentCount is a number.
+        [
+          'EnrollmentInfo',
+          "'EnrollmentInfo' is a group of fields; group by one of its leaf pieces: 'EnrollmentType'.",
+        ],
+        [
+          'DescriptionModule',
+          "'DescriptionModule' is a group of fields, and groupBy can use none of its leaf pieces: 'BriefSummary', 'DetailedDescription'.",
+        ],
+        [
+          'SponsorCollaboratorsModule',
+          '\'SponsorCollaboratorsModule\' holds only groups of fields; call clinicaltrials_get_field_definitions with mode="drill" and path="protocolSection.sponsorCollaboratorsModule" to find its leaf pieces.',
+        ],
+        [
+          'status',
+          "'status' is not a field of the study record, and groupBy takes no index-only piece such as NumLocations. Did you mean 'OverallStatus', 'LocationStatus'?",
+        ],
+        [
+          'year',
+          "'year' is not a field of the study record, and groupBy takes no index-only piece such as NumLocations. Name one such as LeadSponsorName, LocationCountry, Phase, or StartDate, which groups by year.",
+        ],
+        [
+          'constructor',
+          "'constructor' is not a field of the study record, and groupBy takes no index-only piece such as NumLocations. Name one such as LeadSponsorName, LocationCountry, Phase, or StartDate, which groups by year.",
+        ],
+      ])('refuses %s, naming what to use instead', async (name, message) => {
+        const err = await refusal([name]);
+
+        expect(err.message).toBe(message);
+        expect(err).toMatchObject({
+          code: JsonRpcErrorCode.ValidationError,
+          data: {
+            reason: 'field_invalid',
+            invalid: [name],
+            recovery: { hint: expect.stringMatching(/^Give groupBy leaf pieces /) },
+          },
+        });
+      });
+
+      it('never suggests a field it would refuse', async () => {
+        const { message } = await refusal(['Enrollment']);
+
+        expect(message).toContain("Did you mean 'EnrollmentType'?");
+      });
+
+      it('names every refused field in one error, and marks each argument to send back', async () => {
+        const err = await refusal(['EnrollmentCount', 'Phase', 'NumLocations', 'BriefSummary']);
+
+        expect(err.data?.invalid).toEqual(['EnrollmentCount', 'NumLocations', 'BriefSummary']);
+        expect(err.message).toMatch(
+          /^groupBy cannot use 'EnrollmentCount'.* 'NumLocations' is not/,
+        );
+        expect(err.message).toMatch(/groupBy cannot use 'BriefSummary': [^']+ does\.$/);
+        expect(err.literals).toEqual([
+          'AREA[EnrollmentCount]RANGE[100, 499]',
+          'AREA[BriefSummary]funding',
+        ]);
+      });
+
+      it('reads the metadata once, and no index-only tier for a name it does not know', async () => {
+        const s = make();
+        await resolve(['LeadSponsorName'], s);
+        await expect(resolve(['NumLocations'], s)).rejects.toThrow();
+
+        expect(mockFetch.mock.calls.map(([url]) => new URL(String(url)).search)).toEqual([
+          '?includeHistoricOnly=true',
+        ]);
+      });
+
+      it('reads the metadata again when the first read fails, and keeps it for later calls', async () => {
+        const s = make();
+        mockFetch.mockImplementationOnce(() => Promise.resolve(jsonResponse(null, 503)));
+
+        expect(await resolve(['sponsor'], s)).toEqual([SPONSOR]);
+        expect(await resolve(['LeadSponsorName'], s)).toEqual([SPONSOR]);
+        expect(mockFetch).toHaveBeenCalledTimes(2);
+      });
+
+      it('fails rather than guess when the metadata cannot be read', async () => {
+        mockFetch.mockImplementation(() => Promise.resolve(jsonResponse(null, 503)));
+
+        const err = await refusal(['LeadSponsorName']);
+
+        expect(err.data?.reason).toBe('upstream_unavailable');
+      });
+
+      it("ends on the caller's cancellation without a second read", async () => {
+        const caller = new AbortController();
+        mockFetch.mockImplementation(() => {
+          caller.abort();
+          return Promise.resolve(jsonResponse(null, 503));
+        });
+
+        await expect(
+          resolve(['LeadSponsorName'], make(), createMockContext({ signal: caller.signal })),
+        ).rejects.toThrow('Request cancelled by caller');
+        expect(mockFetch).toHaveBeenCalledTimes(1);
+      });
+    });
+  });
+
   describe('getStudy', () => {
     it('fetches a single study by NCT ID', async () => {
       const study = { protocolSection: { identificationModule: { nctId: 'NCT12345678' } } };
@@ -511,6 +1287,98 @@ describe('ClinicalTrialsService', () => {
 
       const calledUrl = new URL(mockFetch.mock.calls[0]![0] as string);
       expect(calledUrl.pathname).toContain('NCT12345678');
+    });
+  });
+
+  // Record bodies as /studies/{nctId}?fields=NCTId,LargeDocumentModule answered them (2026-12-27).
+  describe('getStudyDocuments (#271)', () => {
+    const protocol = {
+      typeAbbrev: 'Prot',
+      hasProtocol: true,
+      hasSap: false,
+      hasIcf: false,
+      label: 'Study Protocol',
+      date: '2021-10-04',
+      uploadDate: '2023-01-19T15:00',
+      filename: 'Prot_000.pdf',
+      size: 4878676,
+    };
+    const analysisPlan = {
+      typeAbbrev: 'SAP',
+      hasProtocol: false,
+      hasSap: true,
+      hasIcf: false,
+      label: 'Statistical Analysis Plan',
+      date: '2021-09-28',
+      uploadDate: '2023-01-19T15:01',
+      filename: 'SAP_001.pdf',
+      size: 8100911,
+    };
+    const record = (nctId: string, largeDocs?: unknown[]) => ({
+      protocolSection: { identificationModule: { nctId } },
+      ...(largeDocs ? { documentSection: { largeDocumentModule: { largeDocs } } } : {}),
+    });
+
+    it('lists the documents in record order, each with where its file is served', async () => {
+      mockFetch.mockResolvedValue(jsonResponse(record('NCT04184622', [protocol, analysisPlan])));
+
+      expect(await service.getStudyDocuments('NCT04184622', createMockContext())).toEqual({
+        nctId: 'NCT04184622',
+        documents: [
+          {
+            ...protocol,
+            downloadUrl: 'https://cdn.clinicaltrials.gov/large-docs/22/NCT04184622/Prot_000.pdf',
+          },
+          {
+            ...analysisPlan,
+            downloadUrl: 'https://cdn.clinicaltrials.gov/large-docs/22/NCT04184622/SAP_001.pdf',
+          },
+        ],
+      });
+      const calledUrl = new URL(mockFetch.mock.calls[0]![0] as string);
+      expect(calledUrl.pathname).toBe('/v2/studies/NCT04184622');
+      expect(calledUrl.searchParams.get('fields')).toBe('NCTId,LargeDocumentModule');
+    });
+
+    it('answers a previous ID with the current one, where the files are', async () => {
+      mockFetch.mockResolvedValue(jsonResponse(record('NCT00756652', [protocol])));
+
+      const { documents, nctId } = await service.getStudyDocuments(
+        'NCT00495534',
+        createMockContext(),
+      );
+      expect(nctId).toBe('NCT00756652');
+      expect(documents.map(({ downloadUrl }) => downloadUrl)).toEqual([
+        'https://cdn.clinicaltrials.gov/large-docs/52/NCT00756652/Prot_000.pdf',
+      ]);
+    });
+
+    it('answers a study with nothing uploaded with no documents', async () => {
+      mockFetch.mockResolvedValue(jsonResponse(record('NCT00000102')));
+
+      expect(await service.getStudyDocuments('NCT00000102', createMockContext())).toEqual({
+        nctId: 'NCT00000102',
+        documents: [],
+      });
+    });
+
+    it('leaves out an entry with no filename, which has no file to read', async () => {
+      const { filename: _filename, ...unnamed } = protocol;
+      mockFetch.mockResolvedValue(jsonResponse(record('NCT04184622', [unnamed, analysisPlan])));
+
+      const { documents } = await service.getStudyDocuments('NCT04184622', createMockContext());
+      expect(documents.map(({ filename }) => filename)).toEqual(['SAP_001.pdf']);
+    });
+
+    it('reports an unknown study as study_not_found', async () => {
+      mockFetch.mockResolvedValue(textResponse('NCT number NCT99999999 not found', 404));
+
+      await expect(
+        service.getStudyDocuments('NCT99999999', createMockContext()),
+      ).rejects.toMatchObject({
+        code: JsonRpcErrorCode.NotFound,
+        data: { reason: 'study_not_found' },
+      });
     });
   });
 
@@ -3011,7 +3879,7 @@ describe('ClinicalTrialsService', () => {
 
       expect(err.code).toBe(JsonRpcErrorCode.Timeout);
       expect(err.message).toBe(
-        'ClinicalTrials.gov sent no answer to /studies/NCT12345678 within 2000 ms on the last attempt',
+        'ClinicalTrials.gov sent no complete answer to /studies/NCT12345678 within 2000 ms on the last attempt',
       );
       expect(err.data).toEqual({
         path: '/studies/NCT12345678',
@@ -9571,6 +10439,69 @@ describe('ClinicalTrialsService', () => {
     });
   });
 
+  describe('a grouped count, through the tool (#272)', () => {
+    /** The tool's answer to `groupBy` over a set of `totalCount` studies. */
+    const answer = async (groupBy: string, totalCount: number) => {
+      mockFetch.mockImplementation((url: string | URL) =>
+        Promise.resolve(
+          jsonResponse(
+            String(url).includes('/studies/metadata')
+              ? [
+                  ...RECORD_METADATA,
+                  { name: 'count', piece: 'EnrollmentCount', type: 'integer' },
+                  { name: 'summary', piece: 'BriefSummary', type: 'markup' },
+                ]
+              : {
+                  totalCount,
+                  studies: Array.from({ length: Math.min(totalCount, 1000) }, () => ({
+                    protocolSection: { statusModule: { overallStatus: 'COMPLETED' } },
+                  })),
+                },
+          ),
+        ),
+      );
+      initClinicalTrialsService();
+      const result = await advanceUntilSettled(
+        runToolContract(getStudyCount, { query: 'asthma', groupBy, groupLimit: 1 }),
+      );
+      return {
+        structured: result.structuredContent,
+        text: (result.content as { text: string }[])[0]!.text,
+      };
+    };
+
+    it('answers with the groups on both surfaces', async () => {
+      const { structured, text } = await answer('overallstatus', 3);
+
+      expect(structured).toEqual({
+        totalCount: 3,
+        breakdowns: [
+          {
+            field: 'OverallStatus',
+            distinctValues: 1,
+            missingCount: 0,
+            otherCount: 0,
+            groups: [{ value: 'COMPLETED', count: 3 }],
+          },
+        ],
+        searchCriteria: { query: 'asthma', sentinelFilterActive: true },
+      });
+      expect(text).toContain('| COMPLETED | 3 |');
+    });
+
+    // A Markdown escape inside one would travel back with a caller's next call.
+    it('writes each argument it offers instead as a code span', async () => {
+      const refused = await answer('EnrollmentCount,BriefSummary,NCTId', 3);
+      expect(refused.text).toContain('`AREA[EnrollmentCount]RANGE[100, 499]`');
+      expect(refused.text).toContain('`AREA[BriefSummary]funding`');
+      expect(refused.text).toContain('`fields=["NCTId"]`');
+
+      const tooLarge = await answer('OverallStatus', 24_808);
+      expect(tooLarge.text).toContain('`AREA[StudyFirstPostDate]RANGE[2020-01-01, MAX]`');
+      expect(tooLarge.text).toContain('`AREA[Phase]PHASE3`');
+    });
+  });
+
   describe('a body that is only `Search error`, through the tools (#246)', () => {
     const query = 'AREA[StartDate]2024-13-01';
     const unreadable = {
@@ -9799,7 +10730,7 @@ describe('ClinicalTrialsService', () => {
 
         expect(err.code).toBe(JsonRpcErrorCode.Timeout);
         expect(err.message).toBe(
-          'ClinicalTrials.gov sent no answer to /studies/NCT12345678 within 2000 ms on the last attempt',
+          'ClinicalTrials.gov sent no complete answer to /studies/NCT12345678 within 2000 ms on the last attempt',
         );
         expect(err.data).toEqual({
           path: '/studies/NCT12345678',
@@ -9840,19 +10771,32 @@ describe('ClinicalTrialsService', () => {
         expect(sent).toHaveLength(3);
       });
 
-      it('reports the deadline when an attempt timed out after the 429', async () => {
-        const shortAttempts = new ClinicalTrialsService(
-          { ...testConfig, requestTimeoutMs: 2000 },
-          { ...fastOptions, maxRetries: 100 },
-        );
-        respond(jsonResponse(null, 429), 'hang');
+      // The jitter decides whether the budget cuts the 25th attempt short or that
+      // attempt first times out by itself, with too little left for another.
+      it.each([
+        ['at the deadline, inside its last attempt', 0.5, BUDGET_MS],
+        ['just before it, with no time for another attempt', 0.28, 49_976],
+      ])(
+        'reports the deadline when an attempt timed out after the 429: a call that ends %s',
+        async (_end, random, endsAt) => {
+          const shortAttempts = new ClinicalTrialsService(
+            { ...testConfig, requestTimeoutMs: 2000 },
+            { ...fastOptions, maxRetries: 100 },
+          );
+          respond(jsonResponse(null, 429), 'hang');
+          const jitter = vi.spyOn(Math, 'random').mockReturnValue(random);
+          let outcome: Awaited<ReturnType<typeof failure>>;
+          try {
+            outcome = await failure(shortAttempts.searchStudies({}, createMockContext()));
+          } finally {
+            jitter.mockRestore();
+          }
 
-        const { err, at } = await failure(shortAttempts.searchStudies({}, createMockContext()));
-
-        expect(at).toBe(BUDGET_MS);
-        expect(err.code).toBe(JsonRpcErrorCode.Timeout);
-        expect(err.data).toMatchObject(deadline);
-      });
+          expect(outcome.at).toBe(endsAt);
+          expect(outcome.err.code).toBe(JsonRpcErrorCode.Timeout);
+          expect(outcome.err.data).toMatchObject(deadline);
+        },
+      );
     });
 
     describe('one budget per call', () => {
@@ -11917,7 +12861,7 @@ describe('ClinicalTrialsService', () => {
             expect(text).toContain(message);
             expect(text).toContain(`Recovery: ${RECOVERY_HINTS.request_queue_full}`);
             expect(text).toContain(
-              `(reason request_queue_full · retryable · retry after ${data.retryAfter})`,
+              `(reason request_queue_full · retryable · retry after ${data.retryAfter} s)`,
             );
           }
         });

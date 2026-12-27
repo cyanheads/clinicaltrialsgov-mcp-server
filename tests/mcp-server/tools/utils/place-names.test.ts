@@ -7,9 +7,13 @@
 import { describe, expect, it } from 'vitest';
 import {
   countryFieldValue,
+  countryOfCode,
+  countryParts,
   isCountryInitials,
   isCountryName,
   isPartOfCountry,
+  isPartReadAsWhole,
+  isSameCountry,
   isUnitedStates,
   isUnmistakableCountry,
   isWiderThanCity,
@@ -393,6 +397,90 @@ describe('isWiderThanCity', () => {
   });
 });
 
+describe('countryParts', () => {
+  it.each([
+    ['Texas', [['United States', 'Texas']]],
+    ['d.c.', [['United States', 'District of Columbia']]],
+    ['OR', [['United States', 'Oregon']]],
+    ['Georgia', [['United States', 'Georgia']]],
+    ['ON', [['Canada', 'Ontario']]],
+    ['Québec', [['Canada', 'Quebec']]],
+    ['Newfoundland', [['Canada', 'Newfoundland and Labrador']]],
+    ['NSW', [['Australia', 'New South Wales']]],
+    ['Victoria', [['Australia', 'Victoria']]],
+    ['Scotland', [['United Kingdom', 'Scotland']]],
+    ['the West Bank', [['Palestinian Territories', 'West Bank']]],
+    // Two states of two countries share these codes.
+    [
+      'WA',
+      [
+        ['United States', 'Washington'],
+        ['Australia', 'Western Australia'],
+      ],
+    ],
+    [
+      'NT',
+      [
+        ['Canada', 'Northwest Territories'],
+        ['Australia', 'Northern Territory'],
+      ],
+    ],
+    ['Boston', []],
+    ['Canada', []],
+    ['Washington DC', []],
+    ['constructor', []],
+    ['', []],
+  ] as const)('gives %j as %j', (place, parts) => {
+    expect(countryParts(place)).toEqual(parts.map(([country, name]) => ({ country, name })));
+  });
+});
+
+describe('isPartReadAsWhole', () => {
+  it.each([
+    ['Scotland', true],
+    ['the West Bank', true],
+    ['Bohemia', true],
+    ['CA', false],
+    ['Ontario', false],
+    ['United Kingdom', false],
+    ['toString', false],
+  ])('%j: %j', (place, expected) => {
+    expect(isPartReadAsWhole(place)).toBe(expected);
+  });
+});
+
+describe('countryOfCode', () => {
+  it.each([
+    ['CA', 'Canada'],
+    ['de', 'Germany'],
+    ['AU', 'Australia'],
+    ['WA', undefined],
+    ['ON', undefined],
+    // Withdrawn, and named by some runtimes only.
+    ['NH', undefined],
+    ['USA', undefined],
+    ['C', undefined],
+    ['98', undefined],
+    ['', undefined],
+  ])('gives %j as %j', (code, country) => {
+    expect(countryOfCode(code)).toBe(country);
+  });
+});
+
+describe('isSameCountry', () => {
+  it.each([
+    ['USA', 'United States', true],
+    ['the U.K.', 'Great Britain', true],
+    ['México', 'Mexico', true],
+    ['Türkiye', 'Turkey', true],
+    ['Trinidad & Tobago', 'Trinidad and Tobago', true],
+    ['Georgia', 'United States', false],
+    ['South Korea', 'North Korea', false],
+  ])('%j and %j: %j', (a, b, expected) => {
+    expect(isSameCountry(a, b)).toBe(expected);
+  });
+});
+
 describe('what a place name can stand for', () => {
   const PROVINCES = 'AB BC MB NB NL NS NT NU ON PE QC SK YT NSW VIC QLD SA WA TAS ACT';
   it.each([
@@ -425,6 +513,7 @@ describe('what a place name can stand for', () => {
     ['U.A.E.', true, true],
     ['Czech Republic', false, true],
     ['Korea, Republic of', false, true],
+    ["Côte d'Ivoire", false, true],
     ['Holland', false, false],
     ['GB', false, false],
     ['Canada', false, false],

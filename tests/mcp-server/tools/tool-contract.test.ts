@@ -25,12 +25,16 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { readMarkdown } from '../../helpers/commonmark.js';
 import { loadStudyFixture } from '../../helpers/format-parity.js';
 
-const { mockGetService } = vi.hoisted(() => ({
+const { mockGetService, mockReadDocument } = vi.hoisted(() => ({
   mockGetService: vi.fn(),
+  mockReadDocument: vi.fn(),
 }));
 
 vi.mock('@/services/clinical-trials/clinical-trials-service.js', () => ({
   getClinicalTrialsService: mockGetService,
+}));
+vi.mock('@/services/study-documents/study-document-service.js', () => ({
+  getStudyDocumentService: () => ({ read: mockReadDocument }),
 }));
 
 import { findEligible } from '@/mcp-server/tools/definitions/find-eligible.tool.js';
@@ -38,6 +42,7 @@ import { getFieldDefinitions } from '@/mcp-server/tools/definitions/get-field-de
 import { getFieldValues } from '@/mcp-server/tools/definitions/get-field-values.tool.js';
 import { getStudy } from '@/mcp-server/tools/definitions/get-study.tool.js';
 import { getStudyCount } from '@/mcp-server/tools/definitions/get-study-count.tool.js';
+import { getStudyDocument } from '@/mcp-server/tools/definitions/get-study-document.tool.js';
 import { getStudyResults } from '@/mcp-server/tools/definitions/get-study-results.tool.js';
 import { searchStudies } from '@/mcp-server/tools/definitions/search-studies.tool.js';
 import { RECOVERY_HINTS } from '@/mcp-server/tools/utils/recovery-hints.js';
@@ -95,7 +100,10 @@ const mockService = {
   getMetadata: vi.fn(),
   getStudiesBatch: vi.fn(),
   getStudy: vi.fn(),
+  getStudyDocuments: vi.fn(),
+  groupStudies: vi.fn(),
   maxPageSize: 200,
+  resolveGroupFields: vi.fn(),
   searchFieldDefinitions: vi.fn(),
   searchStudies: vi.fn(),
 };
@@ -110,7 +118,30 @@ beforeEach(() => {
     totalCount: 1,
   });
   mockService.countStudies.mockResolvedValue(1);
+  mockService.resolveGroupFields.mockResolvedValue([
+    { piece: 'Phase', path: 'protocolSection.designModule.phases', multiValued: true },
+  ]);
   mockService.getStudy.mockResolvedValue(completedStudy);
+  mockService.getStudyDocuments.mockResolvedValue({
+    nctId: 'NCT03722472',
+    documents: [
+      {
+        filename: 'Prot_SAP_000.pdf',
+        hasProtocol: true,
+        hasSap: true,
+        downloadUrl: 'https://cdn.clinicaltrials.gov/large-docs/72/NCT03722472/Prot_SAP_000.pdf',
+      },
+    ],
+  });
+  mockReadDocument.mockResolvedValue({
+    characters: 26,
+    contentsPages: [],
+    garbledPages: [],
+    missingCharacterMaps: [],
+    outline: [{ level: 1, page: 2, title: 'Sample size' }],
+    pages: ['Protocol', 'Sample size is 120'],
+    textlessPages: [],
+  });
   mockService.getStudiesBatch.mockResolvedValue([completedStudy]);
   mockService.getMetadata.mockResolvedValue(metadata);
   mockService.searchFieldDefinitions.mockResolvedValue({
@@ -211,6 +242,50 @@ toolContractSuite(getStudy, {
         expect(structured.study).toBeDefined();
         expect(JSON.stringify(result.content)).toContain('NCT03722472');
       },
+    },
+  ],
+});
+
+toolContractSuite(getStudyDocument, {
+  success: [
+    {
+      name: 'returns the outline of the only document',
+      input: { nctId: 'NCT03722472' },
+      expected: { totalPages: 2, outline: [{ level: 1, page: 2, title: 'Sample size' }] },
+    },
+    {
+      name: 'returns the passages holding a phrase',
+      input: { nctId: 'NCT03722472', find: 'sample size' },
+      expected: {
+        terms: [{ term: 'sample size', matches: 1, onPages: '2' }],
+        passages: [{ page: 2, terms: ['sample size'], matches: 1, text: 'Sample size is 120' }],
+        totalPassages: 1,
+      },
+    },
+    {
+      name: 'returns whole pages',
+      input: { nctId: 'NCT03722472', pages: '1' },
+      expected: { pages: [{ page: 1, text: 'Protocol' }] },
+    },
+  ],
+  errors: [
+    {
+      name: 'rejects a find entry with nothing to match on',
+      input: { nctId: 'NCT03722472', find: ['sample size', '≥'] },
+      code: JsonRpcErrorCode.ValidationError,
+      reason: 'blank_value',
+    },
+    {
+      name: 'rejects a page list it cannot read',
+      input: { nctId: 'NCT03722472', pages: '0' },
+      code: JsonRpcErrorCode.ValidationError,
+      reason: 'pages_invalid',
+    },
+    {
+      name: 'rejects a document the study does not have',
+      input: { nctId: 'NCT03722472', document: 'icf' },
+      code: JsonRpcErrorCode.NotFound,
+      reason: 'document_not_found',
     },
   ],
 });
@@ -682,6 +757,15 @@ describe('service-thrown reasons carry the declaring tool hint on the wire', () 
       run: () => runToolContract(getStudy, { nctId: 'NCT00000000' }),
     },
     {
+      name: 'get_study_document study_not_found',
+      reason: 'study_not_found' as const,
+      arrange: () =>
+        mockService.getStudyDocuments.mockRejectedValue(
+          notFound('Study NCT00000000 not found', { reason: 'study_not_found' }),
+        ),
+      run: () => runToolContract(getStudyDocument, { nctId: 'NCT00000000' }),
+    },
+    {
       name: 'get_field_values field_invalid',
       reason: 'field_invalid' as const,
       arrange: () =>
@@ -712,6 +796,31 @@ describe('service-thrown reasons carry the declaring tool hint on the wire', () 
       reason: 'request_too_long' as const,
       arrange: () => mockService.countStudies.mockRejectedValue(tooLong()),
       run: () => runToolContract(getStudyCount, { query: 'a'.repeat(9099) }),
+    },
+    {
+      name: 'get_study_count cohort_too_large',
+      reason: 'cohort_too_large' as const,
+      arrange: () =>
+        mockService.groupStudies.mockRejectedValue(
+          validationError('24808 studies match, and groupBy reads at most 20000.', {
+            reason: 'cohort_too_large',
+            totalCount: 24_808,
+            maxStudies: 20_000,
+          }),
+        ),
+      run: () => runToolContract(getStudyCount, { conditionQuery: 'diabetes', groupBy: 'Phase' }),
+    },
+    {
+      name: 'get_study_count cohort_changed',
+      reason: 'cohort_changed' as const,
+      arrange: () =>
+        mockService.groupStudies.mockRejectedValue(
+          serviceUnavailable(
+            "ClinicalTrials.gov's data changed while its studies were being read: 2000 of 5000 were read, so no groups are given.",
+            { reason: 'cohort_changed' },
+          ),
+        ),
+      run: () => runToolContract(getStudyCount, { conditionQuery: 'asthma', groupBy: 'Phase' }),
     },
     {
       name: 'get_field_values request_too_long',
@@ -773,6 +882,61 @@ describe('service-thrown reasons carry the declaring tool hint on the wire', () 
     expect(error.data.reason).toBe(reason);
     expect(error.data.recovery).toEqual({ hint: RECOVERY_HINTS[reason] });
     expect(text).toContain(`Recovery: ${RECOVERY_HINTS[reason]}`);
+  });
+});
+
+describe('get_study_count grouping contracts (#272)', () => {
+  it('declares both of its reasons, only the one a repeat clears as retryable', () => {
+    const declared = getStudyCount.errors?.filter((e) => e.reason.startsWith('cohort_'));
+
+    expect(declared).toEqual([
+      {
+        reason: 'cohort_too_large',
+        code: JsonRpcErrorCode.ValidationError,
+        when: 'groupBy was given, and more than 20,000 studies match or the fields named hold more than 300,000 distinct values among them. The error carries the totalCount.',
+        recovery: RECOVERY_HINTS.cohort_too_large,
+        thrownBy: 'service',
+      },
+      {
+        reason: 'cohort_changed',
+        code: JsonRpcErrorCode.ServiceUnavailable,
+        when: 'ClinicalTrials.gov updated its data while groupBy was reading the matching studies, so the pages no longer add up to one set.',
+        recovery: RECOVERY_HINTS.cohort_changed,
+        retryable: true,
+        thrownBy: 'service',
+      },
+    ]);
+  });
+
+  it.each([
+    [
+      'the total and the limit of a set too large',
+      validationError('24808 studies match, and groupBy reads at most 20000.', {
+        reason: 'cohort_too_large',
+        totalCount: 24_808,
+        maxStudies: 20_000,
+      }),
+      { totalCount: 24_808, maxStudies: 20_000 },
+      ['24808 studies match', 'groupBy reads at most 20000', '(reason cohort_too_large)'],
+    ],
+    [
+      'that a changed set can be asked for again',
+      serviceUnavailable('2000 of 5000 were read, so no groups are given.', {
+        reason: 'cohort_changed',
+      }),
+      { retryable: true },
+      ['2000 of 5000 were read', '(reason cohort_changed · retryable)'],
+    ],
+  ])('says on both surfaces %s', async (_label, thrown, data, said) => {
+    mockService.groupStudies.mockRejectedValue(thrown);
+
+    const result = await runToolContract(getStudyCount, { query: 'x', groupBy: 'Phase' });
+    const { error } = result.structuredContent as { error: { data: Record<string, unknown> } };
+    const text = readMarkdown((result.content as { text: string }[])[0]!.text);
+
+    expect(error.data).toMatchObject(data);
+    expect(result.structuredContent).not.toHaveProperty('breakdowns');
+    for (const words of said) expect(text).toContain(words);
   });
 });
 
@@ -1077,12 +1241,22 @@ describe('call budget and upstream timeout contracts (#181)', () => {
   const definitions = [
     searchStudies,
     getStudy,
+    getStudyDocument,
     getStudyResults,
     getFieldValues,
     getFieldDefinitions,
     getStudyCount,
     findEligible,
   ];
+
+  /** What a caller can do about a timeout: ask for less, except of the tool that asks for one file. */
+  const timeoutHints = (definition: (typeof definitions)[number]) =>
+    definition === getStudyDocument
+      ? {
+          retry_deadline_exceeded: RECOVERY_HINTS.document_deadline_exceeded,
+          upstream_timeout: RECOVERY_HINTS.document_timeout,
+        }
+      : RECOVERY_HINTS;
 
   it.each(definitions)('$name declares both timeout reasons', (definition) => {
     const declared = ((definition.errors ?? []) as readonly Declared[]).filter(
@@ -1094,7 +1268,7 @@ describe('call budget and upstream timeout contracts (#181)', () => {
         reason: 'retry_deadline_exceeded',
         code: JsonRpcErrorCode.Timeout,
         when: expect.any(String),
-        recovery: RECOVERY_HINTS.retry_deadline_exceeded,
+        recovery: timeoutHints(definition).retry_deadline_exceeded,
         retryable: true,
         thrownBy: 'service',
       },
@@ -1102,7 +1276,7 @@ describe('call budget and upstream timeout contracts (#181)', () => {
         reason: 'upstream_timeout',
         code: JsonRpcErrorCode.Timeout,
         when: expect.any(String),
-        recovery: RECOVERY_HINTS.upstream_timeout,
+        recovery: timeoutHints(definition).upstream_timeout,
         retryable: true,
         thrownBy: 'service',
       },
@@ -1126,6 +1300,7 @@ describe('call budget and upstream timeout contracts (#181)', () => {
   it.each([
     {
       name: 'get_study_results retry_deadline_exceeded from the batch',
+      tool: getStudyResults,
       reason: 'retry_deadline_exceeded' as const,
       error: deadline,
       arrange: (err: Error) => mockService.getStudiesBatch.mockRejectedValue(err),
@@ -1133,13 +1308,23 @@ describe('call budget and upstream timeout contracts (#181)', () => {
     },
     {
       name: 'get_study_count upstream_timeout',
+      tool: getStudyCount,
       reason: 'upstream_timeout' as const,
       error: gatewayTimeout,
       arrange: (err: Error) => mockService.countStudies.mockRejectedValue(err),
       run: () => runToolContract(getStudyCount, { conditionQuery: 'diabetes' }),
     },
+    {
+      name: 'get_study_document retry_deadline_exceeded from the file server',
+      tool: getStudyDocument,
+      reason: 'retry_deadline_exceeded' as const,
+      error: deadline,
+      arrange: (err: Error) => mockReadDocument.mockRejectedValue(err),
+      run: () => runToolContract(getStudyDocument, { nctId: 'NCT03722472' }),
+    },
   ])('$name reaches both surfaces with its code, data, hint, and retryable', async (c) => {
     const thrown = c.error();
+    const hint = timeoutHints(c.tool)[c.reason];
     // The service sets no retryable, so the one on the wire is the contract entry's.
     expect(thrown.data).not.toHaveProperty('retryable');
     c.arrange(thrown);
@@ -1156,11 +1341,11 @@ describe('call budget and upstream timeout contracts (#181)', () => {
     expect(error.message).toBe(thrown.message);
     expect(error.data).toMatchObject({
       ...thrown.data,
-      recovery: { hint: RECOVERY_HINTS[c.reason] },
+      recovery: { hint },
       retryable: true,
     });
     expect(text).toContain(thrown.message);
-    expect(text).toContain(`Recovery: ${RECOVERY_HINTS[c.reason]}`);
+    expect(text).toContain(`Recovery: ${hint}`);
     expect(text).toContain(`(reason ${c.reason} · retryable)`);
   });
 });
@@ -1177,6 +1362,7 @@ describe('upstream failure contracts (#196)', () => {
   const definitions = [
     searchStudies,
     getStudy,
+    getStudyDocument,
     getStudyResults,
     getFieldValues,
     getFieldDefinitions,
@@ -1342,6 +1528,12 @@ describe('a full request queue (#236)', () => {
       run: () => runToolContract(getStudy, { nctId: 'NCT03722472' }),
     },
     {
+      name: getStudyDocument.name,
+      definition: getStudyDocument,
+      refuse: (err: Error) => mockService.getStudyDocuments.mockRejectedValue(err),
+      run: () => runToolContract(getStudyDocument, { nctId: 'NCT03722472' }),
+    },
+    {
       name: getStudyResults.name,
       definition: getStudyResults,
       refuse: (err: Error) => mockService.getStudiesBatch.mockRejectedValue(err),
@@ -1415,7 +1607,7 @@ describe('a full request queue (#236)', () => {
     expect(text).toContain(
       'Recovery: Wait retryAfter seconds, then repeat the same call unchanged.',
     );
-    expect(text).toContain('(reason request_queue_full · retryable · retry after 50)');
+    expect(text).toContain('(reason request_queue_full · retryable · retry after 50 s)');
   });
 
   it('ends a clinicaltrials_get_study_results call at the first per-ID fetch refused a place', async () => {
@@ -1477,6 +1669,7 @@ describe('strict tool inputs', () => {
   const cases = [
     { name: 'searchStudies', schema: searchStudies.input, valid: { conditionQuery: 'diabetes' } },
     { name: 'getStudy', schema: getStudy.input, valid: { nctId: 'NCT03722472' } },
+    { name: 'getStudyDocument', schema: getStudyDocument.input, valid: { nctId: 'NCT03722472' } },
     { name: 'getStudyResults', schema: getStudyResults.input, valid: { nctIds: 'NCT03722472' } },
     { name: 'getFieldValues', schema: getFieldValues.input, valid: { fields: 'OverallStatus' } },
     { name: 'getFieldDefinitions', schema: getFieldDefinitions.input, valid: { mode: 'overview' } },
@@ -1556,6 +1749,7 @@ describe('advertised required inputs (#154)', () => {
   it.each([
     searchStudies,
     getStudy,
+    getStudyDocument,
     getStudyResults,
     getFieldValues,
     getFieldDefinitions,
@@ -1588,6 +1782,7 @@ describe('advertised text (#235)', () => {
   it.each([
     searchStudies,
     getStudy,
+    getStudyDocument,
     getStudyResults,
     getFieldValues,
     getFieldDefinitions,

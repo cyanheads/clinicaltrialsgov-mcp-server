@@ -608,6 +608,24 @@ describe('quoteQueryTerm (#118)', () => {
     expect(quoteQueryTerm(term)).toBe(expected);
   });
 
+  // Which commas, and where, is tabled in expression-syntax.test.ts.
+  it.each([
+    ['(asthma),(COPD)', '(asthma) AND (COPD)'],
+    ['(asthma),', '(asthma)'],
+    ['HER2(3+),HER2(2+)', 'HER2(3+),HER2(2+)'],
+    ['HER2(+),AREA[Condition]melanoma', 'HER2(+) AND AREA[Condition]melanoma'],
+    // A quoted operator word is a phrase like any other.
+    ['ALL,(relapsed)', '"ALL" AND (relapsed)'],
+    ['ALL,MISSING', '"ALL" AND "MISSING"'],
+    ['ALL,relapsed', '"ALL",relapsed'],
+  ])('sends a comma with no bare word beside it as AND: %s (#265)', (term, expected) => {
+    expect(quoteQueryTerm(term)).toBe(expected);
+  });
+
+  it('keeps the commas of a term it quotes whole (#265)', () => {
+    expect(quoteQueryTerm('(asthma), (COPD)')).toBe('"(asthma), (COPD)"');
+  });
+
   it('quotes a term with a space once, as one phrase (#242)', () => {
     expect(quoteQueryTerm('ALL (relapsed)')).toBe('"ALL (relapsed)"');
     expect(quoteQueryTerm('AML,ALL\\')).toBe('"AML,ALL\\\\"');
@@ -673,7 +691,7 @@ describe('quoteQueryTerm (#118)', () => {
     'AREA[Condition]HER2(+)',
     'AREA[FooBar]HER2(+)',
     'area[Condition]HER2(+)',
-    'HER2(+),AREA[Condition]melanoma',
+    'HER2(+),melanoma,AREA[Phase]PHASE2',
     '(asthma)OR(HER2[2+])',
     'AREA[[Condition]]x',
     'AREA[Condition][x]',

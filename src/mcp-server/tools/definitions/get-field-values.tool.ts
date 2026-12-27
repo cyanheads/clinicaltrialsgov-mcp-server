@@ -197,7 +197,7 @@ function multiValuedUndeterminedNotice(pieces: string[]): string {
 }
 
 export const getFieldValues = tool('clinicaltrials_get_field_values', {
-  description: `Discover valid values for ClinicalTrials.gov fields with study counts per value. Use to explore available filter options before building a search — e.g., valid OverallStatus, Phase, InterventionType, StudyType, or LeadSponsorClass values.`,
+  description: `Discover valid values for ClinicalTrials.gov fields with study counts per value. Use to explore available filter options before building a search — e.g., valid OverallStatus, Phase, InterventionType, StudyType, or LeadSponsorClass values. Counts cover the whole registry; for the values among the studies matching a query, use clinicaltrials_get_study_count with groupBy.`,
   annotations: {
     readOnlyHint: true,
     idempotentHint: true,

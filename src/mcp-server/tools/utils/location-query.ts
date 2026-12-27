@@ -1,246 +1,205 @@
 /**
- * @fileoverview The country-field search a plain `locationQuery` gains before it
- * is sent, so that a country is found by any name ClinicalTrials.gov resolves.
+ * @fileoverview The search a plain `locationQuery` is sent as, so that a country is
+ * found by any name ClinicalTrials.gov resolves and a comma-separated list of
+ * places by a site that matches all of it.
  * @module mcp-server/tools/utils/location-query
  */
 
+import { queryEncodedBytes } from '@/services/clinical-trials/query-bytes.js';
+import { resolveAnds } from './location-and.js';
+import { readEntries } from './location-entries.js';
+import { searchList } from './location-list.js';
+import { resolveOrs } from './location-or.js';
+import { readRegion } from './location-region.js';
 import {
-  type BareWord,
-  OPERATOR_WORDS,
-  type QuotedPhrase,
-  readSyntax,
-} from './expression-syntax.js';
-import {
-  countryFieldValue,
-  isCountryInitials,
-  isCountryName,
-  isPartOfCountry,
-  isUnitedStates,
-  isUnmistakableCountry,
-  isWiderThanCity,
-} from './place-names.js';
+  isInList,
+  type Joint,
+  type LocationToken,
+  type Place,
+  placeOf,
+  placesOf,
+  readTokens,
+} from './location-tokens.js';
 import type { QueryTexts } from './query-text.js';
 
-/** Longer text is no place name or address, and doubling it could outgrow the request. */
-const MAX_PLACE_CHARS = 250;
+/** Longer text could outgrow the request once each of its countries is searched for as well. */
+const MAX_TEXT_CHARS = 1000;
 
-/** What follows the comma of an inverted country name: `Korea, Republic of`, `Bahamas, The`. */
-const INVERTED_TAIL = /^(?:the|occupied|province of china|(?:.*\s)?of(?:\s+the)?)$/i;
+/** The readings after which every location tried gives itself back. */
+const MAX_PASSES = 3;
 
-const ZIP_CODE = /^\d{5}(?:-\d{4})?$/;
+/**
+ * The encoded bytes the query texts may fill together. The registry answers a
+ * request line of 8,177 bytes, and what else a search can carry (the field list,
+ * the status, phase, and distance filters, paging) needs the rest.
+ */
+const MAX_QUERY_BYTES = 6600;
 
-/** A ZIP code of Oregon, the state whose code is an operator word. */
-const OREGON_ZIP_CODE = /^97\d{3}(?:-\d{4})?$/;
-
-/** One place of a location: its words and quoted phrases, and the text they span. */
-interface Place {
-  parts: (BareWord | QuotedPhrase)[];
+/** A comma-separated list of places. */
+interface PlaceList {
+  endsInComma: boolean;
+  /** Whether an `and` stands between two of its places. */
+  hasAnd: boolean;
+  kind: 'list';
+  places: Place[];
   text: string;
 }
 
-/** The place a run of words and phrases spells in `text`. */
-function placeOf(text: string, parts: Place['parts']): Place {
-  const last = parts.at(-1);
-  return { parts, text: last ? text.slice(parts[0]?.start, last.start + last.text.length) : '' };
-}
+type Part = Joint | PlaceList;
 
 /**
- * The places a comma-separated location lists, or `undefined` when it is
- * anything else: query syntax, or a quote left open.
+ * A comma beside a parenthesis joins what is on its sides, as upstream reads it:
+ * `(Boston OR Chicago), USA`.
  */
-function readPlaces(text: string): Place[] | undefined {
-  if (text.includes('\\')) return;
-  const places: Place[] = [];
-  let parts: Place['parts'] = [];
-  for (const part of readSyntax(text)) {
-    if (part.kind === 'word' || part.kind === 'phrase') {
-      if (part.kind === 'phrase' && !/^".+"$/s.test(part.text)) return;
-      parts.push(part);
-    } else if (part.kind === 'delimiter' && part.text === ',') {
-      places.push(placeOf(text, parts));
-      parts = [];
-    } else return;
-  }
-  places.push(placeOf(text, parts));
-  // Upstream passes over a `-` between commas, but as an operand of AND it matches nothing.
-  return places.filter((place) => /[\p{L}\p{N}]/u.test(place.text));
-}
+const COMMA_JOINT: Joint = { kind: 'AND', isImplied: true };
 
 /**
- * The places one comma-separated entry holds: more than one where it has `OR`
- * for Oregon, with nothing after it or what follows a state in an address, as in
- * `Portland OR 97239` and `OR USA`. An `OR` with a place on each side and no ZIP
- * code (`Canada OR USA`) joins alternatives.
+ * A location's lists with what joins and groups them, or `undefined` where the
+ * operators and parentheses do not fit together (`OR Boston`, `Boston (USA)`),
+ * which is upstream's to refuse.
  */
-function splitOregon(text: string, place: Place): Place[] {
-  const { parts } = place;
-  const at = parts.findIndex((part) => part.text === 'OR');
-  if (at === -1) return [place];
-  const zipEnd = OREGON_ZIP_CODE.test(parts[at + 1]?.text ?? '') ? at + 2 : at + 1;
-  const country = parts.slice(zipEnd);
-  if (country.length > 0) {
-    const isAlternative = at > 0 && zipEnd === at + 1;
-    if (isAlternative || !isUnitedStates(placeOf(text, country).text)) return [place];
-  }
-  return [parts.slice(0, at), parts.slice(at, at + 1), parts.slice(at + 1, zipEnd), country]
-    .filter((group) => group.length > 0)
-    .map((group) => placeOf(text, group));
-}
-
-/**
- * Whether an entry that is `OR` alone is Oregon: where the list ends, or goes on
- * to an Oregon ZIP code or the United States. It joins alternatives before any
- * other place, between two ZIP codes, and between a country, or another place
- * wider than a city, and the United States (`Canada, OR USA`).
- */
-function isOregon(before: Place | undefined, rest: Place[]): boolean {
-  if (!rest.every(({ text }) => OREGON_ZIP_CODE.test(text) || isUnitedStates(text))) return false;
-  const [after] = rest;
-  if (!before || !after) return true;
-  return isUnitedStates(after.text)
-    ? !isWiderThanCity(before.text)
-    : !ZIP_CODE.test(before.parts.at(-1)?.text ?? '');
-}
-
-/** The entries with each inverted country name, which a comma cut in two, put back together. */
-function joinInvertedNames(text: string, places: Place[]): Place[] {
-  const joined: Place[] = [];
-  for (const place of places) {
-    const head = joined.at(-1);
-    const isTail =
-      head !== undefined &&
-      INVERTED_TAIL.test(place.text) &&
-      [...head.parts, ...place.parts].every((part) => part.kind === 'word');
-    if (isTail) joined[joined.length - 1] = placeOf(text, [...head.parts, ...place.parts]);
-    else joined.push(place);
-  }
-  return joined;
-}
-
-/**
- * The value to search the country field for under a place, or `undefined` for one
- * that is not a country's name: part of a country, anything holding a digit (a
- * ZIP code, a street address, an NCT ID), or a phrase among other words.
- */
-function countryOf({ parts, text }: Place): string | undefined {
-  const [only] = parts;
-  const isPhrase = parts.length === 1 && only?.kind === 'phrase';
-  // Upstream reads a quoted value that a line break splits as never closed.
-  const name = (isPhrase ? text.slice(1, -1) : text).replace(/\s+/g, ' ').trim();
-  if (!isPhrase && parts.some((part) => part.kind === 'phrase')) return;
-  if (!/\p{L}/u.test(name) || /\p{N}/u.test(name)) return;
-  const value = countryFieldValue(name);
-  return isPartOfCountry(value) ? undefined : value;
-}
-
-/**
- * A place that ends in a country's initials (`Boston USA`) as the two places it
- * names. Upstream finds the same studies for both, so nothing is lost where it is
- * one organization's name (`Sarah Cannon Research Institute UK`).
- */
-function splitInitials(text: string, place: Place): Place[] {
-  const last = place.parts.at(-1);
-  const before = place.parts.at(-2);
-  if (last?.kind !== 'word' || !before || !isCountryInitials(last.text)) return [place];
-  if (!/[\p{L}\p{N}."]$/u.test(before.text)) return [place];
-  if (place.parts.length === 2 && before.text.toLowerCase() === 'the') return [place];
-  if (place.text.toLowerCase() === 'cancer research uk') return [place];
-  return [placeOf(text, place.parts.slice(0, -1)), placeOf(text, [last])];
-}
-
-/** The search for a country by any name upstream resolves. */
-const countryField = (country: string) => `AREA[LocationCountry]"${country}"`;
-
-/** One place as it is sent, with the value to search the country field for. */
-interface Entry {
-  country?: string | undefined;
-  text: string;
-}
-
-/**
- * A plain location with the country field searched beside its text (#264).
- *
- * ClinicalTrials.gov resolves a country's other names (`USA`, `Czech Republic`,
- * `FR`) only in `AREA[LocationCountry]`, so as text they match just the studies
- * that write them. A name that is no country matches none there, so any place can
- * be offered: `Boston OR AREA[LocationCountry]"Boston"` finds what `Boston` does.
- * The text always stays in the search, so none of its studies is lost.
- *
- * A list has its last place read as the country of the site the others name, or
- * an earlier one that can be nothing but a country: `Holland, Michigan` names a
- * city. As text its parts can each match at another site, and `Paris AND (USA OR
- * AREA[LocationCountry]"USA")` finds every study with a site in Paris, France, and
- * one in the United States; so the country is bound to the site of the rest. It is
- * not in a list of countries, which asks for a site in each, or beside a part that
- * holds a digit: that sends the rest twice, and upstream refuses some such names
- * (`1160.71.0186 Investigational Site`) as too complicated.
- *
- * The parts are joined with `AND`, which upstream reads the commas as, since it
- * matches nothing across a comma between two groups or two quoted phrases.
- *
- * Text that holds query syntax, an `OR` that is not Oregon (`isOregon`) included,
- * is returned as written, and so is this function's own answer.
- */
-export function withCountryField(text: string): string {
-  if (text.length > MAX_PLACE_CHARS) return text;
-  const listed = readPlaces(text);
-  if (!listed) return text;
-  const places = joinInvertedNames(text, listed)
-    .flatMap((place) => splitOregon(text, place))
-    .flatMap((place) => splitInitials(text, place));
-
-  const isQuoted = (place: Place) => place.parts.some((part) => part.kind === 'phrase');
-  let needsAnd = places.filter(isQuoted).length > 1;
-  const entries: Entry[] = [];
-  for (const [i, place] of places.entries()) {
-    if (place.text === 'OR') {
-      if (!isOregon(places[i - 1], places.slice(i + 1))) return text;
-      needsAnd = true;
-      entries.push({ text: '"OR"' });
+function readParts(text: string, tokens: LocationToken[]): Part[] | undefined {
+  const parts: Part[] = [];
+  let needsOperand = true;
+  let depth = 0;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i];
+    if (!token) break;
+    if (token.kind !== 'term' && token.kind !== ',') {
+      const fits = token.kind === '(' || token.kind === 'NOT' ? needsOperand : !needsOperand;
+      if (!fits && token.kind !== 'NOT') return;
+      if (token.kind === '(') depth++;
+      if (token.kind === ')' && --depth < 0) return;
+      needsOperand = token.kind !== ')';
+      parts.push(token);
       continue;
     }
-    if (place.parts.some((part) => part.kind === 'word' && OPERATOR_WORDS.has(part.text)))
-      return text;
-    // Beside a country already named, only another country's name is one.
-    const isOffered =
-      isUnmistakableCountry(place.text) ||
-      (i === places.length - 1 &&
-        (isCountryName(place.text) || entries.every((entry) => entry.country === undefined)));
-    entries.push({
-      text: place.text.includes(',') && place.parts.length > 1 ? `(${place.text})` : place.text,
-      country: isOffered ? countryOf(place) : undefined,
-    });
+
+    const start = i;
+    while (isInList(tokens[i + 1])) i++;
+    const list = tokens.slice(start, i + 1);
+    const terms = list.flatMap((part) => (part.kind === 'term' ? part.term : []));
+    const places = placesOf(text, list);
+    const endsInComma = list.at(-1)?.kind === ',';
+    const joinsBefore = token.kind === ',' && tokens[start - 1]?.kind === ')';
+    const joinsAfter = endsInComma && tokens[i + 1]?.kind === '(';
+    if (places.length === 0) {
+      // Words of symbols alone are no place, and a comma beside an operator separates nothing.
+      if (terms.length > 0) return;
+      if (!joinsBefore || !joinsAfter) continue;
+      parts.push(COMMA_JOINT);
+      needsOperand = true;
+      continue;
+    }
+    if (joinsBefore) parts.push(COMMA_JOINT);
+    else if (!needsOperand) return;
+    const hasAnd = list.some((part) => part.kind === ',' && part.isAnd);
+    parts.push({ kind: 'list', places, text: placeOf(text, terms).text, endsInComma, hasAnd });
+    if (joinsAfter) parts.push(COMMA_JOINT);
+    needsOperand = joinsAfter;
   }
-
-  const sent = entries.map((entry) => entry.text).join(' AND ');
-  const others = entries.filter((entry) => entry.country === undefined).map(({ text }) => text);
-  const [country, ...moreCountries] = entries.flatMap((entry) => entry.country ?? []);
-  if (country === undefined) return needsAnd ? sent : text;
-
-  const isOneSite =
-    moreCountries.length === 0 &&
-    !others.every((other) => isCountryName(other)) &&
-    !others.some((other) => /\p{N}/u.test(other));
-  if (isOneSite)
-    return `(${sent}) OR SEARCH[Location](${[...others, countryField(country)].join(' AND ')})`;
-
-  return entries
-    .map((entry) => {
-      if (entry.country === undefined) return entry.text;
-      const search = `${entry.text} OR ${countryField(entry.country)}`;
-      return entries.length > 1 ? `(${search})` : search;
-    })
-    .join(' AND ');
+  return needsOperand || depth !== 0 ? undefined : parts;
 }
 
 /**
- * A tool's query texts with `withCountryField` applied to the location. Run it
- * after `normalizeAreaNames`, which would fetch the field index to check the
- * `AREA[]` name this adds.
+ * Whether the list before a joint is the start of a series that a lowercase `or`
+ * ends: `Boston, Chicago or Seattle`. One before another list that ends in no
+ * region is a list too: `Mayo Clinic, Rochester or Cleveland Clinic, Cleveland`.
+ */
+function isInSeries(text: string, joint: Part | undefined, next: Part | undefined): boolean {
+  if (joint?.kind !== 'OR' || !joint.isImplied) return false;
+  return (
+    next?.kind !== 'list' ||
+    next.places.length === 1 ||
+    readRegion(readEntries(text, next.places)) !== undefined
+  );
+}
+
+/** The location its parts are sent as, or `undefined` where all of it goes as written. */
+function searchParts(text: string, parts: Part[], isCompact: boolean): string | undefined {
+  const isJoined = parts.some(({ kind }) => kind === 'AND' || kind === 'OR' || kind === 'NOT');
+  const hasQuotes = text.includes('"');
+  let isRewritten = false;
+  let sent = '';
+  for (const [i, part] of parts.entries()) {
+    const before = parts[i - 1]?.kind;
+    const after = parts[i + 1]?.kind;
+    if (sent !== '' && before !== '(' && part.kind !== ')') sent += ' ';
+    if (part.kind !== 'list') {
+      isRewritten ||= part.isImplied;
+      sent += part.kind;
+      continue;
+    }
+    const search = searchList(text, part.text, part.places, {
+      endsBeforeOr: part.endsInComma && after === 'OR',
+      hasQuotes,
+      isCompact,
+      isJoined,
+      isSeries: !part.hasAnd && isInSeries(text, parts[i + 1], parts[i + 2]),
+    });
+    if (!search) {
+      sent += part.text;
+      continue;
+    }
+    isRewritten = true;
+    // Upstream binds NOT first, then AND, then OR.
+    const isMixed = [before, after].some(
+      (kind) => kind === 'NOT' || kind === (search.joinedBy === 'OR' ? 'AND' : 'OR'),
+    );
+    sent += search.joinedBy && isMixed ? `(${search.text})` : search.text;
+  }
+  return isRewritten ? sent : undefined;
+}
+
+/**
+ * A plain location as it is searched for: comma-separated lists of places, joined
+ * and grouped by `AND`, `OR`, `NOT`, and parentheses.
+ *
+ * - ClinicalTrials.gov resolves a country's other names (`USA`, `Czech Republic`,
+ *   `FR`) only in `AREA[LocationCountry]`, so as text they match just the studies
+ *   that write them (#264). The country field is searched beside the text, which
+ *   stays, so none of its studies is lost.
+ * - The parts of a list, as text, can each match at another site: `Paris, United
+ *   States` finds every study with a site in Paris, France, and one in the United
+ *   States. So a list that ends in a country or a state asks for each other place
+ *   at a site there (#267), and `AND` for a site in each place.
+ * - Each list between operators is sent as it would be alone (#270).
+ *
+ * Text that holds field syntax or whose operators do not fit together is returned
+ * as written, and so is this function's own answer. A rewrite of more than
+ * `maxBytes` once encoded gives way to a shorter one, then to the text as written.
+ */
+export function withCountryField(text: string, maxBytes = MAX_QUERY_BYTES): string {
+  let sent = readLocation(text, maxBytes);
+  // An answer with no field in it is read again when it comes back, so it is read until it settles.
+  for (let pass = 1; pass < MAX_PASSES && !sent.includes('['); pass++) {
+    sent = readLocation(sent, maxBytes);
+  }
+  return sent;
+}
+
+/** One reading of a location. */
+function readLocation(text: string, maxBytes: number): string {
+  if (text.length > MAX_TEXT_CHARS) return text;
+  const tokens = readTokens(text);
+  const parts = tokens && readParts(text, resolveOrs(text, resolveAnds(text, tokens)));
+  if (!parts) return text;
+  for (const isCompact of [false, true]) {
+    const sent = searchParts(text, parts, isCompact);
+    if (sent === undefined) return text;
+    if (queryEncodedBytes(sent) <= maxBytes) return sent;
+  }
+  return text;
+}
+
+/**
+ * A tool's query texts with `withCountryField` applied to the location, in the room
+ * the others leave. Run it after `normalizeAreaNames`, which would fetch the field
+ * index to check the `AREA[]` names this adds.
  */
 export function searchCountryField(texts: QueryTexts): QueryTexts {
-  const { locationQuery } = texts;
-  return locationQuery === undefined
-    ? texts
-    : { ...texts, locationQuery: withCountryField(locationQuery) };
+  const { locationQuery, ...others } = texts;
+  if (locationQuery === undefined) return texts;
+  const taken = Object.values(others).reduce((sum, text) => sum + queryEncodedBytes(text ?? ''), 0);
+  return { ...texts, locationQuery: withCountryField(locationQuery, MAX_QUERY_BYTES - taken) };
 }

@@ -8,6 +8,7 @@
 *.gif binary
 *.ico binary
 *.webp binary
+*.pdf binary
 *.mcpb binary
 *.sqlite binary
 

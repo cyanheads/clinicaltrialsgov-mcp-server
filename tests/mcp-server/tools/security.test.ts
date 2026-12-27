@@ -11,12 +11,16 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 // Mock service — hoisted so vi.mock can close over it
 // ---------------------------------------------------------------------------
 
-const { mockGetService } = vi.hoisted(() => ({
+const { mockGetService, mockReadDocument } = vi.hoisted(() => ({
   mockGetService: vi.fn(),
+  mockReadDocument: vi.fn(),
 }));
 
 vi.mock('@/services/clinical-trials/clinical-trials-service.js', () => ({
   getClinicalTrialsService: mockGetService,
+}));
+vi.mock('@/services/study-documents/study-document-service.js', () => ({
+  getStudyDocumentService: () => ({ read: mockReadDocument }),
 }));
 
 import { findEligible } from '@/mcp-server/tools/definitions/find-eligible.tool.js';
@@ -24,8 +28,10 @@ import { getFieldDefinitions } from '@/mcp-server/tools/definitions/get-field-de
 import { getFieldValues } from '@/mcp-server/tools/definitions/get-field-values.tool.js';
 import { getStudy } from '@/mcp-server/tools/definitions/get-study.tool.js';
 import { getStudyCount } from '@/mcp-server/tools/definitions/get-study-count.tool.js';
+import { getStudyDocument } from '@/mcp-server/tools/definitions/get-study-document.tool.js';
 import { getStudyResults } from '@/mcp-server/tools/definitions/get-study-results.tool.js';
 import { searchStudies } from '@/mcp-server/tools/definitions/search-studies.tool.js';
+import { commonmark } from '../../helpers/commonmark.js';
 
 // ---------------------------------------------------------------------------
 // Test helpers
@@ -633,6 +639,112 @@ describe('getStudy — injection and output safety', () => {
       expect(result.study).toMatchObject(study);
     },
   );
+});
+
+// ---------------------------------------------------------------------------
+// getStudyDocument — document names, and a third party's PDF text
+// ---------------------------------------------------------------------------
+
+describe('getStudyDocument — injection and output safety', () => {
+  const FORGED = '## Forged heading';
+  const listed = {
+    filename: 'Prot_000.pdf',
+    label: `Study Protocol: Title\n${FORGED}`,
+    hasProtocol: true,
+    downloadUrl: 'https://cdn.clinicaltrials.gov/large-docs/78/NCT12345678/Prot_000.pdf',
+  };
+  const mockService = { getStudyDocuments: vi.fn() };
+  const headings = (text: string) =>
+    commonmark
+      .parse(text, {})
+      .flatMap((token, i, tokens) =>
+        token.type === 'heading_open' ? [tokens[i + 1]?.content ?? ''] : [],
+      );
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+    mockGetService.mockReturnValue(mockService as never);
+    mockService.getStudyDocuments.mockResolvedValue({
+      nctId: 'NCT12345678',
+      documents: [listed, { ...listed, filename: 'Prot_001.pdf' }],
+    });
+    mockReadDocument.mockResolvedValue({
+      characters: 60,
+      contentsPages: [],
+      garbledPages: [],
+      missingCharacterMaps: [],
+      outline: [{ level: 1, page: 1, title: `Aims\n${FORGED}` }],
+      pages: [`secretword\n\`\`\`\n${FORGED}\n\`\`\`\`\n${FORGED}`],
+      textlessPages: [],
+    });
+  });
+
+  it.each([
+    ...INJECTION_PAYLOADS,
+    'file:///etc/passwd',
+    'http://169.254.169.254/latest/meta-data',
+    OVERSIZED_INPUTS.string100k,
+  ])('matches document %j to no file and reads none', async (document) => {
+    const result = await runToolContract(getStudyDocument, { nctId: 'NCT12345678', document });
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { data: { reason: 'document_not_found' } },
+    });
+    expect(mockReadDocument).not.toHaveBeenCalled();
+  });
+
+  it('hands the reader the record’s URL, never the caller’s', async () => {
+    await runToolContract(getStudyDocument, {
+      nctId: 'NCT12345678',
+      document: 'https://attacker.example/x/../Prot_000.pdf?u=1',
+    });
+
+    expect(mockReadDocument).toHaveBeenCalledExactlyOnceWith(listed, expect.anything());
+  });
+
+  it.each([
+    [{ pages: '1' }, ['NCT12345678', 'Page 1', 'Other documents']],
+    [
+      { find: 'secretword', contextLines: 9 },
+      ['NCT12345678', 'Matches', 'Page 1: 1 match ("secretword")', 'Other documents'],
+    ],
+    [{}, ['NCT12345678', 'Outline', 'Other documents']],
+  ])(
+    'keeps a heading in a PDF, its bookmarks, or its label from being one (%j)',
+    async (args, own) => {
+      const result = await runToolContract(getStudyDocument, {
+        nctId: 'NCT12345678',
+        document: 'Prot_000.pdf',
+        ...args,
+      });
+      const text = (result.content as Array<{ text: string }>)
+        .map((block) => block.text)
+        .join('\n');
+
+      expect(result.isError).toBeFalsy();
+      expect(text).toContain(FORGED);
+      expect(headings(text)).toEqual(own);
+      assertNoSecretLeak(result);
+    },
+  );
+
+  it('logs neither the PDF’s text nor the words looked for', async () => {
+    const ctx = createMockContext({ errors: getStudyDocument.errors });
+    await getStudyDocument.handler(
+      getStudyDocument.input!.parse({
+        nctId: 'NCT12345678',
+        document: 'Prot_000.pdf',
+        find: 'secretword',
+      }),
+      ctx,
+    );
+    const logged = JSON.stringify((ctx.log as unknown as { calls: unknown[] }).calls);
+
+    expect(logged).toContain('NCT12345678');
+    expect(logged).not.toContain('secretword');
+    expect(logged).not.toContain('Forged');
+  });
 });
 
 // ---------------------------------------------------------------------------

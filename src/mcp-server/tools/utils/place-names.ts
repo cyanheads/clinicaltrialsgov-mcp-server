@@ -135,53 +135,50 @@ const UNRESOLVED_COUNTRY_NAMES: Record<string, readonly string[]> = {
 };
 
 /**
- * The codes of the Canadian provinces and territories and the Australian states.
- * `NL`, `PE`, `SK`, and `SA` are country codes too, as US state codes are.
+ * The codes of the Canadian provinces and territories. `NL`, `PE`, and `SK` are
+ * country codes too, as many US state codes are.
  */
-const PROVINCE_CODES = 'AB BC MB NB NL NS NT NU ON PE QC SK YT NSW VIC QLD SA WA TAS ACT'.split(
-  ' ',
-);
+const CANADIAN_PROVINCES: Record<string, string> = {
+  AB: 'Alberta',
+  BC: 'British Columbia',
+  MB: 'Manitoba',
+  NB: 'New Brunswick',
+  NL: 'Newfoundland and Labrador',
+  NS: 'Nova Scotia',
+  NT: 'Northwest Territories',
+  NU: 'Nunavut',
+  ON: 'Ontario',
+  PE: 'Prince Edward Island',
+  QC: 'Quebec',
+  SK: 'Saskatchewan',
+  YT: 'Yukon',
+};
 
-/** The names behind `PROVINCE_CODES`. */
-const PROVINCE_NAMES = [
-  'Alberta',
-  'British Columbia',
-  'Manitoba',
-  'New Brunswick',
-  'Newfoundland',
-  'Newfoundland and Labrador',
-  'Nova Scotia',
-  'Northwest Territories',
-  'Nunavut',
-  'Ontario',
-  'Prince Edward Island',
-  'Quebec',
-  'Saskatchewan',
-  'Yukon',
-  'New South Wales',
-  'Victoria',
-  'Queensland',
-  'South Australia',
-  'Western Australia',
-  'Tasmania',
-  'Northern Territory',
-  'Australian Capital Territory',
-];
+/** The codes of the Australian states. `WA` is Washington too, and `SA` Saudi Arabia. */
+const AUSTRALIAN_STATES: Record<string, string> = {
+  NSW: 'New South Wales',
+  VIC: 'Victoria',
+  QLD: 'Queensland',
+  SA: 'South Australia',
+  WA: 'Western Australia',
+  TAS: 'Tasmania',
+  NT: 'Northern Territory',
+  ACT: 'Australian Capital Territory',
+};
 
 /**
- * Names of part of a country that `AREA[LocationCountry]` reads as all of it:
- * the parts of the United Kingdom, the West Bank as the Palestinian Territories,
- * and Bohemia, a town in New York as well, as Czechia.
+ * Names of part of a country that `AREA[LocationCountry]` reads as all of it,
+ * by that country. Bohemia is a town in New York as well.
  */
-const PARTS_READ_AS_WHOLE = [
-  'England',
-  'Scotland',
-  'Wales',
-  'Northern Ireland',
-  'North Ireland',
-  'West Bank',
-  'Bohemia',
-];
+const PARTS_READ_AS_WHOLE: Record<string, string> = {
+  England: 'United Kingdom',
+  Scotland: 'United Kingdom',
+  Wales: 'United Kingdom',
+  'Northern Ireland': 'United Kingdom',
+  'North Ireland': 'United Kingdom',
+  'West Bank': 'Palestinian Territories',
+  Bohemia: 'Czechia',
+};
 
 /** Regions of more than one country that a caller sets beside one. */
 const WORLD_REGIONS = [
@@ -195,6 +192,35 @@ const WORLD_REGIONS = [
   'Oceania',
   'South America',
 ];
+
+/**
+ * The cities most studies have a site in, by the registry's own counts: the first
+ * 55 of the world, and the first one or two of each country with many sites.
+ */
+const MAJOR_CITIES =
+  'New York, Houston, Boston, Chicago, London, Philadelphia, Los Angeles, Beijing, Paris, Seoul, Baltimore, Dallas, Shanghai, Toronto, St Louis, Barcelona, Rochester, Atlanta, Madrid, Birmingham, Miami, Seattle, Columbus, Cleveland, Nashville, San Antonio, Cincinnati, Pittsburgh, Milan, Berlin, San Francisco, Portland, Guangzhou, Montreal, Istanbul, Durham, Tampa, San Diego, Indianapolis, Salt Lake City, Taipei, Phoenix, Ann Arbor, Minneapolis, Jacksonville, Washington, Aurora, Kansas City, Detroit, Cairo, Austin, Orlando, Charleston, Bethesda, Vancouver, Leipzig, Toulouse, Glasgow, Rome, Osaka, Tokyo, Warsaw, Bialystok, Ankara, Melbourne, Adelaide, São Paulo, Copenhagen, Maastricht, New Delhi, Brussels, Mexico City, Buenos Aires, Prague, Gothenburg, Tel Aviv, Basel, Budapest, Athens, Moscow, Trondheim, Vienna, Bucharest, Sofia, Bratislava, Lisbon, Helsinki, Johannesburg, San Juan, Kuala Lumpur, Auckland, Bangkok, Lahore, Santiago, Singapore';
+
+/** A country or state with a city of the same name that a list of cities can end in. */
+interface CityToo {
+  /** The value to search the city field for. The other ones, countries, are found by their name. */
+  city?: string;
+  /** The major cities filed in it in ten studies or more. */
+  holds: readonly string[];
+}
+
+/** `Boston, New York`; `Beijing, Shanghai, Hong Kong`. */
+const CITIES_TOO: Record<string, CityToo> = {
+  'New York': { city: 'New York', holds: ['New York', 'Rochester', 'Rome'] },
+  Washington: { city: 'Washington', holds: ['Washington', 'Seattle', 'Vancouver'] },
+  DC: { city: 'Washington', holds: ['Washington'] },
+  Quebec: { city: 'Quebec', holds: ['Montreal'] },
+  Victoria: { city: 'Victoria', holds: ['Melbourne'] },
+  Singapore: { holds: ['Singapore'] },
+  'Hong Kong': { holds: [] },
+  Macau: { holds: [] },
+  Luxembourg: { holds: [] },
+  Monaco: { holds: [] },
+};
 
 /** Initials that name a country wherever they stand in a location. */
 const COUNTRY_INITIALS = new Set(['usa', 'us', 'uk', 'uae']);
@@ -229,10 +255,19 @@ const RESOLVED_AS_WRITTEN = new Set(
   ),
 );
 
-const PART_OF_COUNTRY_KEYS = new Set([
-  ...US_STATE_BY_KEY.keys(),
-  ...[...PROVINCE_CODES, ...PARTS_READ_AS_WHOLE].map(foldedKey),
-]);
+/** The states and provinces known by a code, by the country each is part of. */
+const CODED_PARTS = [
+  ['United States', US_STATE_ABBREVIATIONS],
+  ['Canada', CANADIAN_PROVINCES],
+  ['Australia', AUSTRALIAN_STATES],
+] as const;
+
+const PART_OF_COUNTRY_KEYS = new Set(
+  [
+    ...CODED_PARTS.flatMap(([, names]) => Object.keys(names)),
+    ...Object.keys(PARTS_READ_AS_WHOLE),
+  ].map(foldedKey),
+);
 
 /**
  * A folded name without `and` and `the`, which not every spelling of a country or
@@ -274,9 +309,38 @@ const COUNTRY_NAME_KEYS = new Set(
   ].map(nameKey),
 );
 
-/** The names of places wider than a city that are neither a country nor in `PART_OF_COUNTRY_KEYS`. */
-const WIDE_AREA_KEYS = new Set(
-  [...Object.values(US_STATE_ABBREVIATIONS), ...PROVINCE_NAMES, ...WORLD_REGIONS].map(nameKey),
+/** A state, province, or other part of a country, and the country it is part of. */
+export interface CountryPart {
+  country: string;
+  name: string;
+}
+
+/** The parts of countries by code and by name. `WA` names one in two countries. */
+const COUNTRY_PARTS_BY_KEY = new Map<string, CountryPart[]>();
+for (const [spelling, part] of [
+  ...CODED_PARTS.flatMap(([country, names]) =>
+    Object.entries(names).flatMap(([code, name]) =>
+      [code, name].map((spelling) => [spelling, { country, name }] as const),
+    ),
+  ),
+  ['Newfoundland', { country: 'Canada', name: 'Newfoundland and Labrador' }] as const,
+  ...Object.entries(PARTS_READ_AS_WHOLE).map(
+    ([name, country]) => [name, { country, name }] as const,
+  ),
+]) {
+  const key = nameKey(spelling);
+  COUNTRY_PARTS_BY_KEY.set(key, [...(COUNTRY_PARTS_BY_KEY.get(key) ?? []), part]);
+}
+
+const WORLD_REGION_KEYS = new Set(WORLD_REGIONS.map(nameKey));
+
+const MAJOR_CITY_KEYS = new Set(MAJOR_CITIES.split(', ').map(nameKey));
+
+const CITY_TOO_BY_KEY = new Map(
+  Object.entries(CITIES_TOO).map(([name, { city, holds }]) => {
+    const key = nameKey(name);
+    return [key, { city, holds: new Set([key, ...holds.map(nameKey)]) }] as const;
+  }),
 );
 
 /** A name written as initials with periods: `U.S.`, `U. S`. */
@@ -356,7 +420,64 @@ export function isPartOfCountry(place: string): boolean {
  * `Ontario`, a city in Oregon too, is read as the province.
  */
 export function isWiderThanCity(place: string): boolean {
-  return isCountryName(place) || isPartOfCountry(place) || WIDE_AREA_KEYS.has(nameKey(place));
+  return (
+    isCountryName(place) || countryParts(place).length > 0 || WORLD_REGION_KEYS.has(nameKey(place))
+  );
+}
+
+/**
+ * The parts of countries a place can be, by name or code: none for a city, and
+ * two for `WA`, Washington and Western Australia.
+ */
+export function countryParts(place: string): readonly CountryPart[] {
+  return COUNTRY_PARTS_BY_KEY.get(nameKey(place)) ?? [];
+}
+
+/**
+ * Whether a place is part of a country whose name `AREA[LocationCountry]` reads
+ * as the whole one, as it does `Scotland`.
+ */
+export function isPartReadAsWhole(place: string): boolean {
+  return countryParts(place).some(({ name }) => Object.hasOwn(PARTS_READ_AS_WHOLE, name));
+}
+
+/**
+ * The country a two-letter code stands for, `Canada` for `CA`, whatever else the
+ * code names. `NH`, withdrawn with the New Hebrides, is New Hampshire alone,
+ * though some runtimes still name a country for it.
+ */
+export function countryOfCode(place: string): string | undefined {
+  const code = place.toUpperCase();
+  return /^[A-Z]{2}$/.test(code) && code !== 'NH' ? REGION_NAMES.of(code) : undefined;
+}
+
+/** What the name that ends a list is there: a region, a city, or either. */
+export type ListEnd = 'city' | 'either' | 'region';
+
+/**
+ * What a country's or state's name is at the end of a list of `places`. It is a
+ * city's where a major city it does not hold is one of them (`Boston, New York`),
+ * and the region's where it holds one (`Rochester, New York`) or only one place is
+ * named (`Strong Memorial Hospital, New York`). Several places that say neither
+ * leave it open. A name that is no city's is the region's.
+ */
+export function listEnd(region: string, places: readonly string[]): ListEnd {
+  const holds = CITY_TOO_BY_KEY.get(nameKey(region))?.holds;
+  if (!holds) return 'region';
+  const keys = places.map(nameKey);
+  if (keys.some((key) => MAJOR_CITY_KEYS.has(key) && !holds.has(key))) return 'city';
+  return keys.length < 2 || keys.some((key) => holds.has(key)) ? 'region' : 'either';
+}
+
+/** The city field's value for a region's name that is a city's, none for a country's. */
+export function cityOf(region: string): string | undefined {
+  return CITY_TOO_BY_KEY.get(nameKey(region))?.city;
+}
+
+/** Whether two names are of one country: `USA` and `United States`. */
+export function isSameCountry(a: string, b: string): boolean {
+  const key = (name: string) => nameKey(registryCountry(countryFieldValue(name)));
+  return key(a) === key(b);
 }
 
 /** Whether a place is the United States, by any name for it that this file holds. */
@@ -369,11 +490,17 @@ export function isCountryInitials(word: string): boolean {
   return COUNTRY_INITIALS.has(foldedKey(word));
 }
 
+const COTE_DIVOIRE_KEY = foldedKey('Côte d’Ivoire');
+
 /**
- * Whether a place can only be a country, by its initials or by a synonym of more
- * than one word (`Czech Republic`). `Holland` is a city in Michigan as well.
+ * Whether a place can only be a country, by its initials or by a name of more than
+ * one word that the registry's text does not hold: a synonym (`Czech Republic`), or
+ * `Côte d'Ivoire`, filed with a `’`. `Holland` is a city in Michigan as well.
  */
 export function isUnmistakableCountry(place: string): boolean {
   const key = foldedKey(place);
-  return COUNTRY_INITIALS.has(key) || (key.includes(' ') && COUNTRY_BY_KEY.has(key));
+  return (
+    COUNTRY_INITIALS.has(key) ||
+    (key.includes(' ') && (COUNTRY_BY_KEY.has(key) || key === COTE_DIVOIRE_KEY))
+  );
 }

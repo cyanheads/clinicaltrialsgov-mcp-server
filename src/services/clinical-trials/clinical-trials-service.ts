@@ -15,8 +15,14 @@ import {
   timeout,
   validationError,
 } from '@cyanheads/mcp-ts-core/errors';
-import { createPacer, httpErrorFromResponse, withRetry } from '@cyanheads/mcp-ts-core/utils';
-import { getServerConfig, type ServerConfig } from '@/config/server-config.js';
+import { createPacer, withRetry } from '@cyanheads/mcp-ts-core/utils';
+import {
+  getServerConfig,
+  type ServerConfig,
+  UPSTREAM_MAX_PAGE_SIZE,
+} from '@/config/server-config.js';
+import { CALL_BUDGET_MS, deadlineExceeded, remainingMs, untilCallEnds } from './call-budget.js';
+import { buildDocumentDownloadUrl } from './document-url.js';
 import {
   type AreaLookup,
   buildExtendedIndex,
@@ -36,9 +42,23 @@ import {
   type StatisticsIndex,
   searchAreaNames,
   searchFields,
+  valueType,
   withoutHistoric,
 } from './field-search.js';
 import { geoFilterShapeMessage } from './geo-filter-message.js';
+import { queryEncodedBytes } from './query-bytes.js';
+import {
+  type FieldBreakdown,
+  FieldTally,
+  GROUP_BY_HINT,
+  GROUPED_VALUES_HINT,
+  GROUPING_MAX_STUDIES,
+  GROUPING_MAX_VALUES,
+  type GroupField,
+  groupFieldOf,
+  NARROWING_LITERALS,
+  ungrouped,
+} from './study-groups.js';
 import {
   type CountParams,
   type FieldNode,
@@ -49,48 +69,25 @@ import {
   type SearchAreaGroup,
   type SearchParams,
   type Study,
+  type StudyDocuments,
 } from './types.js';
+import {
+  attemptFailed,
+  connectionFailure,
+  exhausted,
+  type FailedAttempt,
+  isMarkup,
+  isRecord,
+  RETRYABLE_STATUS,
+  type RetryableFailure,
+  untranslatedStatus,
+} from './upstream-failures.js';
 
 const DEFAULT_MAX_RETRIES = 3;
 const DEFAULT_BASE_BACKOFF_MS = 1000;
 const DEFAULT_MAX_BACKOFF_MS = 30_000;
-const RETRYABLE_STATUS = new Set([408, 429, 500, 502, 503, 504]);
-/**
- * Transport codes of a connection that dropped or timed out mid-request,
- * retried like a 5xx. Bun's fetch carries the code on the rejection itself and
- * reports every dropped connection as `ECONNRESET`; Node's carries it only on
- * its `cause`, as `ECONNRESET` for a reset, `UND_ERR_SOCKET` for a socket the
- * other side closed before or during the response, and
- * `UND_ERR_CONNECT_TIMEOUT` for undici's 10 s connect timeout (measured on
- * Node 26). A refused connection or an unresolved host name is not among them
- * (UNREACHABLE_NETWORK_CODES).
- */
-const TRANSIENT_NETWORK_CODES = new Set([
-  'ECONNRESET',
-  'ETIMEDOUT',
-  'UND_ERR_SOCKET',
-  'UND_ERR_CONNECT_TIMEOUT',
-]);
-/**
- * Transport codes of a refused connection or an unresolved host name — the
- * same on Bun's rejection and on Node's `cause` (measured on Bun 1.4 and
- * Node 26). The same request meets the same failure, so it is sent once, and
- * ends as an outage.
- */
-const UNREACHABLE_NETWORK_CODES = new Set(['ECONNREFUSED', 'ENOTFOUND']);
 /** Least time between two request starts — ClinicalTrials.gov allows about one a second. */
 const MIN_INTERVAL_MS = 1000;
-/**
- * Most time one tool call or resource read spends on ClinicalTrials.gov: every
- * request it chains, each attempt, backoff, and wait for a request slot. Under
- * the MCP SDK clients' 60 s default request timeout, so a hung upstream ends
- * the call with this server's own `retry_deadline_exceeded` rather than the
- * client's untyped timeout. Measured from the call's first reach into the
- * service; each attempt also stops at `CT_REQUEST_TIMEOUT_MS`. A request whose
- * slot cannot open with ANSWER_RESERVE_MS of it left is refused when it asks,
- * and so is a call that joins another call's queued read (shareRead).
- */
-const CALL_BUDGET_MS = 50_000;
 /**
  * Budget a wait for a request slot leaves for the answer. The pacer times each
  * gap from the previous start, so timers that run late add up along the queue
@@ -1058,23 +1055,6 @@ function requestTargetBytes(url: URL): number {
   return url.pathname.length + url.search.length;
 }
 
-/** Bytes `value` occupies in a query string, encoded as `URLSearchParams` encodes it (`|` → `%7C`). */
-function queryEncodedBytes(value: string): number {
-  return new URLSearchParams({ v: value }).toString().length - 'v='.length;
-}
-
-/**
- * The call's budget ran out. `data.deadlineMs` is the whole call's budget,
- * never the share one request had left; `path` names the request it cut off.
- */
-function deadlineExceeded(path?: string, cause?: unknown): McpError {
-  return timeout(
-    `ClinicalTrials.gov did not answer within this call's ${CALL_BUDGET_MS} ms time budget, which covers every request, retry, and wait the call makes.`,
-    { reason: 'retry_deadline_exceeded', deadlineMs: CALL_BUDGET_MS, ...(path ? { path } : {}) },
-    cause === undefined ? undefined : { cause },
-  );
-}
-
 /** Whether `err` is the framework retry ladder's own deadline expiry. */
 function isRetryDeadline(err: unknown): err is McpError {
   return (
@@ -1193,10 +1173,6 @@ async function forSuggestion<T>(
  */
 type Envelope = 'count' | 'list' | 'search' | 'study';
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === 'object' && value !== null && !Array.isArray(value);
-}
-
 /** Whether `body`'s top level is what `envelope` names. */
 function envelopeHolds(envelope: Envelope, body: unknown): boolean {
   switch (envelope) {
@@ -1223,93 +1199,6 @@ const BODY_FAULTS = {
   shape: 'JSON of an unexpected shape',
 } as const;
 
-/** Whether an upstream body is a markup page (an HTML error page, an XML fault) rather than the API's own text. */
-function isMarkup(text: string): boolean {
-  return text.trimStart().startsWith('<');
-}
-
-/**
- * An attempt's failure that a retry may clear: a status in RETRYABLE_STATUS, a
- * 200 body no consumer can read, a dropped or timed-out connection (by its
- * transport code), or the attempt running out its own timeout.
- */
-type RetryableFailure =
-  | { kind: 'body'; fault: keyof typeof BODY_FAULTS }
-  | { kind: 'connection'; code: string }
-  | { kind: 'status'; status: number }
-  | { kind: 'timeout'; timeoutMs: number };
-
-/**
- * The error a request ends with once every attempt failed in a way a retry may
- * clear, built from the last of them: a 429 is a rate limit; a 408, a 504, or
- * an attempt that ran out its own timeout an upstream timeout; anything else —
- * a 500, 502, or 503, a 200 body no consumer can read, a dropped or timed-out
- * connection — an outage, named for its route. `data.lastError` is fixed text
- * or a transport code, never text from upstream or a runtime.
- */
-function exhausted(path: string, failure: RetryableFailure, retries: number): McpError {
-  const outage = (what: string, data: Record<string, unknown>) =>
-    serviceUnavailable(`ClinicalTrials.gov API unavailable after retries: ${what}.`, {
-      path,
-      ...data,
-      reason: 'upstream_unavailable',
-    });
-  switch (failure.kind) {
-    case 'status': {
-      const { status } = failure;
-      const lastError = `Error: HTTP ${status}`;
-      if (status === 429) {
-        return rateLimited(`Rate limited by ClinicalTrials.gov after ${retries} retries`, {
-          path,
-          lastError,
-          reason: 'rate_limited',
-        });
-      }
-      if (status === 408 || status === 504) {
-        return timeout(`ClinicalTrials.gov timed out (HTTP ${status}) on the last attempt`, {
-          path,
-          lastError,
-          lastStatus: status,
-          reason: 'upstream_timeout',
-        });
-      }
-      return outage(`${path} returned HTTP ${status}`, { lastError, lastStatus: status });
-    }
-    case 'timeout':
-      return timeout(
-        `ClinicalTrials.gov sent no answer to ${path} within ${failure.timeoutMs} ms on the last attempt`,
-        {
-          path,
-          lastError: 'TimeoutError',
-          timeoutMs: failure.timeoutMs,
-          reason: 'upstream_timeout',
-        },
-      );
-    case 'body': {
-      const what = BODY_FAULTS[failure.fault];
-      return outage(`${path} returned ${what}`, { lastError: `Error: API returned ${what}` });
-    }
-    case 'connection':
-      return outage(`the connection for ${path} failed (${failure.code})`, {
-        lastError: failure.code,
-      });
-  }
-}
-
-/** What an attempt came to, as a clause that counts no other attempt. */
-function attemptFailed(path: string, failure: RetryableFailure): string {
-  switch (failure.kind) {
-    case 'status':
-      return `ClinicalTrials.gov answered ${path} with HTTP ${failure.status}`;
-    case 'timeout':
-      return `ClinicalTrials.gov sent no answer to ${path} within ${failure.timeoutMs} ms`;
-    case 'body':
-      return `ClinicalTrials.gov answered ${path} with ${BODY_FAULTS[failure.fault]}`;
-    case 'connection':
-      return `The connection to ClinicalTrials.gov for ${path} failed (${failure.code})`;
-  }
-}
-
 /**
  * The error a request ends with when its next attempt is refused a place in the
  * queue: the code and data the last attempt earned (`spent`, from exhausted),
@@ -1323,61 +1212,6 @@ function retryUnqueued(path: string, { failure, spent }: FailedAttempt, shed: Mc
   return new McpError(spent.code, `${attemptFailed(path, failure)}, and ${unsent}.`, spent.data, {
     cause: shed,
   });
-}
-
-/**
- * The transport code a fetch rejection carries: on the rejection itself (Bun)
- * or its cause (Node). Only the code is kept: Bun's rejection message names the
- * request URL and adds a developer hint.
- */
-function transportCode(err: unknown): string | undefined {
-  if (!isRecord(err)) return undefined;
-  const code = err.code ?? (isRecord(err.cause) ? err.cause.code : undefined);
-  return typeof code === 'string' ? code : undefined;
-}
-
-/**
- * The transport code of a fetch rejection a retry may clear — a connection
- * that dropped or timed out, or an abort neither the caller nor the call's
- * budget raised, by its name — or undefined for anything else a fetch throws
- * (an invalid URL, a refused connection, an unresolved host name), which fails
- * the same way on every attempt.
- */
-function transientTransport(err: unknown): string | undefined {
-  const code = transportCode(err);
-  if (code !== undefined && TRANSIENT_NETWORK_CODES.has(code)) return code;
-  const name = isRecord(err) ? err.name : undefined;
-  return name === 'AbortError' || name === 'TimeoutError' ? name : undefined;
-}
-
-/**
- * A status fetchJson does not translate itself, or a 404 that is a front-end
- * page rather than the API's own plain-text answer — sent once, since the same
- * request meets the same answer. ServiceUnavailable either way: the API is
- * public and keyless, so Unauthorized, Forbidden, Conflict, or InvalidRequest
- * would put the fault on credentials or on a request the caller cannot change.
- * A 5xx other than 501 is an outage (`upstream_unavailable`); 501, a 3xx, or a
- * 4xx is a refusal (`upstream_rejected`). The message names the status, and
- * the body stays on the server.
- */
-function untranslatedStatus(res: Response, path: string): Promise<McpError> {
-  const outage = res.status >= 500 && res.status !== 501;
-  return httpErrorFromResponse(res, {
-    service: 'ClinicalTrials.gov',
-    codeOverride: () => JsonRpcErrorCode.ServiceUnavailable,
-    data: outage
-      ? { path, reason: 'upstream_unavailable' }
-      : { path, reason: 'upstream_rejected', retryable: false },
-  });
-}
-
-/**
- * An attempt that ran to a failure a retry may clear, and `spent`, the error
- * the request ends with should no retry be left after it (exhausted).
- */
-interface FailedAttempt {
-  failure: RetryableFailure;
-  spent: McpError;
 }
 
 /**
@@ -1576,7 +1410,7 @@ function describeUnsupportedType(
   index: FieldIndex | undefined,
   cause: unknown,
 ): McpError {
-  const typed = fields.filter((f) => index?.byPiece.get(f)?.type?.replace(/\[\]$/, '') === type);
+  const typed = fields.filter((f) => valueType(index?.byPiece.get(f)?.type) === type);
   const invalid = typed.length > 0 ? typed : fields.length === 1 ? fields : [];
   const lead =
     invalid.length > 0
@@ -1587,6 +1421,79 @@ function describeUnsupportedType(
     { reason: 'field_invalid', ...(invalid.length > 0 ? { invalid } : {}) },
     { cause },
   );
+}
+
+/** Why a groupBy name is refused, and the argument the message quotes for the caller to send instead. */
+interface GroupByRefusal {
+  argument?: string;
+  message: string;
+}
+
+/** The refusal of a group that has no leaf of its own to offer in its place. */
+function holdsOnlyGroups({ path, piece }: FieldIndexEntry): string {
+  return `'${piece}' holds only groups of fields; call clinicaltrials_get_field_definitions with mode="drill" and path="${path}" to find its leaf pieces.`;
+}
+
+/** The last segment of a dotted name, or the name itself when it has none. */
+function lastSegment(name: string): string {
+  return name.split('.').filter(Boolean).pop() ?? name;
+}
+
+/**
+ * Why a record field cannot be grouped by, or undefined when it can: a leaf by
+ * its type (ungrouped), a group of fields always. Only leaves that can be grouped
+ * by are offered in a group's place.
+ */
+function refusalToGroup(entry: FieldIndexEntry, index: FieldIndex): GroupByRefusal | undefined {
+  const { piece } = entry;
+  if (!isStruct(entry)) {
+    const refused = ungrouped(entry);
+    return (
+      refused && { ...refused, message: `groupBy cannot use '${piece}': it ${refused.reason}.` }
+    );
+  }
+  const leaves = leavesOf(entry, index);
+  const usable = leaves.filter((leaf) => !ungrouped(leaf));
+  if (usable.length > 0) {
+    return {
+      message: `'${piece}' is a group of fields; group by one of its leaf pieces: ${quoted(usable.map((leaf) => leaf.piece))}.`,
+    };
+  }
+  return {
+    message:
+      leaves.length > 0
+        ? `'${piece}' is a group of fields, and groupBy can use none of its leaf pieces: ${quoted(leaves.map((leaf) => leaf.piece))}.`
+        : holdsOnlyGroups(entry),
+  };
+}
+
+/** The refusal of a groupBy name no record field answers to. */
+function unknownToGroup(name: string, { area }: FieldIndex): GroupByRefusal {
+  const near = nearestPieces(
+    lastSegment(name),
+    area.entries.filter((leaf) => !ungrouped(leaf)),
+  );
+  const suggestion =
+    near.length > 0
+      ? `Did you mean ${quoted(near)}?`
+      : 'Name one such as LeadSponsorName, LocationCountry, Phase, or StartDate, which groups by year.';
+  return {
+    message: `'${name}' is not a field of the study record, and groupBy takes no index-only piece such as NumLocations. ${suggestion}`,
+  };
+}
+
+/** The studies read do not add up to the total the first page gave. */
+function cohortChanged(totalCount: number, read: number, cause?: McpError): McpError {
+  return serviceUnavailable(
+    `ClinicalTrials.gov's data changed while its studies were being read: ${read} of ${totalCount} were read, so no groups are given.`,
+    { reason: 'cohort_changed' },
+    cause && { cause },
+  );
+}
+
+/** The leaves directly under a group of fields. */
+function leavesOf(group: FieldIndexEntry, index: FieldIndex): FieldIndexEntry[] {
+  return index.entries.filter((e) => !isStruct(e) && e.path === `${group.path}.${e.name}`);
 }
 
 /** A search request: its parameters, and how the service treats its `fields`. */
@@ -1697,7 +1604,7 @@ interface SharedReads {
 /** A shared read in flight, or its answer, kept. */
 interface SharedRead<T> {
   answer: Promise<T>;
-  /** Its request's place in the queue; absent on an index a field search's own read built. */
+  /** Its request's place in the queue; absent on an index requireFieldIndex read itself. */
   place?: Place;
 }
 
@@ -1729,19 +1636,28 @@ export class ClinicalTrialsService {
     minStartGapMs: MIN_INTERVAL_MS,
   });
   /**
+   * The turn of every grouped count past its first page, one at a time in arrival
+   * order: three that shared the request queue page by page would each still be
+   * reading when their budgets ran out.
+   */
+  private readonly walks = createPacer({
+    name: 'clinicaltrials.gov grouped counts',
+    maxConcurrent: 1,
+  });
+  /** The pages the grouped counts holding or awaiting that turn have still to read. */
+  private walkPages = 0;
+  /**
    * The requests waiting in the pacer, in arrival order, and when the last one
    * started: what the pacer holds and does not show, kept so a call that joins a
    * queued read can be told when that read's slot opens (shareRead).
    */
   private readonly line = new Set<Place>();
   private lastStartAt = Number.NEGATIVE_INFINITY;
-  /** When each call's budget runs out, set the first time the call reaches the service. */
-  private readonly deadlineByCall = new WeakMap<Context, number>();
   /**
    * The reads every call shares (shareRead), each cleared when it fails, so a
-   * source that is down costs only its own re-read: the field index, which a
-   * field search's own read can also build after the shared one failed, and the
-   * two reads behind the second tier.
+   * source that is down costs only its own re-read: the field index, which
+   * requireFieldIndex can also build after the shared one failed, and the two
+   * reads behind the second tier.
    */
   private readonly shared: { [K in keyof SharedReads]?: SharedRead<SharedReads[K]> } = {};
   /** Each call's one wait on the field index, shared by every consumer in that call. */
@@ -1868,12 +1784,180 @@ export class ClinicalTrialsService {
     return totalCount;
   }
 
+  /**
+   * The record fields `names` mean, for groupStudies, each once. A name resolves
+   * as clinicaltrials_get_field_values resolves a record one (case, path, legacy
+   * and alt names: `sponsor` → LeadSponsorName), and one ending in `Year` as the
+   * date it is taken from (`StudyFirstPostYear` → StudyFirstPostDate).
+   *
+   * @throws field_invalid naming every name that is no record field, is a group
+   * of fields, or has a type that is not grouped by (ungrouped).
+   */
+  async resolveGroupFields(names: string[], ctx: Context): Promise<GroupField[]> {
+    const index = await this.requireFieldIndex(ctx);
+    const { area, byPiece } = index;
+    const resolve = (name: string): FieldIndexEntry | undefined => {
+      const altPiece = area.fold.get(name.toLowerCase());
+      // An alt name as written (`COLLABORATOR`) outranks the group whose piece
+      // differs from it only by case (Collaborator).
+      const piece = area.names.has(name) ? altPiece : (recordPiece(name, index) ?? altPiece);
+      return piece === undefined ? undefined : byPiece.get(piece);
+    };
+    const fields = new Map<string, GroupField>();
+    const refused: (GroupByRefusal & { name: string })[] = [];
+    for (const name of names) {
+      const isYear = name.toLowerCase().endsWith('year');
+      const entry = resolve(name) ?? (isYear ? resolve(`${name.slice(0, -4)}Date`) : undefined);
+      const why = entry ? refusalToGroup(entry, index) : unknownToGroup(name, index);
+      if (why) refused.push({ ...why, name });
+      else if (entry) fields.set(entry.piece, groupFieldOf(entry));
+    }
+    if (refused.length > 0) {
+      throw validationError(
+        refused.map(({ message }) => message).join(' '),
+        {
+          reason: 'field_invalid',
+          invalid: refused.map(({ name }) => name),
+          recovery: { hint: GROUP_BY_HINT },
+        },
+        { literals: refused.flatMap(({ argument }) => argument ?? []) },
+      );
+    }
+    return [...fields.values()];
+  }
+
+  /**
+   * Count the studies matching a query, and tally `fields` over all of them.
+   * Upstream has no statistics for a query, so every matching study is read,
+   * projected to those fields. The first page carries the total: a cohort of one
+   * page costs what countStudies does, and one past GROUPING_MAX_STUDIES is
+   * refused there. The rest is read in this process's one turn for it (inTurn),
+   * up to the page that brings the values past GROUPING_MAX_VALUES.
+   *
+   * The answer covers every matching study or is an error: pages that do not add
+   * up to the total, and a page token the registry stops accepting, mean its data
+   * changed in between (`cohort_changed`).
+   */
+  async groupStudies(
+    params: CountParams,
+    fields: GroupField[],
+    limit: number,
+    ctx: Context,
+  ): Promise<{ breakdowns: FieldBreakdown[]; totalCount: number }> {
+    const pieces = fields.map(({ piece }) => piece);
+    ctx.log.debug('groupStudies', { fields: pieces, limit });
+    const page = (paging: Pick<SearchParams, 'countTotal' | 'pageToken'>) =>
+      this.buildSearchQuery({
+        ...params,
+        fields: pieces,
+        pageSize: UPSTREAM_MAX_PAGE_SIZE,
+        ...paging,
+      });
+    const first = await this.fetchJson<PagedStudiesResponse & { totalCount: number }>(
+      '/studies',
+      page({ countTotal: true }),
+      ctx,
+      { envelope: 'count' },
+    );
+    const { totalCount } = first;
+    if (totalCount > GROUPING_MAX_STUDIES) {
+      throw validationError(
+        `${totalCount} studies match, and groupBy reads at most ${GROUPING_MAX_STUDIES}.`,
+        { reason: 'cohort_too_large', totalCount, maxStudies: GROUPING_MAX_STUDIES },
+        { literals: NARROWING_LITERALS },
+      );
+    }
+    const tallies = fields.map((field) => new FieldTally(field));
+    let read = 0;
+    const take = ({ studies }: PagedStudiesResponse) => {
+      read += studies.length;
+      for (const study of studies) for (const tally of tallies) tally.add(study);
+      const distinctValues = tallies.reduce((sum, tally) => sum + tally.distinctValues, 0);
+      if (distinctValues > GROUPING_MAX_VALUES) {
+        const subject =
+          pieces.length > 1
+            ? `${pieces.slice(0, -1).join(', ')} and ${pieces.at(-1)} hold`
+            : `${pieces[0]} holds`;
+        throw validationError(
+          `${subject} more than ${GROUPING_MAX_VALUES} distinct values among the ${totalCount} studies matching.`,
+          {
+            reason: 'cohort_too_large',
+            totalCount,
+            maxValues: GROUPING_MAX_VALUES,
+            recovery: { hint: GROUPED_VALUES_HINT },
+          },
+        );
+      }
+    };
+    take(first);
+    // Counted from the total, never by the token alone: a last page that is full carries one too.
+    const pagesAfterFirst = Math.ceil(totalCount / UPSTREAM_MAX_PAGE_SIZE) - 1;
+    let token = first.nextPageToken;
+    if (token && pagesAfterFirst > 0) {
+      await this.inTurn(
+        pagesAfterFirst,
+        async (pageRead) => {
+          for (let left = pagesAfterFirst; token && left > 0; left--) {
+            const next = await this.fetchJson<PagedStudiesResponse>(
+              '/studies',
+              page({ pageToken: token }),
+              ctx,
+            );
+            pageRead();
+            take(next);
+            token = next.nextPageToken;
+          }
+        },
+        ctx,
+      ).catch((err: unknown) => {
+        if (err instanceof McpError && err.data?.reason === 'page_token_invalid') {
+          throw cohortChanged(totalCount, read, err);
+        }
+        throw err;
+      });
+    }
+    if (read !== totalCount) throw cohortChanged(totalCount, read);
+    return { totalCount, breakdowns: tallies.map((tally) => tally.breakdown(limit)) };
+  }
+
   /** Fetch a single study by NCT ID. */
   getStudy(nctId: string, ctx: Context): Promise<Study> {
     ctx.log.debug('getStudy', { nctId });
     return this.fetchJson<Study>(`/studies/${encodeURIComponent(nctId)}`, {}, ctx, {
       studyId: nctId,
     });
+  }
+
+  /**
+   * The documents uploaded to a study, in record order, each with the URL its
+   * file is served at. Reads the document list alone, a few hundred bytes of a
+   * record that can run to megabytes; a previous (alias) ID is redirected to its
+   * study's whole record. The files sit under the study's current ID.
+   */
+  async getStudyDocuments(nctId: string, ctx: Context): Promise<StudyDocuments> {
+    ctx.log.debug('getStudyDocuments', { nctId });
+    const study = await this.fetchJson<RawStudyShape>(
+      `/studies/${encodeURIComponent(nctId)}`,
+      { fields: 'NCTId,LargeDocumentModule' },
+      ctx,
+      { studyId: nctId },
+    );
+    const currentId = study.protocolSection?.identificationModule?.nctId ?? nctId;
+    const listed = study.documentSection?.largeDocumentModule?.largeDocs ?? [];
+    return {
+      nctId: currentId,
+      documents: listed.flatMap((doc) =>
+        doc.filename
+          ? [
+              {
+                ...doc,
+                filename: doc.filename,
+                downloadUrl: buildDocumentDownloadUrl(currentId, doc.filename),
+              },
+            ]
+          : [],
+      ),
+    };
   }
 
   /**
@@ -2004,12 +2088,8 @@ export class ClinicalTrialsService {
    * Search the field model by keyword, returning ranked matches with paths and
    * types plus the pre-cap match total for accurate truncation disclosure.
    *
-   * The answer is the field index, so when the shared read fails — this call's
-   * own, or one it joined — the index is read again on the full retry ladder
-   * within this call's budget, and the index built is kept for every call.
-   *
-   * @throws the caller's cancellation, or the queue's refusal of the shared read
-   * (endsCall), neither answered from the fallback read.
+   * The answer is the field index, so it is read again when the shared read fails
+   * (requireFieldIndex, whose throws are this method's).
    */
   async searchFieldDefinitions(
     query: string,
@@ -2017,17 +2097,7 @@ export class ClinicalTrialsService {
     ctx: Context,
   ): Promise<{ entries: FieldIndexEntry[]; total: number }> {
     ctx.log.debug('searchFieldDefinitions', { query, limit });
-    let index: FieldIndex;
-    try {
-      index = await this.getFieldIndex(ctx);
-    } catch (err) {
-      if (endsCall(err, ctx)) throw err;
-      ctx.log.debug('Field index read failed — reading it again with retries', {
-        error: err instanceof Error ? err.message : String(err),
-      });
-      index = fieldIndexFrom(await this.getMetadata(false, ctx));
-      this.shared.fieldIndex = { answer: Promise.resolve(index) };
-    }
+    const index = await this.requireFieldIndex(ctx);
     return searchFields(query, index.entries, limit);
   }
 
@@ -2100,6 +2170,62 @@ export class ClinicalTrialsService {
   /* ------------------------------------------------------------------ */
 
   /**
+   * `read` in the grouped counts' one turn, when the pages ahead of its own and
+   * its own fit what is left of the call's budget at a page a second. One that
+   * cannot is refused when it asks, as the request queue refuses, with
+   * `retryAfter` the seconds until the pages ahead are read; so is one whose turn
+   * has not come while its own pages still fit. `read` calls `pageRead` per page.
+   */
+  private async inTurn(
+    pages: number,
+    read: (pageRead: () => void) => Promise<void>,
+    ctx: Context,
+  ): Promise<void> {
+    const maxWaitMs = this.maxWaitMs(ctx) - pages * MIN_INTERVAL_MS;
+    const place = { call: ctx, path: '/studies' };
+    const ahead = this.walkPages;
+    if (ahead * MIN_INTERVAL_MS > maxWaitMs) throw refusal(place, ahead === 0 ? undefined : ahead);
+    let left = pages;
+    const pageRead = () => {
+      left--;
+      this.walkPages--;
+    };
+    this.walkPages += pages;
+    try {
+      await this.walks.run(() => read(pageRead), { signal: ctx.signal, maxWaitMs });
+    } catch (err) {
+      if (ctx.signal.aborted) {
+        throw requestCancelled('Request cancelled by caller', { path: place.path }, { cause: err });
+      }
+      throw isPacerShed(err) ? refusal(place, Math.max(1, this.walkPages - left), err) : err;
+    } finally {
+      this.walkPages -= left;
+    }
+  }
+
+  /**
+   * The field index for a call that has no answer without it: when the shared read
+   * fails — this call's own, or one it joined — it is read again on the full retry
+   * ladder within this call's budget, and the index built is kept for every call.
+   *
+   * @throws the caller's cancellation, or the queue's refusal of the shared read
+   * (endsCall), neither answered from the fallback read.
+   */
+  private async requireFieldIndex(ctx: Context): Promise<FieldIndex> {
+    try {
+      return await this.getFieldIndex(ctx);
+    } catch (err) {
+      if (endsCall(err, ctx)) throw err;
+      ctx.log.debug('Field index read failed — reading it again with retries', {
+        error: err instanceof Error ? err.message : String(err),
+      });
+      const index = fieldIndexFrom(await this.getMetadata(false, ctx));
+      this.shared.fieldIndex = { answer: Promise.resolve(index) };
+      return index;
+    }
+  }
+
+  /**
    * The field index for the AREA[] lookups — the name rewrite, and the names
    * and suggestions on an upstream rejection — or undefined, with a warning,
    * when local validation is disabled or /studies/metadata cannot be fetched.
@@ -2168,7 +2294,7 @@ export class ClinicalTrialsService {
     ctx: Context,
   ): Promise<ExtendedIndex | undefined> {
     try {
-      const [indexOnly, areas] = await this.untilCallEnds(
+      const [indexOnly, areas] = await untilCallEnds(
         () =>
           Promise.all([
             this.awaitShared(() => this.readIndexOnly(ctx), ctx),
@@ -2215,7 +2341,7 @@ export class ClinicalTrialsService {
     ctx: Context,
   ): Promise<StatisticsIndex | undefined> {
     try {
-      const indexOnly = await this.untilCallEnds(
+      const indexOnly = await untilCallEnds(
         () => this.awaitShared(() => this.readIndexOnly(ctx), ctx),
         ctx,
       );
@@ -2299,7 +2425,7 @@ export class ClinicalTrialsService {
     )
       .then(build)
       .catch((err: unknown) => {
-        // A field search's own read may have kept an index in the meantime.
+        // requireFieldIndex may have kept an index of its own in the meantime.
         if (shared[key]?.answer === answer) delete shared[key];
         throw err;
       });
@@ -2331,7 +2457,7 @@ export class ClinicalTrialsService {
 
   /** The longest a request of `call` may wait for its slot and leave ANSWER_RESERVE_MS for the answer. */
   private maxWaitMs(call: Context): number {
-    return Math.max(0, this.remainingMs(call) - ANSWER_RESERVE_MS);
+    return Math.max(0, remainingMs(call) - ANSWER_RESERVE_MS);
   }
 
   /**
@@ -2348,7 +2474,7 @@ export class ClinicalTrialsService {
       } catch (err) {
         const judgedOn = isRefusal(err) ? refusedOn.get(err) : undefined;
         const askAgain = judgedOn !== undefined && judgedOn !== ctx;
-        if (!askAgain || ctx.signal.aborted || this.remainingMs(ctx) === 0) throw err;
+        if (!askAgain || ctx.signal.aborted || remainingMs(ctx) === 0) throw err;
       }
     }
   }
@@ -2364,10 +2490,7 @@ export class ClinicalTrialsService {
   private getFieldIndex(ctx: Context): Promise<FieldIndex> {
     let attempt = this.fieldIndexByCall.get(ctx);
     if (!attempt) {
-      attempt = this.untilCallEnds(
-        () => this.awaitShared(() => this.loadFieldIndex(ctx), ctx),
-        ctx,
-      );
+      attempt = untilCallEnds(() => this.awaitShared(() => this.loadFieldIndex(ctx), ctx), ctx);
       this.fieldIndexByCall.set(ctx, attempt);
     }
     return attempt;
@@ -2375,11 +2498,11 @@ export class ClinicalTrialsService {
 
   /**
    * The process-wide field index (shareRead). A read that fails, or answers with
-   * no fields (fieldIndexFrom), is dropped, and the next call reads afresh. Every
-   * consumer here can do without an index that was asked for and failed; the one
-   * whose answer is the index reads it again itself (searchFieldDefinitions). A
-   * refused read ends the call whose budget it was refused on (awaitShared,
-   * endsCall).
+   * no fields (fieldIndexFrom), is dropped, and the next call reads afresh. A
+   * consumer that has no answer without the index reads it again itself
+   * (requireFieldIndex); every other goes on without one that was asked for and
+   * failed. A refused read ends the call whose budget it was refused on
+   * (awaitShared, endsCall).
    */
   private loadFieldIndex(ctx: Context): Promise<FieldIndex> {
     return this.shareRead(
@@ -2396,57 +2519,6 @@ export class ClinicalTrialsService {
         return index;
       },
     );
-  }
-
-  /** Milliseconds left of `ctx`'s budget, starting it on the call's first reach into the service. */
-  private remainingMs(ctx: Context): number {
-    let deadlineAt = this.deadlineByCall.get(ctx);
-    if (deadlineAt === undefined) {
-      deadlineAt = Date.now() + CALL_BUDGET_MS;
-      this.deadlineByCall.set(ctx, deadlineAt);
-    }
-    return Math.max(0, deadlineAt - Date.now());
-  }
-
-  /**
-   * `start()`'s outcome, or the end of the call waiting on it — its caller
-   * cancelling, or its budget running out — whichever comes first. Only the
-   * wait ends: the work runs on, since other calls may be awaiting it. A call
-   * already over never calls `start`, so nothing is sent on its behalf.
-   */
-  private untilCallEnds<T>(start: () => Promise<T>, ctx: Context): Promise<T> {
-    const { signal } = ctx;
-    if (signal.aborted) return Promise.reject(requestCancelled('Request cancelled by caller'));
-    const remainingMs = this.remainingMs(ctx);
-    if (remainingMs === 0) return Promise.reject(deadlineExceeded());
-    const work = start();
-    return new Promise<T>((resolve, reject) => {
-      const done = () => {
-        clearTimeout(timer);
-        signal.removeEventListener('abort', onAbort);
-      };
-      const onAbort = () => {
-        done();
-        reject(requestCancelled('Request cancelled by caller'));
-      };
-      const timer = setTimeout(() => {
-        done();
-        reject(deadlineExceeded());
-      }, remainingMs);
-      signal.addEventListener('abort', onAbort, { once: true });
-      work.then(
-        (value) => {
-          done();
-          resolve(value);
-        },
-        (err: unknown) => {
-          done();
-          reject(err);
-        },
-      );
-      // A cancellation while start() ran fired before the listener existed.
-      if (signal.aborted) onAbort();
-    });
   }
 
   /**
@@ -2784,20 +2856,10 @@ export class ClinicalTrialsService {
 
     const pool = statistics ? index.area.entries : index.entries;
     const near = unknown.map(
-      (f) =>
-        [
-          f,
-          nearestPieces(f.split('.').filter(Boolean).pop() ?? f, pool, 3, indexOnly?.extras),
-        ] as const,
+      (f) => [f, nearestPieces(lastSegment(f), pool, 3, indexOnly?.extras)] as const,
     );
     const leaves = groups.map(
-      (group) =>
-        [
-          group,
-          index.entries
-            .filter((e) => !isStruct(e) && e.path === `${group.path}.${e.name}`)
-            .map((e) => e.piece),
-        ] as const,
+      (group) => [group, leavesOf(group, index).map((leaf) => leaf.piece)] as const,
     );
 
     const parts: string[] = [];
@@ -2811,11 +2873,11 @@ export class ClinicalTrialsService {
         if (pieces.length > 0) parts.push(didYouMean(f, pieces));
       }
     }
-    for (const [{ piece, path }, pieces] of leaves) {
+    for (const [group, pieces] of leaves) {
       parts.push(
         pieces.length > 0
-          ? `'${piece}' is a group of fields; ClinicalTrials.gov counts values in its leaf pieces only: ${quoted(pieces)}.`
-          : `'${piece}' holds only groups of fields; call clinicaltrials_get_field_definitions with mode="drill" and path="${path}" to find its leaf pieces.`,
+          ? `'${group.piece}' is a group of fields; ClinicalTrials.gov counts values in its leaf pieces only: ${quoted(pieces)}.`
+          : holdsOnlyGroups(group),
       );
     }
     const refused = new Set([...unknown, ...groups.map((g) => g.piece)]);
@@ -3071,7 +3133,7 @@ export class ClinicalTrialsService {
       envelope ?? (studyId !== undefined ? 'study' : path === '/studies' ? 'search' : 'list');
     const url = this.buildUrl(path, params, jsonFormat);
     if (ctx.signal.aborted) throw requestCancelled('Request cancelled by caller', { path });
-    const deadlineMs = this.remainingMs(ctx);
+    const deadlineMs = remainingMs(ctx);
     if (deadlineMs === 0) throw deadlineExceeded(path);
 
     /** The last attempt that ran to an outcome; one the deadline cut off, or the queue refused, leaves it. */
@@ -3107,11 +3169,14 @@ export class ClinicalTrialsService {
           try {
             body = JSON.parse(text);
           } catch {
-            return retry({ kind: 'body', fault: isMarkup(text) ? 'html' : 'notJson' });
+            return retry({
+              kind: 'body',
+              what: isMarkup(text) ? BODY_FAULTS.html : BODY_FAULTS.notJson,
+            });
           }
           return envelopeHolds(expected, body)
             ? { ok: true, value: body as T }
-            : retry({ kind: 'body', fault: 'shape' });
+            : retry({ kind: 'body', what: BODY_FAULTS.shape });
         }
 
         if (res.status === 404) {
@@ -3388,16 +3453,7 @@ export class ClinicalTrialsService {
         // to classify; any other failure a retry cannot clear is final.
         if (err instanceof McpError || signal.aborted) throw err;
         if (attemptTimeout.signal.aborted) return retry({ kind: 'timeout', timeoutMs });
-        const code = transientTransport(err);
-        if (code !== undefined) return retry({ kind: 'connection', code });
-        const unreachable = transportCode(err);
-        if (unreachable !== undefined && UNREACHABLE_NETWORK_CODES.has(unreachable)) {
-          throw serviceUnavailable(
-            `ClinicalTrials.gov API unavailable: the connection for ${path} failed (${unreachable}).`,
-            { path, lastError: unreachable, reason: 'upstream_unavailable' },
-          );
-        }
-        throw err;
+        return retry(connectionFailure(err, path, 'API'));
       } finally {
         clearTimeout(timer);
       }

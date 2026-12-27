@@ -86,6 +86,19 @@ describe('analyzeTrialLandscape', () => {
       expect(text).toContain('clinicaltrials_get_field_values');
     });
 
+    it('ranks sponsors and countries by groupBy, never from a sample of studies (#272)', () => {
+      const lines = firstMessage({ topic: 'Test' }).content.text.split('\n');
+      const about = (tool: string) => lines.find((line) => line.startsWith(`- **${tool}**`));
+
+      expect(about('clinicaltrials_get_study_count')).toContain(
+        'with groupBy, breakdowns over every matching study: OverallStatus, Phase, LeadSponsorName, LocationCountry, and StartDate (by year) in one call',
+      );
+      expect(about('clinicaltrials_search_studies')).toContain(
+        'Never rank sponsors or countries from a sample',
+      );
+      expect(lines.join('\n')).not.toMatch(/identify sponsors/i);
+    });
+
     it('uses default focus when focusAreas omitted', () => {
       expect(firstMessage({ topic: 'Test' }).content.text).toContain(
         'whatever dimensions seem most informative',

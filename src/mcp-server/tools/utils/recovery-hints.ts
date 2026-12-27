@@ -34,6 +34,9 @@ export const RECOVERY_HINTS = {
     'mode="search" needs `query` (a keyword such as "enrollment"); mode="drill" needs `path` (a dot-notation path such as "protocolSection.designModule"). Pass the argument the selected mode reads, or use mode="overview" to list the top-level sections first.',
   request_too_long:
     'Shorten the longest inputs — a free-text query, advancedFilter, or a long fields or conditions list — or split a long list across several calls with fewer entries each, so the request URL fits within the length ClinicalTrials.gov accepts.',
+  cohort_too_large:
+    'Narrow the query and repeat the call, for example with statusFilter, phaseFilter, or advancedFilter AREA[StudyFirstPostDate]RANGE[2020-01-01, MAX]; without groupBy, a call returns the total for a narrower query in one request. When the field has a few known values, count each one instead, as with AREA[Phase]PHASE3. For values across the whole registry, call clinicaltrials_get_field_values.',
+  cohort_changed: 'Repeat the same call unchanged; the registry updates its data about once a day.',
   rate_limited:
     'ClinicalTrials.gov rate-limited the request; wait about a minute before trying again.',
   request_queue_full: 'Wait retryAfter seconds, then repeat the same call unchanged.',
@@ -41,6 +44,11 @@ export const RECOVERY_HINTS = {
     'Retry after a minute or two. If the call asked for a lot at once — a large pageSize, many fields, or many nctIds — ask for less.',
   upstream_timeout:
     'Retry after a few minutes. If it fails again, narrow the request — a more specific query or filter, a smaller pageSize, or fewer fields or nctIds — so ClinicalTrials.gov has less to compute and return.',
+  // The two timeouts of a call for one document, which has nothing to narrow.
+  document_deadline_exceeded:
+    'Repeat the same call after a minute or two. If it fails again, give the user the file’s URL to open; clinicaltrials_get_study_record lists it as downloadUrl.',
+  document_timeout:
+    'Repeat the same call after a few minutes. If it fails again, give the user the file’s URL to open; clinicaltrials_get_study_record lists it as downloadUrl.',
   upstream_unavailable:
     'Retry the same call unchanged after a few minutes — the arguments were not at fault. If it keeps failing, ClinicalTrials.gov is down; tell the user rather than rewording the query.',
   upstream_rejected:

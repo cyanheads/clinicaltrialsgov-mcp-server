@@ -54,9 +54,9 @@ export const analyzeTrialLandscape = prompt('analyze_trial_landscape', {
 
 Use the ClinicalTrials.gov MCP tools to build a data-driven analysis. Most useful for landscape work:
 
-- **clinicaltrials_get_study_count** — fast counts for a query with optional filters (status, phase, etc.). Use this to build breakdowns and comparisons.
-- **clinicaltrials_search_studies** — full study search with field selection, sorting, and pagination. Use to sample key studies, identify sponsors, or examine recent activity.
-- **clinicaltrials_get_field_values** — discover valid filter values and their frequency. Useful when you need to know what values exist for a field.
+- **clinicaltrials_get_study_count** — counts for a query with optional filters and, with groupBy, breakdowns over every matching study: OverallStatus, Phase, LeadSponsorName, LocationCountry, and StartDate (by year) in one call. For a topic past its study limit, narrow the query or count one filter value per call.
+- **clinicaltrials_search_studies** — full study search with field selection, sorting, and pagination. Use to sample key studies or examine recent activity. Never rank sponsors or countries from a sample: group the count instead.
+- **clinicaltrials_get_field_values** — discover valid filter values and how often each occurs in the whole registry, whatever the topic. Useful when you need to know what values exist for a field.
 - **clinicaltrials_get_field_definitions** — discover available field names by keyword or path. Use when you need a field name for filtering or sorting that you don't already know.
 - **clinicaltrials_get_study_results** — fetch outcomes, adverse events, participant flow, and baseline for completed studies. Use when the analysis benefits from outcome trends across completed trials.
 

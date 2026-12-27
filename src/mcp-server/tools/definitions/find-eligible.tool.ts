@@ -19,7 +19,7 @@ import {
   type StudyLocation,
 } from '@/services/clinical-trials/types.js';
 import { conditionMatchScore } from '../utils/condition-match.js';
-import { expandCoteDIvoire, quoteSexAll } from '../utils/expression-syntax.js';
+import { expandCoteDIvoire, joinOperands, quoteSexAll } from '../utils/expression-syntax.js';
 import {
   contactLine,
   countLabel,
@@ -764,13 +764,13 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
       conditions: z
         .array(z.string())
         .describe(
-          'Medical conditions or diagnoses, e.g. ["Type 2 Diabetes", "Hypertension"]. Entries are combined with OR, so a biomarker or treatment to require beside a diagnosis goes in query. A name with accents is also searched without them (Sjögren as Sjogren), since ClinicalTrials.gov can match different studies for each. Double quotes are stripped. An entry is then quoted as a phrase, with backslashes doubled, when it contains whitespace, ends in a backslash, or would be misread as query syntax: unmatched unescaped parentheses or square brackets, a `( )` group holding no letter or digit (HER2(+)), a `[` that follows no operator name such as AREA (HER2[2+]), or nothing but an uppercase operator word, with or without parentheses or commas around it (ALL, AND, OR, NOT, MISSING, TILT, AREA, SEARCH, RANGE, DISTANCE, EXPANSION, EXPAND, COVERAGE, COVER). Other entries retain their punctuation and query syntax, so AREA[Condition]melanoma is searched as an expression, except that one of these operator words standing alone as an operand is quoted in place, so ALL(relapsed) is sent as "ALL"(relapsed); AND, OR, NOT, and MISSING as an AREA[…] value stay bare. An entry with no whitespace and matched delimiters that holds an operator such as AREA[…], or joins groups with AND, OR, or NOT, stays an expression whatever its parts: (asthma)OR(HER2(+)) is not quoted, and an accented word in it is searched only as written. NCT IDs with nothing beside them are sent in parentheses: bare, ClinicalTrials.gov would look them up and ignore every other filter. Returned studies are re-ranked so those whose own condition list names a requested condition rank above tangential matches the upstream fuzzy search pulls in via the MeSH umbrella.',
+          'Medical conditions or diagnoses, e.g. ["Type 2 Diabetes", "Hypertension"]. Entries are combined with OR, so a biomarker or treatment to require beside a diagnosis goes in query. A name with accents is also searched without them (Sjögren as Sjogren), since ClinicalTrials.gov can match different studies for each. Double quotes are stripped. An entry is then quoted as a phrase, with backslashes doubled, when it contains whitespace, ends in a backslash, or would be misread as query syntax: unmatched unescaped parentheses or square brackets, a `( )` group holding no letter or digit (HER2(+)), a `[` that follows no operator name such as AREA (HER2[2+]), or nothing but an uppercase operator word, with or without parentheses or commas around it (ALL, AND, OR, NOT, MISSING, TILT, AREA, SEARCH, RANGE, DISTANCE, EXPANSION, EXPAND, COVERAGE, COVER). Other entries retain their punctuation and query syntax, so AREA[Condition]melanoma is searched as an expression, except that one of these operator words standing alone as an operand is quoted in place, so ALL(relapsed) is sent as "ALL"(relapsed), and a comma between two groups is sent as AND, so (asthma),(COPD) is sent as (asthma) AND (COPD); AND, OR, NOT, and MISSING as an AREA[…] value stay bare. An entry with no whitespace and matched delimiters that holds an operator such as AREA[…], or joins groups with AND, OR, or NOT, stays an expression whatever its parts: (asthma)OR(HER2(+)) is not quoted, and an accented word in it is searched only as written. NCT IDs with nothing beside them are sent in parentheses: bare, ClinicalTrials.gov would look them up and ignore every other filter. Returned studies are re-ranked so those whose own condition list names a requested condition rank above tangential matches the upstream fuzzy search pulls in via the MeSH umbrella.',
         ),
       query: z
         .string()
         .optional()
         .describe(
-          'Text a study must match as well as a condition, such as a biomarker or treatment: "KRAS G12C" with the condition non-small cell lung cancer. It is combined with conditions by AND. ClinicalTrials.gov matches it in a study\'s titles, summary, conditions, keywords, interventions, and outcomes, and in its sponsor, site, and design fields, but not in its eligibility criteria. It is not an eligibility check: a study can name a biomarker in order to exclude it. AREA[EligibilityCriteria](KRAS G12C) searches the criteria. The syntax is that of query on clinicaltrials_search_studies, sent as written, double quotes included: words separated by spaces or `,` must all match, themselves or as a synonym of the concept they name together; uppercase AND, OR, and NOT combine terms, AND binding before OR, and `( )` group them; `[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value or AREA[FieldName]RANGE[min, max], and a bracket anywhere else fails unless quoted, as in "HER2[2+]". An AREA[] field name off only by case is corrected, dates in RANGE[] are written yyyy-MM-dd, and NCT IDs with nothing beside them are sent in parentheses, so the other filters still apply.',
+          'Text a study must match as well as a condition, such as a biomarker or treatment: "KRAS G12C" with the condition non-small cell lung cancer. It is combined with conditions by AND. ClinicalTrials.gov matches it in a study\'s titles, summary, conditions, keywords, interventions, and outcomes, and in its sponsor, site, and design fields, but not in its eligibility criteria. It is not an eligibility check: a study can name a biomarker in order to exclude it. AREA[EligibilityCriteria](KRAS G12C) searches the criteria. The syntax is that of query on clinicaltrials_search_studies, and double quotes are kept: terms separated by spaces or `,` must all match, themselves or as a synonym of the concept they name together; uppercase AND, OR, and NOT combine terms, AND binding before OR, and `( )` group them; `[ ]` hold only the argument of an uppercase operator, as in AREA[FieldName]value or AREA[FieldName]RANGE[min, max], and a bracket anywhere else fails unless quoted, as in "HER2[2+]". An AREA[] field name off only by case is corrected, dates in RANGE[] are written yyyy-MM-dd, and NCT IDs with nothing beside them are sent in parentheses, so the other filters still apply.',
         ),
       location: z
         .object({
@@ -1175,11 +1175,12 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
 
     const service = getClinicalTrialsService();
 
-    // query is prepared as clinicaltrials_search_studies prepares its own,
-    // AREA[] names last. Only a query that holds one reads the field metadata,
-    // so any other call sends its search and counts alone (#192).
+    // query is prepared as clinicaltrials_search_studies prepares its own. AREA[]
+    // names can go last here, with no country field to add after them. Only a
+    // query that holds one reads the field metadata, so any other call sends its
+    // search and counts alone (#192).
     const essie = await normalizeAreaNames(
-      { query: givenText && expandCoteDIvoire(quoteSexAll(givenText)) },
+      { query: givenText && joinOperands(expandCoteDIvoire(quoteSexAll(givenText))) },
       () => service.getAreaIndex(ctx),
       ctx.log,
     );

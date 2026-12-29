@@ -13,6 +13,7 @@ import {
   isCountryName,
   isPartOfCountry,
   isPartReadAsWhole,
+  isRegionName,
   isSameCountry,
   isUnitedStates,
   isUnmistakableCountry,
@@ -20,6 +21,8 @@ import {
   registryCountry,
   registryState,
   resolvableCountry,
+  territoryIn,
+  territoryOf,
 } from '@/mcp-server/tools/utils/place-names.js';
 import { expectLinearGrowth, LINE_BREAK_SHAPES } from '../../../helpers/cpu-timing.js';
 
@@ -481,7 +484,103 @@ describe('isSameCountry', () => {
   });
 });
 
+describe('territories the registry files as countries (#276)', () => {
+  // Every row, as the registry files each: a country of its own on its site records.
+  it.each([
+    ['United States', 'Puerto Rico|Guam|Virgin Islands|American Samoa|Northern Mariana Islands'],
+    ['China', 'Hong Kong|Macau|Taiwan'],
+    [
+      'France',
+      'Martinique|Réunion|Guadeloupe|French Guiana|Mayotte|New Caledonia|French Polynesia',
+    ],
+    ['United Kingdom', 'Jersey|Bermuda|Cayman Islands|Gibraltar|Anguilla|Montserrat'],
+    ['Netherlands', 'Aruba|Curaçao|Netherlands Antilles'],
+    ['Denmark', 'Greenland|Faroe Islands'],
+    ['Finland', 'Åland Islands'],
+    ['New Zealand', 'Niue'],
+    ['Australia', 'Christmas Island'],
+  ])('holds those of %s', (country, names) => {
+    for (const name of names.split('|')) expect(territoryIn(name, country), name).toBeDefined();
+    expect(territoryIn(country, country)).toBeUndefined();
+  });
+
+  it.each([
+    ['PR', 'USA'],
+    ['Hong Kong SAR', 'PR China'],
+    ['La Réunion', 'France'],
+    ['Aruba', 'The Netherlands'],
+  ])('reads %s and %s by any name for either', (territory, country) => {
+    expect(territoryIn(territory, country)).toBeDefined();
+  });
+
+  it.each([
+    ['China', 'Hong Kong'],
+    ['Hong Kong', 'Japan'],
+    ['Ontario', 'Canada'],
+    ['', 'China'],
+  ])('is none for %j in %j', (place, country) => {
+    expect(territoryIn(place, country)).toBeUndefined();
+  });
+
+  it.each([
+    ['PR', 'United States', 'Puerto Rico'],
+    ['HK', 'China', 'Hong Kong'],
+    ['TW', 'China', 'Taiwan'],
+    ['US Virgin Islands', 'US', 'Virgin Islands'],
+    ['Réunion', 'France', 'Reunion'],
+    // Missouri by the same code.
+    ['MO', 'United States', undefined],
+    ['Texas', 'United States', undefined],
+    // A name that many towns in France hold.
+    ['Saint Martin', 'France', undefined],
+  ])('gives the country to search for %s in %s: %s', (place, country, expected) => {
+    expect(territoryIn(place, country)?.name).toBe(expected);
+  });
+
+  it.each([
+    ['Hong Kong SAR', 'China', ['Hong Kong', 'Kowloon', 'Shatin']],
+    ['Reunion', 'France', ['Reunion', 'Réunion']],
+    ['PR', 'United States', ['Puerto Rico']],
+    ['Boston', undefined, undefined],
+    ['China', undefined, undefined],
+  ])('knows %s by itself as part of %s, whose sites there hold %j', (place, country, marks) => {
+    expect(territoryOf(place)?.country).toBe(country);
+    expect(territoryOf(place)?.marks).toEqual(marks);
+  });
+
+  // The country field matches no study under these.
+  it.each([
+    ['Hong Kong', 'Hongkong|Hong Kong SAR|Hong Kong S.A.R.|Hong Kong SAR China|HKSAR|HK SAR'],
+    ['Macau', 'Macao|Macau SAR|Macao SAR|Macau SAR China|Macao SAR China'],
+    ['Virgin Islands', 'US Virgin Islands|U.S. Virgin Islands|United States Virgin Islands|USVI'],
+    ['Reunion', 'La Réunion|La Reunion|Réunion Island|Reunion Island'],
+    ['Faroe Islands', 'Faeroe Islands'],
+  ])('sends other names of %s as it', (country, names) => {
+    for (const name of names.split('|')) expect(resolvableCountry(name), name).toBe(country);
+  });
+});
+
 describe('what a place name can stand for', () => {
+  // `isRegionName` reads each name once, `isCountryName` and the rest several times.
+  it('knows a region by every name the other lookups do', () => {
+    const names = [
+      ...COUNTRY_ROWS.flat(),
+      ...US_STATE_ROWS.flat(),
+      ...'ON QC BC Ontario Quebec NSW VIC Victoria Newfoundland'.split(' '),
+      'UAE',
+      'U. S.',
+      'P. R. China',
+      'S. Korea',
+      'Türkiye',
+      'Scotland',
+      'the West Bank',
+      'Trinidad & Tobago',
+      'FR',
+    ];
+    for (const name of names) expect(isRegionName(name), name).toBe(true);
+    for (const name of ['Boston', '', '-', 'New', 'Europe']) expect(isRegionName(name)).toBe(false);
+  });
+
   const PROVINCES = 'AB BC MB NB NL NS NT NU ON PE QC SK YT NSW VIC QLD SA WA TAS ACT';
   it.each([
     ...US_STATE_ROWS.map(([code]) => code),

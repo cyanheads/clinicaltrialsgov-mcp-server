@@ -26,7 +26,7 @@ export function foldedWords(name: string): string[] {
 }
 
 /** A place name's folded words joined by single spaces, the form the tables are keyed by. */
-function foldedKey(name: string): string {
+export function foldedKey(name: string): string {
   return foldedWords(name).join(' ');
 }
 
@@ -127,11 +127,64 @@ const US_STATE_ABBREVIATIONS: Record<string, string> = {
 const UNRESOLVED_COUNTRY_NAMES: Record<string, readonly string[]> = {
   'United Arab Emirates': ['UAE'],
   'Saudi Arabia': ['KSA'],
-  China: ['PRC', 'PR China', 'Peoples Republic of China', 'Mainland China'],
+  China: ['PRC', 'PR China', 'Peoples Republic of China', 'Mainland China', 'China mainland'],
   'South Korea': ['ROK', 'S Korea'],
   'South Africa': ['RSA'],
   'Democratic Republic of the Congo': ['DRC'],
   Turkey: ['Turkiye'],
+  'Hong Kong': ['Hongkong', 'Hong Kong SAR', 'Hong Kong SAR China', 'HKSAR', 'HK SAR'],
+  Macau: ['Macao', 'Macau SAR', 'Macau SAR China', 'Macao SAR', 'Macao SAR China'],
+  'Virgin Islands': ['US Virgin Islands', 'United States Virgin Islands', 'USVI'],
+  Reunion: ['La Réunion', 'La Reunion', 'Réunion Island', 'Reunion Island'],
+  'Faroe Islands': ['Faeroe Islands'],
+};
+
+/**
+ * The territories the registry files as countries, by the country each belongs to. Saint
+ * Martin is left out: one study is filed under it, and many towns in France hold its name.
+ */
+const TERRITORIES: Record<string, readonly string[]> = {
+  'United States': [
+    'Puerto Rico',
+    'Guam',
+    'Virgin Islands',
+    'American Samoa',
+    'Northern Mariana Islands',
+  ],
+  China: ['Hong Kong', 'Macau', 'Taiwan'],
+  France: [
+    'Martinique',
+    'Reunion',
+    'Guadeloupe',
+    'French Guiana',
+    'Mayotte',
+    'New Caledonia',
+    'French Polynesia',
+  ],
+  'United Kingdom': ['Jersey', 'Bermuda', 'Cayman Islands', 'Gibraltar', 'Anguilla', 'Montserrat'],
+  Netherlands: ['Aruba', 'Curacao', 'Netherlands Antilles'],
+  Denmark: ['Greenland', 'Faroe Islands'],
+  Finland: ['Aland Islands'],
+  'New Zealand': ['Niue'],
+  Australia: ['Christmas Island'],
+};
+
+/**
+ * What a site filed under a territory's country can hold in place of the territory's
+ * name: its name there, or a town that no other part of the country has. Upstream
+ * matches an accented name apart from the plain one, and the registry files both.
+ */
+const TERRITORY_MARKS: Record<string, readonly string[]> = {
+  'Hong Kong': ['Kowloon', 'Shatin'],
+  Macau: ['Macao'],
+  Taiwan: ['Taipei'],
+  Reunion: ['Réunion'],
+  Martinique: ['Fort-de-France'],
+  Guadeloupe: ['Pointe-à-Pitre', 'Pointe-a-Pitre'],
+  'French Guiana': ['Guyane', 'Cayenne'],
+  'New Caledonia': ['Noumea'],
+  'French Polynesia': ['Papeete'],
+  Curacao: ['Curaçao'],
 };
 
 /**
@@ -193,35 +246,6 @@ const WORLD_REGIONS = [
   'South America',
 ];
 
-/**
- * The cities most studies have a site in, by the registry's own counts: the first
- * 55 of the world, and the first one or two of each country with many sites.
- */
-const MAJOR_CITIES =
-  'New York, Houston, Boston, Chicago, London, Philadelphia, Los Angeles, Beijing, Paris, Seoul, Baltimore, Dallas, Shanghai, Toronto, St Louis, Barcelona, Rochester, Atlanta, Madrid, Birmingham, Miami, Seattle, Columbus, Cleveland, Nashville, San Antonio, Cincinnati, Pittsburgh, Milan, Berlin, San Francisco, Portland, Guangzhou, Montreal, Istanbul, Durham, Tampa, San Diego, Indianapolis, Salt Lake City, Taipei, Phoenix, Ann Arbor, Minneapolis, Jacksonville, Washington, Aurora, Kansas City, Detroit, Cairo, Austin, Orlando, Charleston, Bethesda, Vancouver, Leipzig, Toulouse, Glasgow, Rome, Osaka, Tokyo, Warsaw, Bialystok, Ankara, Melbourne, Adelaide, São Paulo, Copenhagen, Maastricht, New Delhi, Brussels, Mexico City, Buenos Aires, Prague, Gothenburg, Tel Aviv, Basel, Budapest, Athens, Moscow, Trondheim, Vienna, Bucharest, Sofia, Bratislava, Lisbon, Helsinki, Johannesburg, San Juan, Kuala Lumpur, Auckland, Bangkok, Lahore, Santiago, Singapore';
-
-/** A country or state with a city of the same name that a list of cities can end in. */
-interface CityToo {
-  /** The value to search the city field for. The other ones, countries, are found by their name. */
-  city?: string;
-  /** The major cities filed in it in ten studies or more. */
-  holds: readonly string[];
-}
-
-/** `Boston, New York`; `Beijing, Shanghai, Hong Kong`. */
-const CITIES_TOO: Record<string, CityToo> = {
-  'New York': { city: 'New York', holds: ['New York', 'Rochester', 'Rome'] },
-  Washington: { city: 'Washington', holds: ['Washington', 'Seattle', 'Vancouver'] },
-  DC: { city: 'Washington', holds: ['Washington'] },
-  Quebec: { city: 'Quebec', holds: ['Montreal'] },
-  Victoria: { city: 'Victoria', holds: ['Melbourne'] },
-  Singapore: { holds: ['Singapore'] },
-  'Hong Kong': { holds: [] },
-  Macau: { holds: [] },
-  Luxembourg: { holds: [] },
-  Monaco: { holds: [] },
-};
-
 /** Initials that name a country wherever they stand in a location. */
 const COUNTRY_INITIALS = new Set(['usa', 'us', 'uk', 'uae']);
 
@@ -273,7 +297,7 @@ const PART_OF_COUNTRY_KEYS = new Set(
  * A folded name without `and` and `the`, which not every spelling of a country or
  * region holds, and with `Saint` as `St`.
  */
-function nameKey(name: string): string {
+export function nameKey(name: string): string {
   return foldedWords(name)
     .filter((word) => word !== 'and' && word !== 'the')
     .map((word) => (word === 'saint' ? 'st' : word))
@@ -334,14 +358,14 @@ for (const [spelling, part] of [
 
 const WORLD_REGION_KEYS = new Set(WORLD_REGIONS.map(nameKey));
 
-const MAJOR_CITY_KEYS = new Set(MAJOR_CITIES.split(', ').map(nameKey));
-
-const CITY_TOO_BY_KEY = new Map(
-  Object.entries(CITIES_TOO).map(([name, { city, holds }]) => {
-    const key = nameKey(name);
-    return [key, { city, holds: new Set([key, ...holds.map(nameKey)]) }] as const;
-  }),
-);
+/** Every name of a country, a state, or another part of a country. */
+const REGION_KEYS = new Set([
+  ...COUNTRY_NAME_KEYS,
+  ...COUNTRY_PARTS_BY_KEY.keys(),
+  ...[...Object.values(COUNTRY_SYNONYMS), ...Object.values(UNRESOLVED_COUNTRY_NAMES)]
+    .flat()
+    .map(nameKey),
+]);
 
 /** A name written as initials with periods: `U.S.`, `U. S`. */
 const DOTTED_INITIALS = /^(?:\p{L}\.\s*)+\p{L}?$/u;
@@ -396,6 +420,18 @@ export function countryFieldValue(place: string): string {
 }
 
 /**
+ * The registry's name for a country where a place is that name and other words, or
+ * another name of a territory: `Hong Kong` for `Hong Kong SAR` and `Hongkong`. Most
+ * sites write it alone.
+ */
+export function registryNameBeside(place: string): string | undefined {
+  const name = resolvableCountry(place);
+  const [whole, part] = [nameKey(place), nameKey(name)];
+  if (whole === part) return;
+  return ` ${whole} `.includes(` ${part} `) || territoryOf(name) ? name : undefined;
+}
+
+/**
  * Whether a place is a country's name in English, or a synonym this file holds.
  * `Georgia` and `Holland` are, whatever else they name.
  */
@@ -433,12 +469,27 @@ export function countryParts(place: string): readonly CountryPart[] {
   return COUNTRY_PARTS_BY_KEY.get(nameKey(place)) ?? [];
 }
 
+/** Whether a place is a country's, a state's, or another part of a country's name or code. */
+export function isRegionName(place: string): boolean {
+  return (
+    REGION_KEYS.has(nameKey(place)) ||
+    countryOfCode(place) !== undefined ||
+    // `U. S.`, `P. R. China`: initials a space sets apart.
+    (/^\p{L}\.\s/u.test(place) && isCountryName(place))
+  );
+}
+
 /**
  * Whether a place is part of a country whose name `AREA[LocationCountry]` reads
  * as the whole one, as it does `Scotland`.
  */
 export function isPartReadAsWhole(place: string): boolean {
   return countryParts(place).some(({ name }) => Object.hasOwn(PARTS_READ_AS_WHOLE, name));
+}
+
+/** Whether a place is a state's code. Its name can be a city's as well, its code cannot. */
+export function isStateCode(place: string): boolean {
+  return isPartOfCountry(place) && !isPartReadAsWhole(place);
 }
 
 /**
@@ -451,33 +502,42 @@ export function countryOfCode(place: string): string | undefined {
   return /^[A-Z]{2}$/.test(code) && code !== 'NH' ? REGION_NAMES.of(code) : undefined;
 }
 
-/** What the name that ends a list is there: a region, a city, or either. */
-export type ListEnd = 'city' | 'either' | 'region';
-
-/**
- * What a country's or state's name is at the end of a list of `places`. It is a
- * city's where a major city it does not hold is one of them (`Boston, New York`),
- * and the region's where it holds one (`Rochester, New York`) or only one place is
- * named (`Strong Memorial Hospital, New York`). Several places that say neither
- * leave it open. A name that is no city's is the region's.
- */
-export function listEnd(region: string, places: readonly string[]): ListEnd {
-  const holds = CITY_TOO_BY_KEY.get(nameKey(region))?.holds;
-  if (!holds) return 'region';
-  const keys = places.map(nameKey);
-  if (keys.some((key) => MAJOR_CITY_KEYS.has(key) && !holds.has(key))) return 'city';
-  return keys.length < 2 || keys.some((key) => holds.has(key)) ? 'region' : 'either';
-}
-
-/** The city field's value for a region's name that is a city's, none for a country's. */
-export function cityOf(region: string): string | undefined {
-  return CITY_TOO_BY_KEY.get(nameKey(region))?.city;
-}
+/** One key for every name of a country. */
+export const countryKey = (name: string) => nameKey(registryCountry(countryFieldValue(name)));
 
 /** Whether two names are of one country: `USA` and `United States`. */
 export function isSameCountry(a: string, b: string): boolean {
-  const key = (name: string) => nameKey(registryCountry(countryFieldValue(name)));
-  return key(a) === key(b);
+  return countryKey(a) === countryKey(b);
+}
+
+/** A territory that the registry files as a country, and at some sites as part of one. */
+export interface Territory {
+  /** The country it belongs to. */
+  country: string;
+  /** What says that a site filed under its country is in it: its names, and towns only it has. */
+  marks: readonly string[];
+  /** Its name in the country field. */
+  name: string;
+}
+
+const TERRITORY_BY_KEY = new Map<string, Territory>(
+  Object.entries(TERRITORIES).flatMap(([country, names]) =>
+    names.map((name) => [
+      countryKey(name),
+      { country, name, marks: [name, ...(TERRITORY_MARKS[name] ?? [])] },
+    ]),
+  ),
+);
+
+/** The territory a place is, by name or code: `Puerto Rico` for `PR`. */
+export function territoryOf(place: string): Territory | undefined {
+  return TERRITORY_BY_KEY.get(countryKey(countryOfCode(place) ?? place));
+}
+
+/** The territory of `country` that a place is: `Hong Kong` in China. */
+export function territoryIn(place: string, country: string): Territory | undefined {
+  const territory = territoryOf(place);
+  return territory && isSameCountry(territory.country, country) ? territory : undefined;
 }
 
 /** Whether a place is the United States, by any name for it that this file holds. */

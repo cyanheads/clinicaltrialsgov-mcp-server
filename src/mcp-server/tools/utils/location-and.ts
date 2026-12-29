@@ -4,43 +4,36 @@
  * @module mcp-server/tools/utils/location-and
  */
 
+import { endsInRegion, isOneAddress, MAX_NAME_TERMS } from './location-spaces.js';
 import {
   isConjunction,
   isInList,
+  isLocator,
   isSeparator,
   type LocationToken,
+  type Place,
   placesOf,
   type Term,
 } from './location-tokens.js';
-import { countryOfCode, countryParts, isCountryInitials, isCountryName } from './place-names.js';
-
-/** More terms than any country's or state's name has on one side of its `and`. */
-const MAX_NAME_TERMS = 8;
+import { countryParts, isCountryInitials, isCountryName, isRegionName } from './place-names.js';
 
 /** Whether a term sets places apart wherever it stands, as a comma does. */
 const isListSeparator = (term: Term): boolean => term.text === ';' || term.text === '|';
-
-/** Whether a term says that what is before it is at the place after it: `hospitals in Boston`. */
-const isLocator = (term: Term): boolean =>
-  term.kind === 'word' && (term.text === 'in' || term.text === 'near');
 
 /** Whether a term can stand between two places: `Paris and Lyon`, `Paris/Lyon`. A dash is a name's. */
 const canJoinPlaces = (term: Term): boolean =>
   isConjunction(term) || term.text === '/' || term.text === '+';
 
-const isRegionName = (name: string): boolean =>
-  isCountryName(name) || countryParts(name).length > 0 || countryOfCode(name) !== undefined;
-
 /** The place some neighboring tokens name, or `undefined` for more of them than a region's name has. */
-const nameOf = (text: string, tokens: LocationToken[]): string | undefined =>
-  tokens.length > MAX_NAME_TERMS ? undefined : placesOf(text, tokens)[0]?.text;
+const nameOf = (text: string, tokens: LocationToken[]): Place | undefined =>
+  tokens.length > MAX_NAME_TERMS ? undefined : placesOf(text, tokens)[0];
 
 /** A ZIP code at the end of an address, or by itself after Oregon's `OR`. */
 const ZIP_AT_END = /(?:^|\s+)\d{5}(?:-\d{4})?$/;
 
-/** Whether a place ends an address: a region, with its ZIP code or a city before `OR`. */
-function endsAddress(place: string): boolean {
-  const region = place.replace(ZIP_AT_END, '');
+/** Whether a place is the end of an address: a region, with its ZIP code or a city before `OR`. */
+function isAddressEnd({ text }: Place): boolean {
+  const region = text.replace(ZIP_AT_END, '');
   return region === '' || /\bOR$/.test(region) || isRegionName(region);
 }
 
@@ -89,13 +82,14 @@ function isOrBetween(tokens: LocationToken[], i: number): boolean {
  * one site, which no study with a site in each has.
  *
  * - After a country, a state, or a code it joins the list that ends there to the
- *   next: `Boston, MA and Chicago, IL`; `USA & Canada`. An `and` before a country
+ *   next: `Boston, MA and Chicago IL`; `USA & Canada`. An `and` before a country
  *   alone does too: `Paris and USA`.
  * - Between other places of a list it is a comma: `Paris and Lyon, France`. So is it
  *   in `Brigham and Women's Hospital, Boston, MA`, whose two halves the hospital's
  *   own sites both match.
  * - In a country's or a state's own name (`Trinidad & Tobago`), and in a location
- *   that is one place (`Boston and Seattle`), it stays.
+ *   that is one place (`Smith and Nephew`), it stays. `resolveSpaces` reads the one
+ *   between two known cities (`Boston and Seattle`).
  * - `in` and `near`, which upstream asks for as well, `in` as Indiana, stand between
  *   what is looked for and the list of where: `hospitals in Boston, MA`.
  */
@@ -125,16 +119,23 @@ export function resolveAnds(text: string, tokens: LocationToken[]): LocationToke
     const before = nameOf(text, tokens.slice(placeStart, i));
     const after = nameOf(text, tokens.slice(i + 1, end));
     const whole = nameOf(text, tokens.slice(placeStart, end));
-    if (whole !== undefined && (isCountryName(whole) || countryParts(whole).length > 0)) continue;
+    if (
+      whole &&
+      (isCountryName(whole.text) ||
+        countryParts(whole.text).length > 0 ||
+        (isSeparator(token.term) && isOneAddress(text, whole.terms)))
+    )
+      continue;
 
     const isLast = end > list.lastName;
-    const isRegionNext = isLast && after !== undefined && endsAddress(after);
+    const isRegionNext = isLast && after !== undefined && isAddressEnd(after);
     let joint: ',' | 'AND' | undefined;
     if (isLocator(token.term)) {
-      if (list.isSeveral) joint = isRegionNext ? ',' : 'AND';
+      if (list.isSeveral || (after && endsInRegion(text, after.terms)))
+        joint = isRegionNext ? ',' : 'AND';
     } else if (
-      (before !== undefined && endsAddress(before)) ||
-      (isConjunction(token.term) && isLast && after !== undefined && isCountryName(after))
+      (before && (isAddressEnd(before) || endsInRegion(text, before.terms))) ||
+      (isConjunction(token.term) && isLast && after && isCountryName(after.text))
     ) {
       joint = 'AND';
     } else if (isListSeparator(token.term) || (list.isSeveral && canJoinPlaces(token.term))) {

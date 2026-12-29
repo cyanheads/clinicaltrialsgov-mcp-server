@@ -8,9 +8,10 @@
 import { queryEncodedBytes } from '@/services/clinical-trials/query-bytes.js';
 import { resolveAnds } from './location-and.js';
 import { readEntries } from './location-entries.js';
-import { searchList } from './location-list.js';
+import { type ListContext, searchList } from './location-list.js';
 import { resolveOrs } from './location-or.js';
 import { readRegion } from './location-region.js';
+import { resolveSpaces } from './location-spaces.js';
 import {
   isInList,
   type Joint,
@@ -43,11 +44,21 @@ const MAX_QUERY_BYTES = 6600;
  */
 const MIN_LOCATION_BYTES = 1000;
 
+/** What a location is searched with. */
+type Form = Pick<ListContext, 'hasDistricts' | 'isCompact'>;
+
+/** The forms a location is tried in until one fits, the fullest first. */
+const FORMS: readonly Form[] = [
+  { hasDistricts: true, isCompact: false },
+  { hasDistricts: false, isCompact: false },
+  { hasDistricts: false, isCompact: true },
+];
+
 /** A comma-separated list of places. */
 interface PlaceList {
   endsInComma: boolean;
-  /** Whether an `and` stands between two of its places. */
-  hasAnd: boolean;
+  /** Whether an `and`, or an address with no comma in it, says that it is no series. */
+  isWhole: boolean;
   kind: 'list';
   places: Place[];
   text: string;
@@ -101,8 +112,8 @@ function readParts(text: string, tokens: LocationToken[]): Part[] | undefined {
     }
     if (joinsBefore) parts.push(COMMA_JOINT);
     else if (!needsOperand) return;
-    const hasAnd = list.some((part) => part.kind === ',' && part.isAnd);
-    parts.push({ kind: 'list', places, text: placeOf(text, terms).text, endsInComma, hasAnd });
+    const isWhole = list.some((part) => part.kind === ',' && (part.isAnd || part.isInAddress));
+    parts.push({ kind: 'list', places, text: placeOf(text, terms).text, endsInComma, isWhole });
     if (joinsAfter) parts.push(COMMA_JOINT);
     needsOperand = joinsAfter;
   }
@@ -124,7 +135,7 @@ function isInSeries(text: string, joint: Part | undefined, next: Part | undefine
 }
 
 /** The location its parts are sent as, or `undefined` where all of it goes as written. */
-function searchParts(text: string, parts: Part[], isCompact: boolean): string | undefined {
+function searchParts(text: string, parts: Part[], form: Form): string | undefined {
   const isJoined = parts.some(({ kind }) => kind === 'AND' || kind === 'OR' || kind === 'NOT');
   const hasQuotes = text.includes('"');
   let isRewritten = false;
@@ -139,11 +150,11 @@ function searchParts(text: string, parts: Part[], isCompact: boolean): string | 
       continue;
     }
     const search = searchList(text, part.text, part.places, {
+      ...form,
       endsBeforeOr: part.endsInComma && after === 'OR',
       hasQuotes,
-      isCompact,
       isJoined,
-      isSeries: !part.hasAnd && isInSeries(text, parts[i + 1], parts[i + 2]),
+      isSeries: !part.isWhole && isInSeries(text, parts[i + 1], parts[i + 2]),
     });
     if (!search) {
       sent += part.text;
@@ -175,29 +186,39 @@ function searchParts(text: string, parts: Part[], isCompact: boolean): string | 
  *
  * Text that holds field syntax or whose operators do not fit together is returned
  * as written, and so is this function's own answer. A rewrite of more than
- * `maxBytes` once encoded gives way to a shorter one, and that one, past `maxBytes`
+ * `maxBytes` once encoded gives way to a shorter one, and the shortest, past `maxBytes`
  * and MIN_LOCATION_BYTES both, to the text as written.
  */
 export function withCountryField(text: string, maxBytes = MAX_QUERY_BYTES): string {
-  let sent = readLocation(text, maxBytes);
+  let sent = text;
   // An answer with no field in it is read again when it comes back, so it is read until it settles.
-  for (let pass = 1; pass < MAX_PASSES && !sent.includes('['); pass++) {
-    sent = readLocation(sent, maxBytes);
+  for (let pass = 0; pass < MAX_PASSES; pass++) {
+    const read = readLocation(sent, maxBytes);
+    if (read === sent || read.includes('[')) return read;
+    sent = read;
   }
   return sent;
 }
 
-/** One reading of a location. */
+/**
+ * One reading of a location. Addresses with no comma that do not fit even in the shortest
+ * form are read as text, which is shorter: as written, upstream can refuse a lowercase
+ * `or` or a list of commas between them as too complicated.
+ */
 function readLocation(text: string, maxBytes: number): string {
   if (text.length > MAX_TEXT_CHARS) return text;
   const tokens = readTokens(text);
-  const parts = tokens && readParts(text, resolveOrs(text, resolveAnds(text, tokens)));
-  if (!parts) return text;
-  for (const isCompact of [false, true]) {
-    const sent = searchParts(text, parts, isCompact);
-    if (sent === undefined) return text;
-    const room = isCompact ? Math.max(maxBytes, MIN_LOCATION_BYTES) : maxBytes;
-    if (queryEncodedBytes(sent) <= room) return sent;
+  if (!tokens) return text;
+  const joined = resolveOrs(text, resolveAnds(text, tokens));
+  for (const reading of [resolveSpaces(text, joined), joined]) {
+    const parts = readParts(text, reading);
+    if (!parts) return text;
+    for (const form of FORMS) {
+      const sent = searchParts(text, parts, form);
+      if (sent === undefined) return text;
+      const room = form.isCompact ? Math.max(maxBytes, MIN_LOCATION_BYTES) : maxBytes;
+      if (queryEncodedBytes(sent) <= room) return sent;
+    }
   }
   return text;
 }

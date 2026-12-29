@@ -41,11 +41,17 @@ import {
   roundMi,
   sitesByDistance,
 } from '../utils/geo-helpers.js';
+import { cityOfOwnState } from '../utils/known-cities.js';
+import { cityField } from '../utils/location-list.js';
 import {
+  foldedKey,
   foldedWords,
   registryCountry,
   registryState,
   resolvableCountry,
+  type Territory,
+  territoryIn,
+  territoryOf,
 } from '../utils/place-names.js';
 import {
   blankValueMessage,
@@ -171,16 +177,34 @@ interface UserLocation {
   state?: string | undefined;
 }
 
+/**
+ * The territory a location is in, which the registry files as a country of its own, and
+ * at some sites under its country: Hong Kong, China. The state names it, the city where
+ * no state is given, or the country itself, which `isCountry` says.
+ */
+function requestedTerritory({
+  city,
+  country,
+  state,
+}: UserLocation): (Territory & { isCountry: boolean }) | undefined {
+  const holder = queryTermContent(country);
+  const part = queryTermContent(state ?? city ?? '');
+  const within = part ? territoryIn(part, holder) : undefined;
+  if (within) return { ...within, isCountry: false };
+  const territory = territoryOf(holder);
+  return territory && { ...territory, isCountry: true };
+}
+
 /** The tests one study's sites are scored against. */
 interface SiteMatchLocation {
   /** Whether city and state credit goes only to sites that pass `inCountry`. */
   gated: boolean;
+  /** Whether a site is in the requested city; see `samePlaceAs`. */
+  inCity: (site: StudyLocation) => boolean;
   /** Whether a site is in the requested country; see `countryGate`. */
   inCountry: (site: StudyLocation) => boolean;
-  /** Whether a site's city is the requested one; see `samePlaceAs`. */
-  sameCity: (name: string | undefined) => boolean;
-  /** Whether a site's state is the requested one; see `samePlaceAs`. */
-  sameState: (name: string | undefined) => boolean;
+  /** Whether a site is in the requested state (`samePlaceAs`) or territory (`territoryGate`). */
+  inState: (site: StudyLocation) => boolean;
 }
 
 /** The distinct folded words of a place name; see `foldedWords`. */
@@ -189,23 +213,24 @@ export function placeWords(name: string): Set<string> {
 }
 
 /**
- * A test for whether a place name is the requested one: the same folded words
- * in the same order (`foldedWords`), so `Washington DC` matches the registry's
- * `Washington D.C.`. A sequence rather than a set, so `Baden-Baden` is not
- * `Baden`. A name that folds to no words never matches, so a requested `-`
- * cannot match a blank site field, and an absent request or site name never
- * matches. Memoized per distinct site spelling, since the sort scores every
+ * A test for whether a place name is one of the requested place's: the same folded
+ * words in the same order (`foldedWords`), so `Washington DC` matches the registry's
+ * `Washington D.C.`, and `Bronx` its `The Bronx`. A sequence rather than a set, so
+ * `Baden-Baden` is not `Baden`. A name that folds to no words never matches, so a
+ * requested `-` cannot match a blank site field, and an absent request or site name
+ * never matches. Memoized per distinct site spelling, since the sort scores every
  * site of every candidate repeatedly.
  */
-function samePlaceAs(requested: string | undefined): (name: string | undefined) => boolean {
-  const wanted = requested === undefined ? '' : foldedWords(requested).join(' ');
-  if (wanted === '') return () => false;
+function samePlaceAs(requested: readonly string[]): (name: string | undefined) => boolean {
+  const key = (name: string) => foldedWords(name).join(' ').replace(/^the /, '');
+  const wanted = new Set(requested.map(key).filter((name) => name !== ''));
+  if (wanted.size === 0) return () => false;
   const seen = new Map<string, boolean>();
   return (name) => {
     if (name === undefined) return false;
     let hit = seen.get(name);
     if (hit === undefined) {
-      hit = foldedWords(name).join(' ') === wanted;
+      hit = wanted.has(key(name));
       seen.set(name, hit);
     }
     return hit;
@@ -238,6 +263,31 @@ function countryGate(requested: string): (site: StudyLocation) => boolean {
 }
 
 /**
+ * A test for whether a site is in a territory: filed under it as a country, or under
+ * its country with one of the territory's `marks` in its city, state, or facility, as the
+ * query asks. Memoized per distinct spelling, as `countryGate` is.
+ */
+function territoryGate({ country, marks, name }: Territory): (site: StudyLocation) => boolean {
+  const isFiledAsCountry = countryGate(name);
+  const isInHolder = countryGate(country);
+  const names = marks.map((mark) => ` ${foldedKey(mark)} `);
+  const seen = new Map<string, boolean>();
+  const isNamedIn = (field: string | undefined) => {
+    if (field === undefined) return false;
+    let hit = seen.get(field);
+    if (hit === undefined) {
+      const text = ` ${foldedKey(field)} `;
+      hit = names.some((marked) => text.includes(marked));
+      seen.set(field, hit);
+    }
+    return hit;
+  };
+  return (site) =>
+    isFiledAsCountry(site) ||
+    (isInHolder(site) && [site.city, site.state, site.facility].some(isNamedIn));
+}
+
+/**
  * How closely a site's geography matches the user's stated location. City
  * dominates, then state, then country, so the score doubles as a match tier:
  * every site sharing the study's best score matched at the same level. The
@@ -254,8 +304,8 @@ function locationGeoScore(loc: StudyLocation, user: SiteMatchLocation): number {
   const inCountry = user.inCountry(loc);
   let score = inCountry ? 1 : 0;
   if (inCountry || !user.gated) {
-    if (user.sameCity(loc.city)) score += 4;
-    if (user.sameState(loc.state)) score += 2;
+    if (user.inCity(loc)) score += 4;
+    if (user.inState(loc)) score += 2;
   }
   return score;
 }
@@ -777,13 +827,13 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
           country: z
             .string()
             .describe(
-              'Country name, e.g. "United States". Common synonyms rank sites as the registry spelling does: USA and US as United States, UK and England as United Kingdom, Czech Republic as Czechia, Republic of Korea as South Korea, and PR, GU, VI, AS, and MP as the US territories, which the registry files as countries. A spelling ClinicalTrials.gov matches no study under is sent as one it resolves: UAE as United Arab Emirates, U.S. as US, and the United States without its article.',
+              'Country name, e.g. "United States". Common synonyms rank sites as the registry spelling does: USA and US as United States, UK and England as United Kingdom, Czech Republic as Czechia, Republic of Korea as South Korea, and PR, GU, VI, AS, and MP as the US territories, which the registry files as countries. A territory (Hong Kong, Réunion) also matches sites filed under the country it belongs to that name it. A spelling ClinicalTrials.gov matches no study under is sent as one it resolves: UAE as United Arab Emirates, U.S. as US, and the United States without its article.',
             ),
           state: z
             .string()
             .optional()
             .describe(
-              'State or province, compared with the state the site files. A US state or DC abbreviation (WA, DC) is compared as its full name when the country is the United States or a synonym for it. With city also given, a site that files no state still matches; without city, only sites filing this state match.',
+              'State or province, compared with the state the site files. A US state or DC abbreviation (WA, DC) is compared as its full name when the country is the United States or a synonym for it. With city also given, a site that files no state still matches; without city, only sites filing this state match. A territory of the country (Puerto Rico, Hong Kong) matches sites filed under it as a country, and sites filed under the country that name it.',
             ),
           city: z.string().optional().describe('City name.'),
           near: z
@@ -806,7 +856,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
         })
         .strict()
         .describe(
-          "Patient location as `{ country (required), state?, city?, near? }`. Country is required; state and city narrow the match, or near replaces them with a radius around the patient. Every part given but near must hold for the same study site: country and state are compared with the site's filed country and state, while city is matched against the site's whole location text, so a site filed under a borough or neighbouring town that names the city still counts. near's radius is matched on its own, so a study can qualify on a site in the country and a different site within the radius.",
+          "Patient location as `{ country (required), state?, city?, near? }`. Country is required; state and city narrow the match, or near replaces them with a radius around the patient. Every part given but near must hold for the same study site: country and state are compared with the site's filed country and state, while city is matched against the site's whole location text, so a site filed under a borough or neighbouring town that names the city still counts. New York and Quebec City, which every site in their state names, are matched in the city field instead, sites filed under a borough or neighborhood included. near's radius is matched on its own, so a study can qualify on a site in the country and a different site within the radius.",
         ),
       healthyVolunteer: z
         .boolean()
@@ -895,7 +945,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
         location: z
           .string()
           .describe(
-            'The exact locationQuery string sent: the parts AND-joined inside SEARCH[Location](…) so every part must match the same site. The city is a search term, quoted unless it is a single run of letters and digits other than an uppercase operator word (Toronto stays bare; "Winston-Salem", "L\'Aquila", and "ALL" are quoted); the state is AREA[LocationState]"…", ORed with AREA[LocationState]MISSING when a city is given; the country is AREA[LocationCountry]"…", ORed with the same spelling without diacritics when it carries any (México also tries Mexico), and a country given under a name that matches no study is written as one that does (UAE as United Arab Emirates). Any embedded double quote is stripped and any backslash in a quoted value doubled. Pass as locationQuery to clinicaltrials_search_studies to reproduce the location filter beyond the maxResults cap.',
+            'The exact locationQuery string sent: the parts AND-joined inside SEARCH[Location](…) so every part must match the same site. The city is a search term, quoted unless it is a single run of letters and digits other than an uppercase operator word (Toronto stays bare; "Winston-Salem", "L\'Aquila", and "ALL" are quoted), except that New York and Quebec City are AREA[LocationCity](…) with the boroughs and neighborhoods their sites are filed under; the state is AREA[LocationState]"…", ORed with AREA[LocationState]MISSING when a city is given, and those two bring their own when none is; the country is AREA[LocationCountry]"…", ORed with the same spelling without diacritics when it carries any (México also tries Mexico), and a country given under a name that matches no study is written as one that does (UAE as United Arab Emirates). A territory takes the place of the state that names it, as AREA[LocationCountry] with its own name, ORed with the country it belongs to beside its name as text. Any embedded double quote is stripped and any backslash in a quoted value doubled. Pass as locationQuery to clinicaltrials_search_studies to reproduce the location filter beyond the maxResults cap.',
           ),
         age: z.number().describe('Patient age, in ageUnit when present, else in years.'),
         ageUnit: z
@@ -1108,6 +1158,7 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
       city: optionalLocationPart(input.location.city),
       state: optionalLocationPart(input.location.state),
     };
+    const territory = requestedTerritory(location);
     const givenQuery = conditionQueries(conditions);
     const rangeInputs = { conditions: givenQuery.asGiven, query: givenText };
     const rangeRejection =
@@ -1128,12 +1179,12 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
     // above, so a city or state with no content does not conflict.
     const requestedNear = input.location.near;
     if (requestedNear && (location.city || location.state)) {
-      const given = [location.city && 'location.city', location.state && 'location.state']
+      const parts = [location.city && 'location.city', location.state && 'location.state']
         .filter(Boolean)
         .join(' and ');
       throw ctx.fail(
         'location_conflict',
-        `location.near cannot be combined with ${given}: ClinicalTrials.gov matches the radius and the place name independently, so together they can qualify a study on two different sites. Drop ${given} to search by distance, or drop location.near.`,
+        `location.near cannot be combined with ${parts}: ClinicalTrials.gov matches the radius and the place name independently, so together they can qualify a study on two different sites. Drop ${parts} to search by distance, or drop location.near.`,
       );
     }
     // A radius past every distance on Earth reaches the same sites as the cap,
@@ -1157,12 +1208,32 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
     // do; the query and its echo keep the caller's spelling wherever upstream
     // resolves it (#172).
     const comparedCountry = registryCountry(queryTermContent(location.country));
-    const inRequestedCountry = countryGate(comparedCountry);
+    const inComparedCountry = countryGate(comparedCountry);
+    const inTerritory = territory && territoryGate(territory);
+    // Part of a country, a territory is home and so is the rest of it. A country by
+    // itself, it is home alone (#276).
+    const inRequestedCountry = !inTerritory
+      ? inComparedCountry
+      : territory.isCountry
+        ? inTerritory
+        : (site: StudyLocation) => inTerritory(site) || inComparedCountry(site);
+    const comparedCity = location.city && queryTermContent(location.city);
+    const comparedState =
+      location.state && registryState(queryTermContent(location.state), comparedCountry);
+    // New York and Quebec: their sites are filed under a borough or a neighborhood
+    // too, which counts as the city in the query and the ranking alike (#275).
+    const ownState =
+      comparedCity === undefined
+        ? undefined
+        : cityOfOwnState(comparedCity, comparedCountry, comparedState);
+    const sameCity = samePlaceAs(ownState?.names ?? (comparedCity ? [comparedCity] : []));
+    const sameOwnState = samePlaceAs(ownState ? [ownState.state] : []);
+    const sameState = samePlaceAs(comparedState ? [comparedState] : []);
+    const isStateTerritory = territory !== undefined && !territory.isCountry;
     const gatedMatch: SiteMatchLocation = {
-      sameCity: samePlaceAs(location.city && queryTermContent(location.city)),
-      sameState: samePlaceAs(
-        location.state && registryState(queryTermContent(location.state), comparedCountry),
-      ),
+      // Elmhurst is a borough's neighborhood in New York, and a city in Illinois.
+      inCity: ({ city, state }) => sameCity(city) && (!ownState || !state || sameOwnState(state)),
+      inState: isStateTerritory && inTerritory ? inTerritory : ({ state }) => sameState(state),
       inCountry: inRequestedCountry,
       gated: true,
     };
@@ -1220,23 +1291,48 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
     // and digits that is not an operator word: inside the wrapper a bare
     // hyphenated part (Winston-Salem) under-matches, a bare `(`, `)`, `[`, or `]`
     // would close the wrapper early, and a bare `ALL` would drop the city from
-    // the query (#230). One string feeds the search, the location and status
+    // the query (#230).
+    //
+    // New York and Quebec go to the city field with their boroughs and
+    // neighborhoods, since as text every site in the state matches the name: a site
+    // in Buffalo passed for New York City (#275). They bring their own state where
+    // none is given, or a Jamaica and a Manhattan elsewhere would pass.
+    //
+    // A territory takes the place of the state that names it. The registry files its
+    // sites under it as a country, or under its country with its name in some other
+    // field, Hong Kong's one way at 4,850 studies and the other at 1,003. The name is
+    // asked for there, since a site that files no state may be anywhere in the
+    // country: Saint-Denis is by Paris as well as on Réunion (#276).
+    //
+    // One string feeds the search, the location and status
     // counts, and the searchCriteria echo, so they cannot diverge; query.locn
     // accepts it, so the echo replays as locationQuery.
     const locationParts: string[] = [];
-    if (location.city) locationParts.push(quoteLocationPart(location.city));
-    if (location.state) {
-      const state = `AREA[LocationState]${quoteLocationLiteral(location.state)}`;
+    if (location.city) {
+      locationParts.push(ownState ? cityField(ownState.names) : quoteLocationPart(location.city));
+    }
+    const searchedState = isStateTerritory ? undefined : (location.state ?? ownState?.state);
+    if (searchedState) {
+      const state = `AREA[LocationState]${quoteLocationLiteral(searchedState)}`;
       locationParts.push(location.city ? `(${state} OR AREA[LocationState]MISSING)` : state);
     }
     const countryArea = (country: string) =>
       `AREA[LocationCountry]${quoteLocationLiteral(country)}`;
-    const plainCountry = unaccentLatin(location.country);
-    locationParts.push(
-      plainCountry === location.country
-        ? countryArea(location.country)
-        : `(${countryArea(location.country)} OR ${countryArea(plainCountry)})`,
-    );
+    if (territory) {
+      const { country: holder, isCountry, marks, name } = territory;
+      const names = marks.map(quoteLocationPart);
+      const isNamed = names.length > 1 ? `(${names.join(' OR ')})` : names.join('');
+      locationParts.push(
+        `(${countryArea(name)} OR (${isNamed} AND ${countryArea(isCountry ? holder : location.country)}))`,
+      );
+    } else {
+      const plainCountry = unaccentLatin(location.country);
+      locationParts.push(
+        plainCountry === location.country
+          ? countryArea(location.country)
+          : `(${countryArea(location.country)} OR ${countryArea(plainCountry)})`,
+      );
+    }
     const locationQuery = `SEARCH[Location](${locationParts.join(' AND ')})`;
     // The location.near radius rides beside the country on the same
     // requests the location does, and on the echo, so the funnel's location
@@ -1533,11 +1629,16 @@ export const findEligible = tool('clinicaltrials_find_eligible', {
           noticeParts.push(
             `Widen location.near.radiusMi past ${plainDecimal(near.radiusMi)} to reach sites farther from the patient.`,
           );
-        } else if (location.city || location.state) {
+        } else if (location.city || (location.state && !isStateTerritory)) {
           // A radius around the patient reaches the neighbouring towns a city
-          // misses and across the state line a state stops at (#205).
+          // misses and across the state line a state stops at (#205). The rest of
+          // the country is far from a territory of it, whose sites are filed under
+          // its own name (#276).
+          const wider = isStateTerritory
+            ? `Remove city/state and set country to ${territory.name}, as the registry files it, to search all of it, or replace city/state`
+            : 'Remove city/state to search the whole country, or replace them';
           noticeParts.push(
-            "Remove city/state to search the whole country, or replace them with location.near — the patient's coordinates and a radiusMi, default 50 — to match sites by distance.",
+            `${wider} with location.near — the patient's coordinates and a radiusMi, default 50 — to match sites by distance.`,
           );
         } else {
           // The country is this tool's widest location, and location.near still

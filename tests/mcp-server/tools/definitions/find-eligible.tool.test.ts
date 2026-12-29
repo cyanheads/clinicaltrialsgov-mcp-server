@@ -620,6 +620,28 @@ describe('findEligible', () => {
       expect(enrichment.notice).toContain('location.near');
     });
 
+    it.each([
+      [
+        { city: 'San Juan', state: 'Puerto Rico', country: 'United States' },
+        'Remove city/state and set country to Puerto Rico, as the registry files it, to search all of it, or replace city/state with location.near',
+      ],
+      [
+        { city: 'Hong Kong', country: 'China' },
+        'Remove city/state and set country to Hong Kong, as the registry files it, to search all of it, or replace city/state with location.near',
+      ],
+      // The territory is all that was asked for, so only a radius reaches past it.
+      [{ state: 'Puerto Rico', country: 'United States' }, 'To widen the search past the country'],
+      [{ city: 'Shatin', country: 'Hong Kong' }, 'Remove city/state to search the whole country'],
+    ])('names a wider location for %j (#276)', async (location, advice) => {
+      mockService.searchStudies.mockResolvedValue({ studies: [], totalCount: 0 });
+      mockService.countStudies.mockImplementation(async (params: { queryLocn?: string }) =>
+        params.queryLocn ? 0 : 40,
+      );
+      const ctx = createMockContext({ errors: findEligible.errors });
+      await findEligible.handler(findEligible.input!.parse({ ...baseInput, location }), ctx);
+      expect(getEnrichment(ctx).notice).toContain(advice);
+    });
+
     // Every step the no-match notice names must widen the stage where the
     // funnel collapsed: advice for a later stage cannot help, and advice that
     // repeats the request sends the caller round in a circle (#185).
@@ -2539,6 +2561,125 @@ describe('findEligible', () => {
       async (country) => {
         await run({ country });
         expect(mainLocn()).toBe(`SEARCH[Location](AREA[LocationCountry]"${country}")`);
+      },
+    );
+
+    // Every site in the state of New York matches the text `New York`, and many of the
+    // city's are filed under a borough or a neighborhood.
+    const NEW_YORK_CITY =
+      'AREA[LocationCity]("New York" OR Bronx OR Brooklyn OR Queens OR "Staten Island" OR Manhattan OR Flushing OR Jamaica OR "Fresh Meadows" OR "Glen Oaks" OR "Long Island City" OR Elmhurst OR "Forest Hills" OR Rosedale OR "Kew Gardens" OR Bayside OR Astoria OR "Jackson Heights" OR "Rego Park" OR "Springfield Gardens" OR Ridgewood OR "Richmond Hill" OR Hollis OR "Queens Village" OR Maspeth)';
+    const QUEBEC_CITY = 'AREA[LocationCity](Quebec OR "Sainte-Foy" OR "Ste-Foy")';
+    const inState = (state: string) =>
+      `(AREA[LocationState]"${state}" OR AREA[LocationState]MISSING)`;
+
+    it.each([
+      [{ city: 'New York', state: 'New York' }, 'United States', NEW_YORK_CITY, 'New York'],
+      [{ city: 'New York', state: 'NY' }, 'USA', NEW_YORK_CITY, 'NY'],
+      // With no state given, the city brings its own: a Jamaica or a Manhattan is elsewhere too.
+      [{ city: 'New York' }, 'United States', NEW_YORK_CITY, 'New York'],
+      [{ city: 'NYC' }, 'United States', NEW_YORK_CITY, 'New York'],
+      [{ city: 'new york city' }, 'US', NEW_YORK_CITY, 'New York'],
+      [{ city: 'Québec', state: 'QC' }, 'Canada', QUEBEC_CITY, 'QC'],
+      [{ city: 'Quebec City' }, 'Canada', QUEBEC_CITY, 'Quebec'],
+    ])(
+      'searches the city field for the city in %j, %s (#275)',
+      async (place, country, city, state) => {
+        const ctx = await run({ ...place, country });
+        const expected = `SEARCH[Location](${city} AND ${inState(state)} AND AREA[LocationCountry]"${country}")`;
+        expect(mainLocn()).toBe(expected);
+        expect(stageLocns()).toEqual([undefined, expected, expected]);
+        expect((getEnrichment(ctx).searchCriteria as { location: string }).location).toBe(expected);
+      },
+    );
+
+    it.each([
+      [{ city: 'New York', state: 'New Jersey' }, 'United States', '"New York"'],
+      [{ city: 'Washington', state: 'PA' }, 'United States', 'Washington'],
+      [{ city: 'Rochester', state: 'New York' }, 'United States', 'Rochester'],
+    ])('searches for the city in %j, %s as text (#275)', async (place, country, city) => {
+      await run({ ...place, country });
+      expect(mainLocn()).toBe(
+        `SEARCH[Location](${city} AND ${inState(place.state)} AND AREA[LocationCountry]"${country}")`,
+      );
+    });
+
+    it('searches for a New York in another country as text (#275)', async () => {
+      await run({ city: 'New York', country: 'United Kingdom' });
+      expect(mainLocn()).toBe(
+        'SEARCH[Location]("New York" AND AREA[LocationCountry]"United Kingdom")',
+      );
+    });
+
+    // The registry files a territory's sites under it as a country, with no state, and some
+    // under its country, where another field names the territory.
+    const inTerritory = (own: string, name: string, country: string) =>
+      `(AREA[LocationCountry]"${own}" OR (${name} AND AREA[LocationCountry]"${country}"))`;
+    const HONG_KONG = inTerritory('Hong Kong', '("Hong Kong" OR Kowloon OR Shatin)', 'China');
+    const MARTINIQUE = inTerritory('Martinique', '(Martinique OR "Fort-de-France")', 'France');
+    const REUNION = inTerritory('Reunion', '(Reunion OR Réunion)', 'France');
+
+    it.each([
+      [
+        { city: 'San Juan', state: 'Puerto Rico', country: 'United States' },
+        '"San Juan"',
+        inTerritory('Puerto Rico', '"Puerto Rico"', 'United States'),
+      ],
+      [
+        { city: 'San Juan', state: 'PR', country: 'USA' },
+        '"San Juan"',
+        inTerritory('Puerto Rico', '"Puerto Rico"', 'USA'),
+      ],
+      [
+        { state: 'US Virgin Islands', country: 'US' },
+        undefined,
+        inTerritory('Virgin Islands', '"Virgin Islands"', 'US'),
+      ],
+      [{ state: 'Hong Kong', country: 'China' }, undefined, HONG_KONG],
+      [{ city: 'Shatin', state: 'Hong Kong', country: 'China' }, 'Shatin', HONG_KONG],
+      [{ city: 'Shatin', state: 'HK', country: 'China' }, 'Shatin', HONG_KONG],
+      [{ city: 'Hong Kong', country: 'China' }, '"Hong Kong"', HONG_KONG],
+      [
+        { city: 'Macau', country: 'PR China' },
+        'Macau',
+        inTerritory('Macau', '(Macau OR Macao)', 'China'),
+      ],
+      [
+        { city: 'Fort-de-France', state: 'Martinique', country: 'France' },
+        '"Fort-de-France"',
+        MARTINIQUE,
+      ],
+      [{ city: 'Saint-Denis', state: 'La Réunion', country: 'France' }, '"Saint-Denis"', REUNION],
+      // Given as the country itself.
+      [{ country: 'Hong Kong' }, undefined, HONG_KONG],
+      [{ city: 'Shatin', country: 'Hong Kong SAR' }, 'Shatin', HONG_KONG],
+      [{ city: 'Saint-Denis', country: 'Réunion' }, '"Saint-Denis"', REUNION],
+      [
+        { city: 'Mong Kok', state: 'Kowloon', country: 'Hong Kong' },
+        `"Mong Kok" AND ${inState('Kowloon')}`,
+        HONG_KONG,
+      ],
+    ])(
+      'searches for the territory of %j under its own name and its country (#276)',
+      async (location, place, territory) => {
+        const ctx = await run(location);
+        const expected = `SEARCH[Location](${place ? `${place} AND ` : ''}${territory})`;
+        expect(mainLocn()).toBe(expected);
+        expect(stageLocns()).toEqual([undefined, expected, expected]);
+        expect((getEnrichment(ctx).searchCriteria as { location: string }).location).toBe(expected);
+      },
+    );
+
+    it.each([
+      [{ city: 'San Juan', state: 'Texas', country: 'United States' }, '"San Juan"', 'Texas'],
+      [{ city: 'Hong Kong', state: 'Guangdong', country: 'China' }, '"Hong Kong"', 'Guangdong'],
+      [{ city: 'Shatin', state: 'Hong Kong', country: 'Japan' }, 'Shatin', 'Hong Kong'],
+    ])(
+      'keeps the country of %j, whose state is no territory of it (#276)',
+      async (location, city, state) => {
+        await run(location);
+        expect(mainLocn()).toBe(
+          `SEARCH[Location](${city} AND ${inState(state)} AND AREA[LocationCountry]"${location.country}")`,
+        );
       },
     );
 
@@ -5835,6 +5976,97 @@ describe('findEligible', () => {
           ],
           expected: ['CHU de Québec'],
         },
+        {
+          name: "New York against the city's boroughs (#275)",
+          location: { city: 'New York', state: 'NY', country: 'United States' },
+          sites: () => [
+            site('Roswell Park', 'Buffalo', 'New York'),
+            site('Montefiore', 'The Bronx', 'New York'),
+            site('Mount Sinai', 'New York', 'New York'),
+            site('Queens Hospital', 'Jamaica', 'New York'),
+          ],
+          expected: ['Montefiore', 'Mount Sinai', 'Queens Hospital'],
+        },
+        {
+          name: 'New York with no state against its boroughs, not their namesakes (#275)',
+          location: { city: 'New York', country: 'United States' },
+          sites: () => [
+            site('Elmhurst Hospital', 'Elmhurst', 'Illinois'),
+            site('Montefiore', 'The Bronx', 'New York'),
+            site('Site With No State', 'New York', ''),
+            site('Manhattan Clinic', 'Manhattan', 'Kansas'),
+          ],
+          expected: ['Montefiore', 'Site With No State'],
+        },
+        {
+          name: 'New York with a state against a site that files none, not a namesake (#275)',
+          location: { city: 'New York', state: 'NY', country: 'United States' },
+          sites: () => [
+            site('Elmhurst Hospital', 'Elmhurst', 'Illinois'),
+            site('Site With No State', 'New York', ''),
+          ],
+          expected: ['Site With No State'],
+        },
+        {
+          name: 'San Juan, Puerto Rico, United States against the territory (#276)',
+          location: { city: 'San Juan', state: 'Puerto Rico', country: 'United States' },
+          sites: () => [
+            site('Miami', 'Miami', 'Florida'),
+            site('Ponce', 'Ponce', '', 'Puerto Rico'),
+            site('San Juan', 'San Juan', '', 'Puerto Rico'),
+          ],
+          expected: ['San Juan'],
+        },
+        {
+          name: 'Saint-Denis, Réunion, France under either country, not the one by Paris (#276)',
+          location: { city: 'Saint-Denis', state: 'Réunion', country: 'France' },
+          sites: () => [
+            site('Hôpital Delafontaine', 'Saint-Denis', '', 'France'),
+            site('CHU de La Réunion', 'Saint-Denis', '', 'France'),
+            site('CHU Félix Guyon', 'Saint-Denis', '', 'Reunion'),
+            site('CHU Sud', 'Saint-Pierre', '', 'Reunion'),
+          ],
+          expected: ['CHU de La Réunion', 'CHU Félix Guyon'],
+        },
+        {
+          name: 'Fort-de-France under France with no mention of Martinique (#276)',
+          location: { state: 'Martinique', country: 'France' },
+          sites: () => [
+            site('Hôpital Cochin', 'Paris', '', 'France'),
+            site('CHU Pierre Zobda-Quitman', 'Fort de France', '', 'France'),
+          ],
+          expected: ['CHU Pierre Zobda-Quitman'],
+        },
+        {
+          name: 'the state Hong Kong, China under either country, not Beijing (#276)',
+          location: { state: 'Hong Kong', country: 'China' },
+          sites: () => [
+            site('Peking Union', 'Beijing', '', 'China'),
+            site('Queen Mary', 'Hong Kong', '', 'China'),
+            site('Prince of Wales', 'Shatin', '', 'Hong Kong'),
+            site('Tuen Mun Hospital', 'Tuen Mun', 'Hong Kong', 'China'),
+          ],
+          expected: ['Queen Mary', 'Prince of Wales', 'Tuen Mun Hospital'],
+        },
+        {
+          name: 'the country Hong Kong under either country (#276)',
+          location: { country: 'Hong Kong' },
+          sites: () => [
+            site('Peking Union', 'Beijing', '', 'China'),
+            site('Queen Mary', 'Hong Kong', '', 'China'),
+            site('Prince of Wales', 'Shatin', '', 'Hong Kong'),
+          ],
+          expected: ['Queen Mary', 'Prince of Wales'],
+        },
+        {
+          name: 'Hong Kong, China with no site in the city itself, before Beijing (#276)',
+          location: { city: 'Hong Kong', country: 'China' },
+          sites: () => [
+            site('Peking Union', 'Beijing', '', 'China'),
+            site('Prince of Wales', 'Shatin', '', 'Hong Kong'),
+          ],
+          expected: ['Prince of Wales'],
+        },
       ])('ranks the city sites first for $name', async ({ location, sites, expected }) => {
         const candidate = await runOne(studyWith('NCT1', sites()), { location });
         expect(facilities(candidate)).toEqual(expected);
@@ -6247,6 +6479,8 @@ describe('findEligible', () => {
           { given: 'location.city', place: { city: 'Seattle' } },
           { given: 'location.state', place: { state: 'Washington' } },
           { given: 'location.city and location.state', place: { city: 'Seattle', state: 'WA' } },
+          // A territory given as the state is still a state given (#276).
+          { given: 'location.state', place: { state: 'Puerto Rico' } },
         ])(
           'fails with $given beside near, on both surfaces, before any request',
           async ({ given, place }) => {

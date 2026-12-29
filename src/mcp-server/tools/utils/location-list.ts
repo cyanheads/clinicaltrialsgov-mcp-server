@@ -5,16 +5,17 @@
  * @module mcp-server/tools/utils/location-list
  */
 
+import { cityNamesIn, cityOf } from './known-cities.js';
 import { type Entry, readEntries } from './location-entries.js';
 import { type Region, readRegion } from './location-region.js';
 import type { Place, Term } from './location-tokens.js';
 import {
-  cityOf,
   countryOfCode,
   isPartOfCountry,
   isPartReadAsWhole,
   isUnitedStates,
   isUnmistakableCountry,
+  registryNameBeside,
 } from './place-names.js';
 import { unaccentLatin } from './text-fold.js';
 
@@ -25,6 +26,8 @@ const MAX_LIST_CHARS = 250;
 export interface ListContext {
   /** Whether its last comma stands before an `OR`: `US, UK, OR Canada`. */
   endsBeforeOr: boolean;
+  /** Whether to search for a city by its boroughs and neighborhoods too. */
+  hasDistricts: boolean;
   /** Whether the location holds a quoted phrase, which says that its author chose the spelling. */
   hasQuotes: boolean;
   /** Whether to keep it short: its country searched for once, and no name as a phrase. */
@@ -44,6 +47,12 @@ export interface ListSearch {
 /** The search for a country by any name upstream resolves. */
 const countryField = (country: string) => `AREA[LocationCountry]"${country}"`;
 
+/** The search for a city by any of the names it is filed under. */
+export const cityField = (names: readonly string[]): string => {
+  const values = names.map((name) => (/^\p{L}+$/u.test(name) ? name : `"${name}"`));
+  return `AREA[LocationCity]${names.length > 1 ? `(${values.join(' OR ')})` : `"${names.join('')}"`}`;
+};
+
 /** One site that matches every operand. */
 const siteSearch = (operands: string[]) => `SEARCH[Location](${operands.join(' AND ')})`;
 
@@ -56,19 +65,20 @@ const operand = (alternatives: string[]) =>
  * word of a city's name by itself, so its words alone lose most of its studies
  * (`New York`), and a phrase alone loses `Seattle WA` and a facility's name in
  * another order. A name that holds a digit goes once: upstream refuses some of
- * those as too complicated.
+ * those as too complicated. A country's name goes without the words around it too.
  */
 function spellings(
-  { hasDigit, terms, text }: Entry,
+  { hasDigit, name, terms, text }: Entry,
   { hasQuotes, isCompact }: ListContext,
 ): string[] {
   if (/^or$/i.test(text)) return [`"${text}"`];
   // The comma inside a name is an inverted one's: `Korea, Republic of`.
   if (text.includes(',') && terms.length > 1) return [`(${text})`];
-  const isOneWord = /^[\p{L}\p{M}'.]+$/u.test(text);
-  return hasQuotes || isCompact || hasDigit || isOneWord
-    ? [text]
-    : [text, `"${text.replace(/\s+/g, ' ')}"`];
+  const searched = (given: string) =>
+    /^[\p{L}\p{M}'.]+$/u.test(given) ? [given] : [given, `"${given.replace(/\s+/g, ' ')}"`];
+  if (hasQuotes || isCompact || hasDigit) return [text];
+  const beside = registryNameBeside(name);
+  return [...searched(text), ...(beside ? searched(beside) : [])];
 }
 
 /** The country search for an entry, none for one that cannot be looked up. */
@@ -98,16 +108,27 @@ function withoutLittleWords(terms: Term[]): string | undefined {
   return kept.length < terms.length ? kept.map(({ text }) => text).join(' ') : undefined;
 }
 
+/** An entry without the words that lead to its place: `San Diego` for `near San Diego`. */
+function withoutLead(entry: Entry): Entry {
+  const { terms, text } = entry;
+  const first = terms.findIndex((term) => !/^(?:at|in|near)$/.test(term.text));
+  const [start, name] = [terms[0]?.start ?? 0, terms[first]];
+  return first > 0 && name
+    ? { ...entry, terms: terms.slice(first), text: text.slice(name.start - start) }
+    : entry;
+}
+
 /**
  * The spellings one site is searched for, with and without a name's accents.
  * Upstream matches the two apart, and the registry files both: `Hôpital Henri
  * Mondor` is `Hopital Henri Mondor` at most of its sites.
  */
-function siteSpellings(entry: Entry, context: ListContext): string[] {
+function siteSpellings(given: Entry, context: ListContext): string[] {
+  const entry = withoutLead(given);
   const [asWritten = '', ...phrases] = spellings(entry, context);
   if (context.hasQuotes || entry.text.includes(',')) return [asWritten, ...phrases];
-  const given = [withoutLittleWords(entry.terms) ?? asWritten, ...phrases];
-  return context.isCompact ? given : [...new Set([...given, ...given.map(unaccentLatin)])];
+  const names = [withoutLittleWords(entry.terms) ?? asWritten, ...phrases];
+  return context.isCompact ? names : [...new Set([...names, ...names.map(unaccentLatin)])];
 }
 
 /**
@@ -134,14 +155,32 @@ function stateAlternatives({ country, state }: Region, context: ListContext): st
 }
 
 /**
+ * What finds a place of a region at a site. A city with a state's name is searched for
+ * in the city field: as text, every site in the state matches it.
+ */
+function placeAlternatives(place: Entry, { state }: Region, context: ListContext): string[] {
+  const names = state && cityNamesIn(place.name, state.names);
+  if (!names) return siteSpellings(place, context);
+  return [cityField(context.hasDistricts ? names : names.slice(0, 1))];
+}
+
+/**
  * One search per place, each for a site that is in the region too. Two places in
  * one country need not share a site: `Paris, Lyon, France` asks for one in each. A
  * region with no other place in it is one search: `Georgia, United States`.
+ *
+ * A territory of the country is one of the places, asked for by itself. The registry
+ * files its sites under its name alone, so another place can be in either: `Shatin,
+ * Hong Kong, China`; `Shenzhen, Hong Kong, China`.
  */
 function searchRegion(region: Region, context: ListContext): ListSearch {
-  const { country, places, state } = region;
-  const countryNames = country ? [...spellings(country, context), ...countryFieldOf(country)] : [];
-  if (places.length === 0) {
+  const { country, places, state, territories } = region;
+  const namesOf = (entry: Entry) => [...spellings(entry, context), ...countryFieldOf(entry)];
+  const [territory, ...otherTerritories] = territories.map(namesOf);
+  if (territory && places.length === 0 && otherTerritories.length === 0)
+    return { text: territory.join(' OR '), joinedBy: 'OR' };
+  const countryNames = (country ? [country, ...territories] : []).flatMap(namesOf);
+  if (places.length === 0 && !territory) {
     return state
       ? {
           text: siteSearch([siteSpellings(state.entry, context), countryNames].map(operand)),
@@ -152,9 +191,12 @@ function searchRegion(region: Region, context: ListContext): ListSearch {
   const held = [stateAlternatives(region, context), countryNames].filter(
     (names) => names.length > 0,
   );
-  const searches = new Set(
-    places.map((place) => siteSearch([siteSpellings(place, context), ...held].map(operand))),
-  );
+  const searches = new Set([
+    ...places.map((place) =>
+      siteSearch([placeAlternatives(place, region, context), ...held].map(operand)),
+    ),
+    ...territories.map((entry) => operand(namesOf(entry))),
+  ]);
   return { text: [...searches].join(' AND '), joinedBy: searches.size > 1 ? 'AND' : undefined };
 }
 
@@ -191,7 +233,7 @@ function searchCities(entries: Entry[], context: ListContext): ListSearch {
   const city = last && cityOf(last.name);
   if (!city) return searchJoined(entries, context);
   const { text } = searchJoined(entries.slice(0, -1), context);
-  return { text: `${text} AND AREA[LocationCity]"${city}"`, joinedBy: 'AND' };
+  return { text: `${text} AND ${cityField([city])}`, joinedBy: 'AND' };
 }
 
 /** A list with a region, by what the name it ends in is. */
@@ -283,6 +325,12 @@ export function searchList(
   if (region) {
     if (!context.isCompact || region.places.length < 2 || region.end === 'city')
       return searchByEnd(entries, region, context);
+    if (region.territories.length > 0)
+      return searchEach(
+        entries.filter((entry) => entry !== region.country),
+        written,
+        context,
+      );
     if (region.country) return searchTextOrSite(entries, region.country, context);
     return searchEach(entries, written, context);
   }

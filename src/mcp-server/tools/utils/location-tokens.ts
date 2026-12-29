@@ -29,9 +29,11 @@ export interface Joint {
 
 /**
  * One token of a location. `OR` is a word here until `resolveOrs` says it joins, and
- * `isAnd` marks the comma that `resolveAnds` reads an `and` as.
+ * `isAnd` marks the comma that `resolveAnds` reads an `and` as, `isInAddress` the one that
+ * `resolveSpaces` puts between a city and its region.
  */
-export type LocationToken = { kind: 'term'; term: Term } | { kind: ','; isAnd?: true } | Joint;
+export type LocationToken =
+  { kind: 'term'; term: Term } | { kind: ','; isAnd?: true; isInAddress?: true } | Joint;
 
 /** Whether a token is part of a comma-separated list, not what joins or groups lists. */
 export const isInList = (token: LocationToken | undefined): boolean =>
@@ -91,6 +93,10 @@ export function readTokens(text: string): LocationToken[] | undefined {
 /** Whether a term is the `and` or `&` of a list. Uppercase `AND` is an operator, never a term. */
 export const isConjunction = (term: Term | undefined): boolean =>
   term?.kind === 'word' && /^(?:and|&)$/i.test(term.text);
+
+/** Whether a term says that what is before it is at the place after it: `hospitals in Boston`. */
+export const isLocator = (term: Term | undefined): boolean =>
+  term?.kind === 'word' && (term.text === 'in' || term.text === 'near');
 
 /** Whether a term stands between places and names none: `and`, or a symbol alone. */
 export const isSeparator = (term: Term | undefined): boolean =>

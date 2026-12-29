@@ -354,11 +354,14 @@ src/
       query-text.ts                     # toIndexedText, date rejection, accent and NCT-ID-only notices, condition spellings
       text-fold.ts                      # unaccentLatin, wordsOf (shared by place, condition, and event matching)
       format-helpers.ts                 # oneLine, inlineText, inlineUrl, proseText, formatSearchCriteria, formatEchoValue, formatRemainingStudyFields, contactLine, contactPhone, countLabel, formatReferenceLines
-      place-names.ts                    # country / US state synonyms -> registry spelling (find_eligible ranking), and country names the country field misses or widens
+      place-names.ts                    # country / US state synonyms -> registry spelling (find_eligible ranking), territories filed as countries, and country names the country field misses or widens
+      city-names.ts                     # the cities with the most studies, and the codes of the regions each has sites in
+      known-cities.ts                   # what is known of a city: its regions, and the cities named like a country or a state
       location-query.ts                 # withCountryField: the search a plain locationQuery is sent as
       location-tokens.ts                # a location's words, commas, operators, and places
       location-and.ts                   # what an `and`, `;`, or `in` between places joins
       location-or.ts                    # whether an OR joins alternatives or is Oregon
+      location-spaces.ts                # known cities, and a city and its region, with no comma between them
       location-entries.ts               # one list's entries, with what each name can stand for
       location-region.ts                # the country and state a list ends in
       location-list.ts                  # the search for one list: places held to a region, or each at any site

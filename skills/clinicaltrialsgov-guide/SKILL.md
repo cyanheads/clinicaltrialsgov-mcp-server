@@ -4,7 +4,7 @@ description: Gates and query syntax for the clinicaltrials_* tools over Clinical
 license: Apache-2.0
 metadata:
   author: cyanheads
-  version: "1.8"
+  version: "1.9"
 ---
 
 ## Scope
@@ -41,7 +41,7 @@ The ClinicalTrials.gov registry as sponsors and investigators submit it: protoco
 
 **A lead sponsor needs `AREA[LeadSponsorName]`.** `sponsorQuery` also matches collaborators and the organization name. `AREA[LeadSponsorName]Pfizer` is a word match: it also catches names such as "Wyeth is now a wholly owned subsidiary of Pfizer". Look at the `LeadSponsorName` values you are counting before attributing them to one company.
 
-**Commas, AND, and OR differ in `locationQuery`.** A comma holds places together: `Boston, USA` asks for a site in Boston in the United States, `Paris, Lyon, France` for a French site in each city, `France, United States` for a site in each country. A last name that is a city's as well is the city after a major city elsewhere (`Boston, New York`), and the state or country otherwise (`Rochester, New York`). `AND` asks for a site at each place, anywhere, and `OR` for either; each side can be a comma list (`Boston, USA OR Toronto, Canada`). `searchCriteria` shows the query sent.
+**Commas, AND, and OR differ in `locationQuery`.** A comma holds places together: `Boston, USA` asks for a site in Boston in the United States, `Paris, Lyon, France` for a French site in each city, `France, United States` for a site in each country. A last name that is a city's as well is the city after a major city elsewhere (`Boston, New York`), and the state or country otherwise (`Rochester, New York`); `New York, NY` is the city with its boroughs. The registry usually files sites in Hong Kong, Puerto Rico, and other territories under the territory as a country, so `Hong Kong, China` asks for a site in Hong Kong. `AND` asks for a site at each place, anywhere, and `OR` for either; each side can be a comma list (`Boston, USA OR Toronto, Canada`). Only well-known cities are told apart without a comma (`San Diego CA`, `Boston Chicago, USA`), so put one between any other place and its state or country. `searchCriteria` shows the query sent.
 
 **An empty find proves nothing over unreadable pages.** clinicaltrials_get_study_document cannot read scans, pictures, or fonts that name no letters. Before saying a document does not mention something, check `pagesWithoutText` and `garbledPages`, search one word of the phrase, and read the page where it would stand: a visit schedule or a dosing flowchart pasted as a picture leaves only its caption, and no field lists it. A SAP can revise what the protocol says, so search both when the study files them separately.
 

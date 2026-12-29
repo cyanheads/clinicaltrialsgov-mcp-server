@@ -926,6 +926,21 @@ describe('withCountryField', () => {
         'Varanasi, Uttar Pradesh and São Paulo Brazil',
         'Varanasi, Uttar Pradesh AND São Paulo, Brazil',
       ],
+      // A region ends the address before it, and holds no city that is elsewhere.
+      ['Berlin, Boston, MA, London UK', 'Berlin AND Boston, MA AND London, UK'],
+      ['London UK, Berlin, Boston, MA', 'London, UK AND Berlin AND Boston, MA'],
+      ['Chicago, Boston, MA, USA, London UK', 'Chicago AND Boston, MA, USA AND London, UK'],
+      ['Berlin, Paris, Boston, MA, London UK', 'Berlin AND Paris AND Boston, MA AND London, UK'],
+      [
+        'Heidelberg; Marseille, France San Antonio Texas',
+        'Heidelberg AND Marseille, France AND San Antonio, Texas',
+      ],
+      ['Berlin Boston, MA London UK', 'Berlin AND Boston, MA AND London, UK'],
+      ['Berlin, Boston, MA London UK or Seattle', 'Berlin OR Boston, MA OR London, UK OR Seattle'],
+      // The city right before it is in it, whatever the registry has there, and so is a facility.
+      ['Orange, TX, London UK', 'Orange, TX AND London, UK'],
+      ['Yale, Boston, MA, London UK', 'Yale, Boston, MA AND London, UK'],
+      ['Cambridge, Boston, MA, London UK', 'Cambridge, Boston, MA AND London, UK'],
       // A territory with its country, or a city's name that is a state's too, after a city
       // that is not in it.
       ['Seoul, Hong Kong China', 'Seoul AND Hong Kong, China'],
@@ -1606,6 +1621,10 @@ describe('withCountryField', () => {
       [
         'towns, each before an address elsewhere',
         (n: number) => 'a New Zealand,Bath UK,'.repeat(Math.ceil(n / 22)),
+      ],
+      [
+        'cities elsewhere, before an address of two that a third ends',
+        (n: number) => `${'Oslo,'.repeat(Math.ceil(n / 5))}Boston,MA,Bath UK`,
       ],
       [
         'towns, each before its state and country',

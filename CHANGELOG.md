@@ -2,6 +2,10 @@
 
 All notable changes to this project. Each entry links to its full per-version file in [changelog/](changelog/).
 
+## [2.13.1](changelog/2.13.x/2.13.1.md) — 2026-12-28
+
+locationQuery reads well-known cities without commas (New Haven CT, Boston Chicago), New York, NY as the city, and Hong Kong, China as a site in Hong Kong. clinicaltrials_find_eligible searches New York in the city field and territories under both of their filings.
+
 ## [2.13.0](changelog/2.13.x/2.13.0.md) — 2026-12-27
 
 A new tool reads the text of a study's protocol, analysis plan, or consent PDF, groupBy ranks sponsors, countries, or years for a query, and locationQuery holds a city to its country.

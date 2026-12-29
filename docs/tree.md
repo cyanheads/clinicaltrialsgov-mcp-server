@@ -1,6 +1,6 @@
 # clinicaltrialsgov-mcp-server - Directory Structure
 
-Generated on: 2026-12-27 20:48:55
+Generated on: 2026-12-29 00:24:31
 
 ```text
 clinicaltrialsgov-mcp-server/
@@ -180,18 +180,21 @@ clinicaltrialsgov-mcp-server/
 │   │       └── utils/
 │   │           ├── _schemas.ts
 │   │           ├── adverse-event-terms.ts
+│   │           ├── city-names.ts
 │   │           ├── condition-match.ts
 │   │           ├── document-match.ts
 │   │           ├── document-search.ts
 │   │           ├── expression-syntax.ts
 │   │           ├── format-helpers.ts
 │   │           ├── geo-helpers.ts
+│   │           ├── known-cities.ts
 │   │           ├── location-and.ts
 │   │           ├── location-entries.ts
 │   │           ├── location-list.ts
 │   │           ├── location-or.ts
 │   │           ├── location-query.ts
 │   │           ├── location-region.ts
+│   │           ├── location-spaces.ts
 │   │           ├── location-tokens.ts
 │   │           ├── markup-fields.ts
 │   │           ├── page-ranges.ts
@@ -266,6 +269,7 @@ clinicaltrialsgov-mcp-server/
 │   │       │   ├── expression-syntax.test.ts
 │   │       │   ├── format-helpers.test.ts
 │   │       │   ├── geo-helpers.test.ts
+│   │       │   ├── known-cities.test.ts
 │   │       │   ├── location-query.test.ts
 │   │       │   ├── page-ranges.test.ts
 │   │       │   ├── place-names.test.ts

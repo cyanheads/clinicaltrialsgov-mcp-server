@@ -4,7 +4,7 @@
  * @module mcp-server/tools/utils/location-region
  */
 
-import { cityNamesIn, isCityOfNamesake, type ListEnd, listEnd } from './known-cities.js';
+import { cityNamesIn, isCityOfNamesake, isOutside, type ListEnd, listEnd } from './known-cities.js';
 import type { Entry } from './location-entries.js';
 import {
   countryOfCode,
@@ -17,7 +17,7 @@ import {
 /** The country and state that hold the other places of a list. At least one is named. */
 export interface Region {
   country: Entry | undefined;
-  /** What the name it ends in is, which a city can have as well. */
+  /** What the name it ends in is, which a city can have as well. `city` asks for places anywhere. */
   end: ListEnd;
   places: Entry[];
   state: RegionState | undefined;
@@ -86,7 +86,8 @@ function readEnds(
  *
  * A territory before its country is a place there, though the registry files the two
  * as two countries: `Hong Kong, China`. `Taiwan, China` can be either, unless another
- * place makes it an address.
+ * place makes it an address. A city in neither makes the list one of places anywhere:
+ * `Seoul, Hong Kong, China`.
  */
 export function readRegion(entries: Entry[]): Region | undefined {
   if (entries.some(({ hasDigit }) => hasDigit)) return;
@@ -134,10 +135,16 @@ export function readRegion(entries: Entry[]): Region | undefined {
   const isTaiwanAlone =
     places.length === 0 && territories.some(({ name }) => isSameCountry(name, 'Taiwan'));
   if (isTaiwanAlone) return;
-  const end = listEnd(
-    (state ?? country)?.name ?? '',
-    places.map(({ name }) => name),
-  );
+  const territoryNames = [...new Set(territories.map(({ name }) => name))];
+  const isCityOutside = ({ name }: Entry) =>
+    home !== undefined && isOutside(name, territoryNames, home);
+  const end =
+    territories.length > 0 && places.some(isCityOutside)
+      ? 'city'
+      : listEnd(
+          (state ?? country)?.name ?? '',
+          places.map(({ name }) => name),
+        );
   // `Boston, New York, USA` lists two cities of one country.
   if (country && state && end === 'city')
     return { country, places: [...places, state], state: undefined, territories, end: 'region' };

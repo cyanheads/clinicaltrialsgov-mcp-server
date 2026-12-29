@@ -227,6 +227,7 @@ function searchJoined(entries: Entry[], context: ListContext): ListSearch {
 /**
  * A list whose last name is a city's too, as places anywhere: `Boston, New York`
  * asks for a site in each city. By the region, it would ask for Boston in the state.
+ * So is one with a city outside the territory it ends in: `Seoul, Hong Kong, China`.
  */
 function searchCities(entries: Entry[], context: ListContext): ListSearch {
   const last = entries.at(-1);
@@ -302,6 +303,10 @@ export function searchList(
   const last = entries.at(-1);
   if (!last) return;
   const region = readRegion(entries);
+  // The country is not asked for beside a territory of it.
+  const asked = region?.territories.length
+    ? entries.filter((entry) => entry !== region.country)
+    : entries;
 
   // Read strictly, `US, UK, OR Canada` is (US and UK) or Canada, but nobody writes that comma for it.
   const isAlternatives =
@@ -309,7 +314,7 @@ export function searchList(
     (context.isSeries && !entries.some(({ hasDigit }) => hasDigit));
   if (isAlternatives && entries.length > 1 && region?.end !== 'region')
     return {
-      text: entries.flatMap((entry) => alternativesFor(entry, context)).join(' OR '),
+      text: asked.flatMap((entry) => alternativesFor(entry, context)).join(' OR '),
       joinedBy: 'OR',
     };
 
@@ -324,13 +329,8 @@ export function searchList(
 
   if (region) {
     if (!context.isCompact || region.places.length < 2 || region.end === 'city')
-      return searchByEnd(entries, region, context);
-    if (region.territories.length > 0)
-      return searchEach(
-        entries.filter((entry) => entry !== region.country),
-        written,
-        context,
-      );
+      return searchByEnd(asked, region, context);
+    if (region.territories.length > 0) return searchEach(asked, written, context);
     if (region.country) return searchTextOrSite(entries, region.country, context);
     return searchEach(entries, written, context);
   }

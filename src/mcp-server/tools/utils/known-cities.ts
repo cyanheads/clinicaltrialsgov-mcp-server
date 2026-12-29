@@ -12,8 +12,10 @@ import {
   foldedKey,
   isPartReadAsWhole,
   isSameCountry,
+  isStateCode,
   isUnitedStates,
   nameKey,
+  territoriesOf,
   territoryOf,
 } from './place-names.js';
 
@@ -171,7 +173,9 @@ export function listEnd(region: string, places: readonly string[]): ListEnd {
   if (!holds) {
     const isElsewhere = (place: string) =>
       MAJOR_CITY_KEYS.has(nameKey(place)) && !hasSitesIn(place, region);
-    return territoryOf(region) && places.some(isElsewhere) ? 'city' : 'region';
+    // `KY` is Kentucky, though the Cayman Islands have the code too.
+    const isTerritory = !isStateCode(region) && territoryOf(region) !== undefined;
+    return isTerritory && places.some(isElsewhere) ? 'city' : 'region';
   }
   if (keys.some((key) => MAJOR_CITY_KEYS.has(key) && !holds.has(key))) return 'city';
   return keys.length < 2 || keys.some((key) => holds.has(key)) ? 'region' : 'either';
@@ -180,6 +184,20 @@ export function listEnd(region: string, places: readonly string[]): ListEnd {
 /** The city field's value for a region's name that is a city's, none for a country's. */
 export function cityOf(region: string): string | undefined {
   return CITY_TOO_BY_KEY.get(countryKey(region))?.city;
+}
+
+/** Whether a list of cities can end in a country's or state's name, as in one more of them. */
+export function canEndCities(region: string): boolean {
+  return CITY_TOO_BY_KEY.has(countryKey(region));
+}
+
+/** Whether a name is a state's before it is that of a small city elsewhere: `Indiana`, not `New York`. */
+export function isStateFirst(name: string): boolean {
+  return (
+    STATE_NAMED_CITY_BY_KEY.has(nameKey(name)) &&
+    countryParts(name).length > 0 &&
+    !canEndCities(name)
+  );
 }
 
 /** Whether a name is that of a city many studies have a site in. */
@@ -198,6 +216,18 @@ export function hasSitesIn(city: string, region: string): boolean {
       ({ country, name }) =>
         regions.has(nameKey(name)) || (isPartReadAsWhole(name) && regions.has(countryKey(country))),
     )
+  );
+}
+
+/**
+ * Whether a known city is in none of some territories, nor in the rest of the country they
+ * belong to: `Seoul` for Hong Kong and China. So is Taipei, though the registry files a few
+ * of its sites under China: it is in a territory that is not among them.
+ */
+export function isOutside(city: string, territories: readonly string[], country: string): boolean {
+  if (!isKnownCity(city) || territories.some((name) => hasSitesIn(city, name))) return false;
+  return (
+    !hasSitesIn(city, country) || territoriesOf(country).some(({ name }) => hasSitesIn(city, name))
   );
 }
 

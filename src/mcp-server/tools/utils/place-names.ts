@@ -540,6 +540,13 @@ export function territoryIn(place: string, country: string): Territory | undefin
   return territory && isSameCountry(territory.country, country) ? territory : undefined;
 }
 
+/** The territories that belong to a country. */
+export function territoriesOf(country: string): readonly Territory[] {
+  return [...TERRITORY_BY_KEY.values()].filter((territory) =>
+    isSameCountry(territory.country, country),
+  );
+}
+
 /** Whether a place is the United States, by any name for it that this file holds. */
 export function isUnitedStates(place: string): boolean {
   return foldedKey(registryCountry(resolvableCountry(place))) === UNITED_STATES_KEY;

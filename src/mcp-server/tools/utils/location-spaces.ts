@@ -4,7 +4,14 @@
  * @module mcp-server/tools/utils/location-spaces
  */
 
-import { hasSitesIn, isCityOfNamesake, isKnownCity, listEnd } from './known-cities.js';
+import {
+  canEndCities,
+  hasSitesIn,
+  isCityOfNamesake,
+  isKnownCity,
+  isStateFirst,
+  listEnd,
+} from './known-cities.js';
 import { ZIP_CODE } from './location-or.js';
 import {
   isConjunction,
@@ -47,15 +54,16 @@ function isRegionOf(region: string, country: string): boolean {
  * Whether a region typed after a city says where the city is: the registry has the city
  * there. `Houston VA` is a hospital, and `Boston Texas` finds nothing as an address. A
  * city with the name of a country, or of another state of the region's country, can be
- * that instead before a state's full name: `Lebanon New Hampshire`.
+ * that instead before a state's full name: `Lebanon New Hampshire`. With its country after
+ * it, the state tells the city from a country: `Lebanon New Hampshire USA`.
  */
-function locates(region: string, city: string): boolean {
+function locates(region: string, city: string, hasCountry = false): boolean {
   if (!hasSitesIn(city, region)) return false;
   const states = isStateCode(region) ? [] : countryParts(region);
   if (states.length === 0) return true;
   const names = states.map(({ name }) => name);
   return (
-    !isCountryName(city) &&
+    (hasCountry || !isCountryName(city)) &&
     countryParts(city).every(
       ({ country, name }) =>
         isCityOfNamesake(name, names) || states.every((state) => state.country !== country),
@@ -164,7 +172,7 @@ function readAddresses(
       const city = words.slice(start, end);
       for (const region of regionsAt(afterDash(end))) {
         // `New York USA` is the state, and `Hong Kong China` the territory.
-        if (locates(region.name, name) && !isRegionOf(name, region.name))
+        if (locates(region.name, name, region.parts.length > 1) && !isRegionOf(name, region.name))
           yield {
             start,
             end: region.end,
@@ -173,11 +181,16 @@ function readAddresses(
             startsInCity: true,
           };
       }
-      if (!isLed) yield { start, end, parts: [city], region: undefined, startsInCity: true };
+      // `Madison Indiana` is a town in the state, not a list with the Indiana in Pennsylvania.
+      if (!isLed && (start === 0 || !isStateFirst(name)))
+        yield { start, end, parts: [city], region: undefined, startsInCity: true };
     }
     for (const { end, name, parts } of regionsAt(start)) {
       const endsAddress = start === 0 && cityBefore !== undefined && locates(name, cityBefore);
-      if (endsAddress || parts.length > 1)
+      // After a city that has no site there, a state still says where it is: `Orange TX USA` is a
+      // smaller town. A territory, or a state that is a city too, is a place: `Denver New York USA`.
+      const isPlace = start === 0 || countryParts(name).length === 0 || canEndCities(name);
+      if (endsAddress || (parts.length > 1 && isPlace))
         yield { start, end, parts, region: name, startsInCity: false };
     }
   }
@@ -290,31 +303,50 @@ const bareCity = (text: string, address: Address | undefined): string | undefine
     ? placeOf(text, address.parts[0]).text
     : undefined;
 
+/** The state of an address that is a state and its country, with no city before them: `TX USA`. */
+function stateWithCountry(address: Address | undefined): string | undefined {
+  if (!address || address.startsInCity || address.parts.length === 1) return;
+  return countryParts(address.region ?? '').length > 0 ? address.region : undefined;
+}
+
+/** One place of a list: an address, or words that name none this file knows. */
+interface Listed {
+  address: Address | undefined;
+  terms: Term[];
+}
+
+/** Whether a place of a list is known not to be in a state. */
+function isElsewhere(text: string, { address, terms }: Listed, state: string): boolean {
+  if (!address) return endsElsewhere(text, terms, state);
+  const city = bareCity(text, address);
+  return city === undefined ? !isWithin(address.region ?? '', state) : !hasSitesIn(city, state);
+}
+
 /** A comma of a list: the words and the last address before it, and the first after it. */
 interface Boundary {
   before: Address | undefined;
   first: Address | undefined;
+  /** Whether an `and` or a symbol stands there: `Yelm; Pasadena CA`. */
+  isAnd: boolean;
   previous: Term[];
   terms: Term[];
 }
 
 /** Whether a comma ends one address and starts another, where either has a region of its own. */
-function isNewPlace(text: string, { before, first, previous, terms }: Boundary): boolean {
+function isNewPlace(text: string, { before, first, isAnd, previous, terms }: Boundary): boolean {
   const isAfterAddress = before?.startsInCity === true && before.region !== undefined;
   // `Boston MA, Harvard`, but `New Haven CT, 06510`.
   if (!first) return isAfterAddress && terms.length > 0 && !isZipCode(terms[0]);
-  if (!first.startsInCity) {
-    // `Buffalo, New York USA` is one address, and `Augusta, New York USA` two places.
-    if (first.region === undefined || first.parts.length === 1) return false;
-    const city = bareCity(text, before);
-    return city !== undefined && !hasSitesIn(city, first.region);
-  }
+  // A region is that of the city before the comma: `Buffalo, New York USA`.
+  if (!first.startsInCity) return false;
   // A city with a country's name is the country: `New Haven CT, Singapore`.
   if (isCountryName(placeOf(text, terms).text)) return false;
   if (first.region === undefined) return isAfterAddress;
   // `Yale, New Haven CT` is one address, and `Somerset NJ, Temple TX` two.
-  return before !== undefined || endsElsewhere(text, previous, first.region);
+  return isAnd || before !== undefined || endsElsewhere(text, previous, first.region);
 }
+
+const AND_JOINT: Joint = { kind: 'AND', isImplied: true };
 
 /** The tokens of one list, from `start` to `end`. */
 function resolveList(
@@ -342,14 +374,23 @@ function resolveList(
    * end of a facility's name: `Advanced Healthcare, SC, Milwaukee WI`.
    */
   let codeComma: number | undefined;
+  /** The places since the last operator, or since the last state with its country. */
+  let listed: Listed[] = [];
   for (const [i, terms] of runsOf(list).entries()) {
     const comma = commas[i - 1];
-    const read = readAddresses(text, terms, bareCity(text, before));
+    const run = readAddresses(text, terms, bareCity(text, before));
+    const state = stateWithCountry(run?.addresses[0]);
+    // As the region of the list, the state would hold every place before it to a site there, so
+    // the run stays as typed where one is elsewhere: `Barcelona, Edina, MN United States`.
+    const read = state && listed.some((place) => isElsewhere(text, place, state)) ? undefined : run;
+    if (state) listed = [];
     const addresses = read?.addresses ?? [];
     const [first] = addresses;
     if (comma) {
-      const isNew = isNewPlace(text, { before, first, previous, terms });
-      if (isNew && codeComma !== undefined) resolved[codeComma] = { kind: 'AND', isImplied: true };
+      const isAnd = previous.length > 0 && ('isAnd' in comma || isConjunction(terms[0]));
+      const isNew = isNewPlace(text, { before, first, isAnd, previous, terms });
+      if (isNew) listed = [];
+      if (isNew && codeComma !== undefined) resolved[codeComma] = AND_JOINT;
       const isLoneCode = terms.length === 1 && isStateCode(placeOf(text, terms).text);
       codeComma = isLoneCode && previous.length > 0 && !before ? resolved.length : undefined;
       resolved.push(isNew ? joint : comma);
@@ -358,19 +399,28 @@ function resolveList(
       for (const [n, address] of addresses.entries()) {
         const last = addresses[n - 1];
         if (last) {
-          const isAnd = read.words.slice(last.end, address.start).some(isConjunction);
+          const isAnd = read.words
+            .slice(last.end, address.start)
+            .some((term) => isSeparator(term) && !isDash(term));
           const isApart =
             last.region ||
             address.region ||
             (n === addresses.length - 1 && isPlaceOfItsOwn(text, addresses));
-          resolved.push(isApart ? joint : { kind: ',', ...(isAnd && { isAnd }) });
+          if (isApart) {
+            resolved.push(isAnd ? AND_JOINT : joint);
+            listed = [];
+          } else resolved.push({ kind: ',', ...(isAnd && { isAnd }) });
         }
+        listed.push({ address, terms });
         for (const [part, names] of address.parts.entries()) {
           if (part > 0) resolved.push({ kind: ',', isInAddress: true });
           pushTerms(names);
         }
       }
-    } else pushTerms(terms);
+    } else {
+      pushTerms(terms);
+      if (terms.length > 0) listed.push({ address: first, terms });
+    }
     const last = addresses.at(-1);
     if (terms.length > 0) before = i > 0 || last?.startsInCity ? last : undefined;
     previous = terms;
@@ -378,7 +428,7 @@ function resolveList(
 
   const opener = tokens[start - 1]?.kind;
   const isBoundTighter = opener === 'NOT' || (isSeries && opener === 'AND');
-  return isBoundTighter && resolved.includes(joint)
+  return isBoundTighter && resolved.some(({ kind }) => kind === 'AND' || kind === 'OR')
     ? [{ kind: '(', isImplied: true }, ...resolved, { kind: ')', isImplied: true }]
     : resolved;
 }

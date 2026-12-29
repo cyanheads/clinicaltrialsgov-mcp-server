@@ -403,6 +403,11 @@ describe('withCountryField', () => {
       ['Rochester, New York', site('Rochester', '(New York OR "New York")')],
       ['Buffalo, New York', site('Buffalo', '(New York OR "New York")')],
       ['Vancouver, Washington', site('Vancouver', 'Washington')],
+      // Codes that a territory has too: Montserrat, New Caledonia, the Cayman Islands, Macau.
+      ['Cleveland, MS', site('Cleveland', `(${either('MS')})`)],
+      ['Columbus, NC', site('Columbus', `(${either('NC')})`)],
+      ['Paris, KY, USA', site('Paris', 'KY', USA)],
+      ['Aurora, MO, USA', site('Aurora', 'MO', USA)],
       [
         'Orchard Road, Singapore',
         site('(Orchard Road OR "Orchard Road")', `(${either('Singapore')})`),
@@ -777,7 +782,6 @@ describe('withCountryField', () => {
       ['Winston-Salem Durham, USA', 'Winston-Salem, Durham, USA'],
       ['"New York" Boston, USA', '"New York", Boston, USA'],
       ['St. Louis Saint Paul, USA', 'St. Louis, Saint Paul, USA'],
-      ['Köln München Berlin, Germany', 'Köln München Berlin, Germany'],
       ['Boston Chicago or Seattle', 'Boston, Chicago or Seattle'],
       ['Denver Omaha New York', 'Denver, Omaha, New York'],
       ['Denver New York Boston', 'Denver, New York, Boston'],
@@ -828,7 +832,16 @@ describe('withCountryField', () => {
       ['Buffalo, New York USA', 'Buffalo, New York, USA'],
       ['Toronto, Ontario Canada', 'Toronto, Ontario, Canada'],
       ['Shatin, Hong Kong China', 'Shatin, Hong Kong, China'],
+      // A town that shares a known city's name is in the state typed after its comma.
+      ['Orange, TX USA', 'Orange, TX, USA'],
+      ['Orange, Texas USA', 'Orange, Texas, USA'],
+      ['Hamilton, New York USA', 'Hamilton, New York, USA'],
+      ['Baptist Hospital, Orange, TX USA', 'Baptist Hospital, Orange, TX, USA'],
+      // With the country after it, a state's full name is where the city is, whatever else that names.
+      ['Peru Illinois USA', 'Peru, Illinois, USA'],
+      ['Lebanon New Hampshire United States', 'Lebanon, New Hampshire, United States'],
       ['USA, Boston MA', 'USA, Boston, MA'],
+      [', and Boston MA', 'Boston, MA'],
       ['Berlin DE', 'Berlin, DE'],
       ['New Delhi IN', 'New Delhi, IN'],
       ['San Juan PR', 'San Juan, PR'],
@@ -852,6 +865,14 @@ describe('withCountryField', () => {
       ['New Haven CT & San Diego CA, USA', 'New Haven, CT AND San Diego, CA, USA'],
       ['New Haven CT, Boston', 'New Haven, CT AND Boston'],
       ['Boston MA and Chicago IL', 'Boston, MA AND Chicago, IL'],
+      [
+        'New Haven CT, Boston, Massachusetts United States',
+        'New Haven, CT AND Boston, Massachusetts, United States',
+      ],
+      [
+        'San Diego, CA Boston, Massachusetts United States',
+        'San Diego, CA AND Boston, Massachusetts, United States',
+      ],
       ['Boston, MA, San Diego CA', 'Boston, MA AND San Diego, CA'],
       ['Boston, MA 02114, San Diego CA', 'Boston, MA 02114 AND San Diego, CA'],
       ['New York, Boston MA', 'New York AND Boston, MA'],
@@ -896,18 +917,35 @@ describe('withCountryField', () => {
         'Silver Spring Maryland, Boston Massachusetts',
         'Silver Spring Maryland AND Boston, Massachusetts',
       ],
-      // A state or a territory with its country, after a city that is not in it.
-      ['Augusta, New York United States', 'Augusta AND New York, United States'],
+      // `;`, `and`, and a slash set no facility apart from its address.
+      ['Yelm; Pasadena California', 'Yelm AND Pasadena, California'],
+      ['Yelm, and Pasadena California', 'Yelm AND Pasadena, California'],
+      ['Roma, RM; Chicago IL', 'Roma, RM AND Chicago, IL'],
+      ['Pelotas, Rio Grande do Sul/Gdansk Poland', 'Pelotas, Rio Grande do Sul AND Gdansk, Poland'],
+      [
+        'Varanasi, Uttar Pradesh and São Paulo Brazil',
+        'Varanasi, Uttar Pradesh AND São Paulo, Brazil',
+      ],
+      // A territory with its country, or a city's name that is a state's too, after a city
+      // that is not in it.
       ['Seoul, Hong Kong China', 'Seoul AND Hong Kong, China'],
+      ['Seoul Hong Kong China', 'Seoul AND Hong Kong, China'],
+      ['Boston Puerto Rico USA', 'Boston AND Puerto Rico, USA'],
+      ['Denver New York USA', 'Denver AND New York, USA'],
       // A city's name that is a region's too, after a city that is not in the region.
       ['Denver New York', 'Denver AND New York'],
       ['Denver New York, USA', 'Denver AND New York, USA'],
       ['Rochester Las Vegas New York', 'Rochester, Las Vegas AND New York'],
       ['Denver Washington', 'Denver AND Washington'],
       ['Boston Lebanon', 'Boston AND Lebanon'],
-      ['Denver Delaware', 'Denver AND Delaware'],
       ['NOT Denver New York', 'NOT (Denver AND New York)'],
       ['Denver New York or Boston', 'Denver OR New York OR Boston'],
+      // An `and` joins the places on its sides, whatever a lowercase `or` after them does.
+      ['Boston and Chicago IL or Seattle', 'Boston AND Chicago, IL OR Seattle'],
+      ['Denver and New York or Boston', 'Denver AND New York OR Boston'],
+      ['Denver & Boston MA or Seattle', 'Denver AND Boston, MA OR Seattle'],
+      ['Boston/Seattle or Miami', 'Boston and Seattle or Miami'],
+      ['NOT Boston and Chicago IL or Seattle', 'NOT (Boston AND Chicago, IL) OR Seattle'],
       // A city and its own region are one place of a series, not two.
       ['Paris FR or Berlin', 'Paris, FR OR Berlin'],
       ['London UK or Paris FR', 'London, UK OR Paris, FR'],
@@ -951,6 +989,10 @@ describe('withCountryField', () => {
       'Washington Pennsylvania',
       'Lebanon New Hampshire',
       'California Texas',
+      'Delaware Ohio United States',
+      // The state, not the small city elsewhere that shares its name.
+      'Madison Indiana',
+      'Denver Delaware',
       // Letters that are no region's code after that city: Veterans Affairs, a hospital's
       // initials, an Italian and a Brazilian state.
       'Houston VA',
@@ -967,6 +1009,7 @@ describe('withCountryField', () => {
       'Atlanta Ontario',
       'Lyon Luxembourg',
       'Boston Seoul United States',
+      'Orange TX United States',
       'Denver Texas Boston',
       // Two known cities' names that the registry files as one city, found by the whole name alone.
       'Nantes-Saint Herblain',
@@ -996,6 +1039,41 @@ describe('withCountryField', () => {
       ],
       ['Curitiba PR, Brazil', site('(Curitiba PR OR "Curitiba PR")', `(${either('Brazil')})`)],
       ['San Diego, Texas Houston', textOrSite(['(San Diego OR "San Diego")'], 'Texas Houston')],
+      // `München` is not in the table, so the run is none of its cities.
+      [
+        'Köln München Berlin, Germany',
+        site(
+          '(Köln München Berlin OR "Köln München Berlin" OR Koln Munchen Berlin OR "Koln Munchen Berlin")',
+          `(${either('Germany')})`,
+        ),
+      ],
+      // One site in the country, for a town no table row places in that state.
+      ['Orange TX USA', site('(Orange TX OR "Orange TX")', USA)],
+      ['Orange Texas USA', site('(Orange Texas OR "Orange Texas")', USA)],
+      ['Madison Indiana USA', site('(Madison Indiana OR "Madison Indiana")', USA)],
+      ['Madison Indiana, USA', site('(Madison Indiana OR "Madison Indiana")', USA)],
+      ['Delaware Ohio USA', site('(Delaware Ohio OR "Delaware Ohio")', USA)],
+      // As the region of the whole list, the state would hold a place that is not there to it.
+      ['Augusta, New York United States', textOrSite(['Augusta'], 'New York United States')],
+      [
+        'Barcelona, Edina, MN United States',
+        textOrSite(['Barcelona', 'Edina'], 'MN United States'),
+      ],
+      [
+        'Genova Fullerton, California United States',
+        textOrSite(['Genova', 'Fullerton'], 'California United States'),
+      ],
+      [
+        'Norton Shores MI, Peoria, Illinois United States',
+        textOrSite(
+          ['(Norton Shores MI OR "Norton Shores MI")', 'Peoria'],
+          'Illinois United States',
+        ),
+      ],
+      [
+        'Budapest, Hungary, Parkville, Victoria Australia',
+        `Budapest AND Hungary AND Parkville AND (${either(phrased('Victoria Australia'), 'Victoria Australia')})`,
+      ],
     ])('leaves the parts of %j as they are', (given, expected) => {
       expect(withCountryField(given)).toBe(expected);
     });
@@ -1144,6 +1222,10 @@ describe('withCountryField', () => {
         `${inEither('Shatin', CHINA, `${HONG_KONG} OR ${either('Macau')}`)} AND (${HONG_KONG}) AND (${either('Macau')})`,
       ],
       ['Hong Kong, Macau, China', `(${HONG_KONG}) AND (${either('Macau')})`],
+      [
+        'Shenzhen, Hong Kong, China',
+        `${inEither('Shenzhen', CHINA, HONG_KONG)} AND (${HONG_KONG})`,
+      ],
     ])(
       'asks for a site in the territory of %j and for its other places in either',
       (given, expected) => {
@@ -1155,6 +1237,19 @@ describe('withCountryField', () => {
       expect(withCountryField('Shatin, Tuen Mun, Hong Kong, China', 200)).toBe(
         `Shatin AND Tuen Mun AND (Hong Kong OR AREA[LocationCountry]"Hong Kong")`,
       );
+    });
+
+    // Held to a site in either, no study has one: `Seoul, Hong Kong, China` found 618 without that.
+    it.each([
+      ['Seoul, Hong Kong, China', `Seoul AND (${HONG_KONG})`],
+      ['Seoul, Hong Kong, CN', `Seoul AND (${HONG_KONG})`],
+      ['Busan, Hong Kong, China', `Busan AND (${HONG_KONG})`],
+      ['Toronto, Puerto Rico, USA', `Toronto AND (${PUERTO_RICO})`],
+      ['London, Paris, Martinique, France', `London AND Paris AND (${either('Martinique')})`],
+      // The registry files a few of its sites under China, but it is in Taiwan.
+      ['Taipei, Hong Kong, China', `Taipei AND (${HONG_KONG})`],
+    ])('asks for a site in each place of %j, whose city is elsewhere', (given, expected) => {
+      expect(withCountryField(given)).toBe(expected);
     });
 
     // Written the other way round, or beside a third country, each name is a place of its own.
@@ -1511,6 +1606,14 @@ describe('withCountryField', () => {
       [
         'towns, each before an address elsewhere',
         (n: number) => 'a New Zealand,Bath UK,'.repeat(Math.ceil(n / 22)),
+      ],
+      [
+        'towns, each before its state and country',
+        (n: number) => 'a,Dallas,TX USA,'.repeat(Math.ceil(n / 16)),
+      ],
+      [
+        'towns, each before a territory, and their country',
+        (n: number) => `${'Bath,Jersey,'.repeat(Math.ceil(n / 12))}UK`,
       ],
     ] as const)('up to the limit: %s', (_name, shape) => {
       const perRunMicros = [15, 60, 240, 960].map((chars) => {
